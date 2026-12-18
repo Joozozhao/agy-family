@@ -632,6 +632,14 @@ document.getElementById('masterQuotaBtn')?.addEventListener('click', () => {
   if (hasAdminAuth()) activateAdminTab('master');
 });
 
+function syncLegendActiveState() {
+  document.querySelectorAll('#ribbonStrip [data-jump-member]').forEach((el) => {
+    const active = Boolean(expandedMemberId && el.getAttribute('data-jump-member') === expandedMemberId);
+    el.classList.toggle('is-active', active);
+    el.setAttribute('aria-pressed', active ? 'true' : 'false');
+  });
+}
+
 function toggleMemberExpand(id) {
   expandedMemberId = expandedMemberId === id ? null : id;
   if (!expandedMemberId) {
@@ -639,13 +647,21 @@ function toggleMemberExpand(id) {
   }
   if (lastBoardData) {
     renderMemberRows(lastBoardData);
+    syncLegendActiveState();
     if (expandedMemberId) {
+      const targetRow = Array.from(document.querySelectorAll('#memberRows tr.member-row')).find(
+        (r) => r.getAttribute('data-member-id') === expandedMemberId,
+      );
+      if (targetRow && typeof targetRow.scrollIntoView === 'function') {
+        targetRow.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
       loadMemberDetail(expandedMemberId);
     } else {
       renderActivityChart(lastBoardData);
       renderModelBreakdown(lastBoardData);
     }
   } else {
+    syncLegendActiveState();
     fetchBoard();
   }
 }
@@ -655,12 +671,21 @@ document.getElementById('telemetryFocusChip')?.addEventListener('click', () => {
   focusedMemberDetail = null;
   if (lastBoardData) {
     renderMemberRows(lastBoardData);
+    syncLegendActiveState();
     renderActivityChart(lastBoardData);
     renderModelBreakdown(lastBoardData);
+  } else {
+    syncLegendActiveState();
   }
 });
 
 document.getElementById('shareLegend')?.addEventListener('click', (e) => {
+  const jumpBtn = e.target.closest('[data-jump-member]');
+  if (jumpBtn) {
+    const id = jumpBtn.getAttribute('data-jump-member');
+    if (id) toggleMemberExpand(id);
+    return;
+  }
   const btn = e.target.closest('button[data-quick-period]');
   if (!btn) return;
   const nextP = btn.getAttribute('data-quick-period') || 'yesterday';
@@ -764,7 +789,7 @@ document.getElementById('pricingEditorList')?.addEventListener('click', async (e
 });
 
 document.getElementById('shareRibbon').addEventListener('click', (e) => {
-  const seg = e.target.closest('.ribbon-seg');
+  const seg = e.target.closest('[data-jump-member]');
   if (!seg) return;
   const id = seg.getAttribute('data-jump-member');
   if (!id) return;

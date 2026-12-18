@@ -1518,10 +1518,29 @@ function renderBoard(d, opts) {
     ...pendingCoverageNotes,
   ];
   const coverageBanner = document.getElementById('coverageBanner');
-  coverageBanner.className = bannerParts.length ? 'callout show amber-box' : 'callout';
-  coverageBanner.textContent = bannerParts.length
-    ? (lang === 'zh' ? '家庭额度待核对　' : 'Family quota pending reconciliation · ') + bannerParts.join(' / ')
-    : '';
+  if (bannerParts.length) {
+    const covMq = d.masterSubscriptionQuota || null;
+    const covG = covMq?.gemini || {};
+    const covTp = covMq?.thirdParty || {};
+    const covCycleKey = (covG.weeklyResetAt || covTp.weeklyResetAt)
+      ? (covG.weeklyResetAt || '') + '|' + (covTp.weeklyResetAt || '')
+      : String(cyc.nextResetMs || 'current');
+    let dismissedCovKey = '';
+    try { dismissedCovKey = localStorage.getItem('agf_dismiss_coverage_key') || ''; } catch {}
+    if (dismissedCovKey && dismissedCovKey === covCycleKey) {
+      coverageBanner.className = 'callout';
+      coverageBanner.innerHTML = '';
+    } else {
+      const covMsg = (lang === 'zh' ? '家庭额度待核对　' : 'Family quota pending reconciliation · ') + bannerParts.join(' / ');
+      coverageBanner.className = 'callout show amber-box';
+      coverageBanner.innerHTML =
+        '<div style="min-width:0;flex:1">' + esc(covMsg) + '</div>' +
+        '<button type="button" class="callout-close" data-dismiss-coverage="' + esc(covCycleKey) + '" title="' + esc(lang === 'zh' ? '本计费周期内不再提示' : 'Dismiss for this cycle') + '" aria-label="' + esc(lang === 'zh' ? '本计费周期内关闭提示' : 'Dismiss notice for this cycle') + '">✕</button>';
+    }
+  } else {
+    coverageBanner.className = 'callout';
+    coverageBanner.innerHTML = '';
+  }
 
   const myBanner = document.getElementById('myStatusBanner');
   if (myBanner) {
@@ -1931,27 +1950,39 @@ function renderBoard(d, opts) {
         ? '上限 ' + maxSeats + ' 人 · 限额随主号周额度自动重置（历史用量保留）· 点击表头排序 / 点击成员展开'
         : 'Max ' + maxSeats + ' · limits reset with master quota (history kept) · click row to expand');
 
-  // Master Low-Quota Callout Strip
+  // Master Low-Quota Callout Strip (dismissible for the current cycle)
   const banner = document.getElementById('reconcileBanner');
   const warnSvg = '<svg class="callout-icon" viewBox="0 0 16 16" fill="none"><path d="M8 2.2L14.2 13.2H1.8L8 2.2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M8 6.4V9.5M8 11.4V11.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
   if (mq && mq.configured && (mq.status === 'limited' || mq.status === 'low')) {
-    const isLim = mq.status === 'limited';
-    banner.className = isLim ? 'callout show warn-box' : 'callout show amber-box';
     const g = mq.gemini || {};
     const tp = mq.thirdParty || {};
-    const parts = [];
-    if (g.weeklyPct !== null && g.weeklyPct !== undefined) {
-      parts.push('Gemini ' + (lang === 'zh' ? '周 ' : 'wk ') + g.weeklyPct + '%' + (g.weeklyResetInMs ? ' (' + fmtResetCountdown(g.weeklyResetInMs) + ')' : '') + (g.fiveHourPct !== null ? ' · 5h ' + g.fiveHourPct + '%' : ''));
+    const cycleAnchor = (g.weeklyResetAt || tp.weeklyResetAt)
+      ? (g.weeklyResetAt || '') + '|' + (tp.weeklyResetAt || '')
+      : String(d.cycleInfo?.nextResetMs || '');
+    const dismissKey = mq.status + '|' + cycleAnchor;
+    let dismissedKey = '';
+    try { dismissedKey = localStorage.getItem('agf_dismiss_reconcile_key') || ''; } catch {}
+    if (dismissedKey && dismissedKey === dismissKey) {
+      banner.className = 'callout';
+      banner.innerHTML = '';
+    } else {
+      const isLim = mq.status === 'limited';
+      banner.className = isLim ? 'callout show warn-box' : 'callout show amber-box';
+      const parts = [];
+      if (g.weeklyPct !== null && g.weeklyPct !== undefined) {
+        parts.push('Gemini ' + (lang === 'zh' ? '周 ' : 'wk ') + g.weeklyPct + '%' + (g.weeklyResetInMs ? ' (' + fmtResetCountdown(g.weeklyResetInMs) + ')' : '') + (g.fiveHourPct !== null ? ' · 5h ' + g.fiveHourPct + '%' : ''));
+      }
+      if (tp.weeklyPct !== null && tp.weeklyPct !== undefined && (tp.weeklyPct <= 20 || (tp.fiveHourPct !== null && tp.fiveHourPct <= 20))) {
+        parts.push('Claude ' + (lang === 'zh' ? '周 ' : 'wk ') + tp.weeklyPct + '%' + (tp.fiveHourPct !== null ? ' · 5h ' + tp.fiveHourPct + '%' : ''));
+      }
+      banner.innerHTML = warnSvg +
+        '<div style="min-width:0;flex:1"><span class="callout-strong">' +
+        (isLim
+          ? (lang === 'zh' ? '主号订阅额度已达上限：' : 'Master subscription limit reached: ')
+          : (lang === 'zh' ? '主号订阅额度偏低：' : 'Master subscription quota low: ')) +
+        '</span>' + esc(parts.join(' | ')) + '</div>' +
+        '<button type="button" class="callout-close" data-dismiss-reconcile="' + esc(dismissKey) + '" title="' + esc(lang === 'zh' ? '本计费周期内不再提示' : 'Dismiss for this cycle') + '" aria-label="' + esc(lang === 'zh' ? '本计费周期内关闭提示' : 'Dismiss notice for this cycle') + '">✕</button>';
     }
-    if (tp.weeklyPct !== null && tp.weeklyPct !== undefined && (tp.weeklyPct <= 20 || (tp.fiveHourPct !== null && tp.fiveHourPct <= 20))) {
-      parts.push('Claude ' + (lang === 'zh' ? '周 ' : 'wk ') + tp.weeklyPct + '%' + (tp.fiveHourPct !== null ? ' · 5h ' + tp.fiveHourPct + '%' : ''));
-    }
-    banner.innerHTML = warnSvg +
-      '<div><span class="callout-strong">' +
-      (isLim
-        ? (lang === 'zh' ? '主号订阅额度已达上限：' : 'Master subscription limit reached: ')
-        : (lang === 'zh' ? '主号订阅额度偏低：' : 'Master subscription quota low: ')) +
-      '</span>' + esc(parts.join(' | ')) + '</div>';
   } else {
     banner.className = 'callout';
     banner.innerHTML = '';
@@ -1960,25 +1991,59 @@ function renderBoard(d, opts) {
   // Proportional Share Ribbon
   const ribbon = document.getElementById('shareRibbon');
   const legend = document.getElementById('shareLegend');
+  const capEl = document.getElementById('shareRibbonCaption');
   const activeSpenders = (d.members || []).filter((m) => m.usedUsd > 0);
   if (!activeSpenders.length) {
     ribbon.innerHTML = '';
+    ribbon.classList.remove('is-wrapped');
+    if (capEl) {
+      capEl.textContent = '';
+      capEl.removeAttribute('title');
+    }
     const jumpBtns = d.period === 'today'
       ? ' <button type="button" class="empty-quick-btn" data-quick-period="yesterday">' + (lang === 'zh' ? '查看昨日' : 'Yesterday') + '</button>' +
         ' <button type="button" class="empty-quick-btn" data-quick-period="7d">' + (lang === 'zh' ? '查看近 7 天' : 'Last 7d') + '</button>'
       : ' <button type="button" class="empty-quick-btn" data-quick-period="30d">' + (lang === 'zh' ? '查看近 30 天' : 'Last 30d') + '</button>';
     legend.innerHTML = '<span style="color:var(--muted)">' + (lang === 'zh' ? '当前窗口暂无用量记录' : 'No usage recorded in this window yet') + '</span>' + jumpBtns;
   } else {
-    ribbon.innerHTML = activeSpenders.map((m) =>
-      '<div class="ribbon-seg" data-jump-member="' + esc(m.id) + '" style="width:' + Math.max(1.5, m.sharePct) + '%;background:' + esc(m.color) + '" title="' + esc(m.name) + ' · ' + esc(t('colUsd')) + ' ' + fmtPct(m.sharePct, m.usedUsd) + '"></div>'
-    ).join('');
+    const topSpenders = activeSpenders.slice(0, 6);
     const ribbonLabel = activeSpenders.length === 1
       ? (lang === 'zh' ? '组内占比（仅 1 人已上报，非额度上限）' : 'Group split (1 active reporter, not quota limit)')
       : (lang === 'zh' ? '组内占比（仅已上报成员间分布）' : 'Group split (among reported members)');
-    legend.innerHTML = '<span title="' + esc(t('reportedShareHelp')) + '">' + esc(ribbonLabel) + '</span>' + activeSpenders.slice(0, 6).map((m) =>
-      '<span class="legend-item"><span class="dot" style="background:' + esc(m.color) + '"></span><span>' + esc(m.name) + '</span><strong class="mono" style="color:var(--ink);font-weight:500">' + fmtPct(m.sharePct, m.usedUsd) + '</strong>' +
-      '</span>'
-    ).join('');
+    if (capEl) {
+      capEl.textContent = ribbonLabel;
+      capEl.title = t('reportedShareHelp');
+    }
+    ribbon.classList.remove('is-wrapped');
+    ribbon.innerHTML = topSpenders.map((m) => {
+      const activeCls = expandedMemberId === m.id ? ' is-active' : '';
+      const w = Math.max(1.5, m.sharePct);
+      const tip = m.name + ' · ' + t('colUsd') + ' ' + fmtPct(m.sharePct, m.usedUsd);
+      return '<button type="button" class="ribbon-seg ribbon-seg-btn' + activeCls + '" data-jump-member="' + esc(m.id) + '" aria-pressed="' + (expandedMemberId === m.id ? 'true' : 'false') + '" style="flex:' + w + ' 0 0%" title="' + esc(tip) + '">' +
+        '<span class="ribbon-bar" style="background:' + esc(m.color) + '"></span>' +
+        '<span class="ribbon-label">' +
+          '<span class="dot" style="background:' + esc(m.color) + '"></span>' +
+          '<span>' + esc(m.name) + '</span>' +
+          '<strong class="mono">' + fmtPct(m.sharePct, m.usedUsd) + '</strong>' +
+        '</span>' +
+      '</button>';
+    }).join('');
+    legend.innerHTML =
+      '<div class="legend-items is-wrapped">' +
+      topSpenders.map((m) => {
+        const activeCls = expandedMemberId === m.id ? ' is-active' : '';
+        const tip = m.name + ' · ' + t('colUsd') + ' ' + fmtPct(m.sharePct, m.usedUsd);
+        return '<button type="button" class="legend-item' + activeCls + '" data-jump-member="' + esc(m.id) + '" aria-pressed="' + (expandedMemberId === m.id ? 'true' : 'false') + '" title="' + esc(tip) + '">' +
+          '<span class="dot" style="background:' + esc(m.color) + '"></span>' +
+          '<span>' + esc(m.name) + '</span>' +
+          '<strong class="mono">' + fmtPct(m.sharePct, m.usedUsd) + '</strong>' +
+        '</button>';
+      }).join('') +
+      '</div>';
+    if (typeof layoutShareLegend === 'function') {
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(layoutShareLegend);
+      else layoutShareLegend();
+    }
   }
 
   lastBoardMembers = {};
@@ -1986,6 +2051,99 @@ function renderBoard(d, opts) {
   renderMemberRows(d, opts);
   renderActivityChart(d, opts);
   renderModelBreakdown(d);
+}
+
+let shareLegendResizeRaf = 0;
+function scheduleShareLegendLayout() {
+  if (typeof requestAnimationFrame !== 'function') {
+    layoutShareLegend();
+    return;
+  }
+  if (shareLegendResizeRaf) cancelAnimationFrame(shareLegendResizeRaf);
+  shareLegendResizeRaf = requestAnimationFrame(() => {
+    shareLegendResizeRaf = 0;
+    layoutShareLegend();
+  });
+}
+
+function layoutShareLegend() {
+  const ribbon = document.getElementById('shareRibbon');
+  if (!ribbon) return;
+  const btns = Array.from(ribbon.querySelectorAll('.ribbon-seg-btn'));
+  if (!btns.length) return;
+  ribbon.classList.remove('is-wrapped');
+  const labels = btns.map((b) => b.querySelector('.ribbon-label'));
+  labels.forEach((lbl) => { if (lbl) lbl.style.transform = ''; });
+  const ribbonRect = ribbon.getBoundingClientRect();
+  const ribbonW = ribbonRect.width;
+  if (ribbonW <= 0) return;
+  const gap = 4;
+  const widths = labels.map((lbl) => (lbl ? lbl.getBoundingClientRect().width : 0));
+  const totalNeeded = widths.reduce((s, w) => s + w, 0) + Math.max(0, btns.length - 1) * gap;
+  if (totalNeeded > ribbonW + 0.5) {
+    ribbon.classList.add('is-wrapped');
+    return;
+  }
+  const idealLefts = [];
+  const lefts = [];
+  let cursor = 0;
+  for (let i = 0; i < btns.length; i++) {
+    const segRight = btns[i].getBoundingClientRect().right - ribbonRect.left;
+    const idealLeft = segRight - widths[i];
+    idealLefts.push(idealLeft);
+    const left = Math.max(cursor, idealLeft);
+    lefts.push(left);
+    cursor = left + widths[i] + gap;
+  }
+  let rightLimit = ribbonW;
+  for (let i = btns.length - 1; i >= 0; i--) {
+    if (lefts[i] + widths[i] > rightLimit) {
+      lefts[i] = Math.max(0, rightLimit - widths[i]);
+    }
+    rightLimit = lefts[i] - gap;
+  }
+  for (let i = 0; i < btns.length; i++) {
+    const lbl = labels[i];
+    if (!lbl) continue;
+    const delta = Math.round(lefts[i] - idealLefts[i]);
+    lbl.style.transform = delta ? 'translateX(' + delta + 'px)' : '';
+  }
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('resize', scheduleShareLegendLayout);
+  if (typeof ResizeObserver !== 'undefined') {
+    const ribbonEl = document.getElementById('shareRibbon');
+    if (ribbonEl) {
+      new ResizeObserver(scheduleShareLegendLayout).observe(ribbonEl);
+    }
+  }
+  document.getElementById('reconcileBanner')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-dismiss-reconcile]');
+    if (!btn) return;
+    const key = btn.getAttribute('data-dismiss-reconcile') || '';
+    if (key) {
+      try { localStorage.setItem('agf_dismiss_reconcile_key', key); } catch {}
+    }
+    const bannerEl = document.getElementById('reconcileBanner');
+    if (bannerEl) {
+      bannerEl.className = 'callout';
+      bannerEl.innerHTML = '';
+    }
+  });
+  document.getElementById('coverageBanner')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-dismiss-coverage]');
+    if (!btn) return;
+    const key = btn.getAttribute('data-dismiss-coverage') || '';
+    if (key) {
+      try { localStorage.setItem('agf_dismiss_coverage_key', key); } catch {}
+    }
+    const bannerEl = document.getElementById('coverageBanner');
+    if (bannerEl) {
+      bannerEl.className = 'callout';
+      bannerEl.innerHTML = '';
+    }
+  });
 }
 
 function renderModelBreakdown(d) {

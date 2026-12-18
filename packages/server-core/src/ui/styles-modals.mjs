@@ -1004,7 +1004,7 @@ export const STYLES_MODALS = `  /* Expanded Row 3-Col Sub-Pane */
     line-height: 1.4;
     color: var(--muted);
     flex-shrink: 0;
-    padding: 0 2px;
+    padding: 0 60px 0 2px;
   }
   .foot > span:last-child {
     white-space: nowrap;
@@ -1016,6 +1016,9 @@ export const STYLES_MODALS = `  /* Expanded Row 3-Col Sub-Pane */
     gap: 6px;
   }
   .foot-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
     color: var(--muted);
     text-decoration: none;
     transition: color 0.14s ease;
@@ -1129,6 +1132,21 @@ export const STYLES_MODALS = `  /* Expanded Row 3-Col Sub-Pane */
   .sidebar-nav button.active {
     background: var(--surface-card);
     border-color: var(--hairline);
+    color: var(--ink);
+  }
+  .sidebar-foot {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-top: 10px;
+    border-top: 1px solid var(--hairline-soft);
+  }
+  .sidebar-lock-btn {
+    width: 100%;
+    color: var(--body);
+    background: var(--surface-card);
+  }
+  .sidebar-lock-btn:hover {
     color: var(--ink);
   }
   .settings-main {
@@ -2527,11 +2545,56 @@ export const STYLES_MODALS = `  /* Expanded Row 3-Col Sub-Pane */
     .detail-grid { grid-template-columns: minmax(0, 1fr); }
     .settings-modal { flex-direction: column; height: 90vh; height: 90dvh; max-height: 90dvh; }
     .settings-modal.is-locked { height: auto; max-height: 90vh; max-height: 90dvh; }
-    .settings-sidebar { width: 100%; border-right: none; border-bottom: 1px solid var(--hairline); padding: 10px 12px; gap: 6px; }
-    .sidebar-head { padding: 0 4px 6px; margin-bottom: 4px; }
+    .settings-modal:not(.is-locked) .settings-sidebar {
+      width: 100%;
+      border-right: none;
+      border-bottom: 1px solid var(--hairline);
+      padding: 10px 12px 8px;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 8px 10px;
+    }
+    .sidebar-main { display: contents; }
+    .sidebar-head {
+      grid-column: 1;
+      grid-row: 1;
+      display: flex;
+      align-items: baseline;
+      gap: 4px 8px;
+      flex-wrap: wrap;
+      padding: 0 2px;
+      margin-bottom: 0;
+      border-bottom: none;
+    }
+    .sidebar-sub { margin-top: 0; }
+    .sidebar-foot {
+      grid-column: 2;
+      grid-row: 1;
+      flex-direction: row;
+      align-items: center;
+      gap: 6px;
+      padding-top: 0;
+      border-top: none;
+      justify-self: end;
+    }
+    .sidebar-lock-btn {
+      width: auto;
+      height: 26px;
+      padding: 0 9px;
+      font-size: 11.5px;
+    }
     .sidebar-ver { display: none; }
-    .sidebar-nav { flex-direction: row; overflow-x: auto; -webkit-overflow-scrolling: touch; touch-action: pan-x; padding-bottom: 2px; }
-    .sidebar-nav button { width: auto; white-space: nowrap; flex-shrink: 0; }
+    .sidebar-nav {
+      grid-column: 1 / -1;
+      grid-row: 2;
+      flex-direction: row;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      touch-action: pan-x;
+      padding-bottom: 2px;
+    }
+    .sidebar-nav button { width: auto; white-space: nowrap; flex-shrink: 0; padding: 5px 10px; font-size: 12.5px; }
   }
   @media (max-width: 640px) {
     .topbar { padding: 8px 12px; gap: 6px 8px; }
@@ -2545,11 +2608,15 @@ export const STYLES_MODALS = `  /* Expanded Row 3-Col Sub-Pane */
     .range-trigger { width: 100%; justify-content: space-between; padding: 0 8px; font-size: 12px; height: 28px; }
     .seg-group { height: 28px; }
     .seg-group button { padding: 0 8px; font-size: 11.5px; }
-    .header-actions { width: 100%; gap: 5px; flex-wrap: wrap; }
-    .topbar .header-actions .btn { height: 28px; padding: 0 8px; font-size: 12px; }
-    #themeBtn, #githubNavBtn { width: 28px; padding: 0; }
-    #adminBtn { margin-left: auto; }
-    .shell { padding: 10px 10px 18px; gap: 8px; }
+    .header-actions {
+      right: 10px;
+      bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+      gap: 6px;
+    }
+    .dock-group { padding: 4px; gap: 3px; }
+    .header-actions .dock-btn { width: 34px; height: 34px; }
+    .header-actions .dock-btn-primary { width: 42px; height: 42px; }
+    .shell { padding: 10px 10px calc(20px + env(safe-area-inset-bottom, 0px)); gap: 8px; }
     .kpi-grid { grid-template-columns: minmax(0, 1fr); gap: 8px; }
     .kpi-card { padding: 11px 13px; }
     .kpi-val { font-size: 22px; }
@@ -2559,7 +2626,7 @@ export const STYLES_MODALS = `  /* Expanded Row 3-Col Sub-Pane */
     .legend-list { gap: 4px 10px; font-size: 11px; }
     .panel-body { padding: 10px 12px; }
     .svg-wrap { min-height: 132px; }
-    .foot { font-size: 10.5px; gap: 4px 8px; }
+    .foot { font-size: 10.5px; gap: 4px 8px; padding-right: 54px; }
     .foot > span:last-child { margin-left: 0; }
 
     /* Mobile Member Ledger: Stacked Touch Cards (Zero Horizontal Overflow) */

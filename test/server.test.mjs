@@ -1830,7 +1830,8 @@ test('Board & member detail expose serverVersion and per-device clientKind/clien
 
   const html = await (await req('/')).text();
   assert.ok(html.includes('boardVersionBadge'));
-  assert.ok(html.includes('githubNavBtn'));
+  assert.ok(html.includes('footerGithubLink'));
+  assert.ok(!html.includes('id="githubNavBtn"'));
   assert.ok(html.includes('https://github.com/xy-tuoren/agy-family'));
   assert.ok(html.includes('copyUpgradeCmdBtn'));
   assert.ok(html.includes('renderClientVersionTag'));
@@ -8576,4 +8577,49 @@ test('admin can delete individual member devices (keep usage by default or purge
   assert.match(html, /data-act="delete-device"/);
   assert.match(html, /id="confirmOptWrap"/);
   assert.match(html, /id="confirmOptCheck"/);
+});
+
+test('dashboard UI polish: vertical semi-transparent bottom-right icon dock, footer GitHub icon, per-segment right-aligned clickable legend, and responsive admin lock button', () => {
+  const html = renderDashboardHtml({ boardTitle: 'UI Polish Test' });
+  const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch, 'dashboard HTML should contain an inline script block');
+  assert.doesNotThrow(() => new Function(scriptMatch[1]), 'inline dashboard script must parse cleanly');
+
+  // 1) Vertical semi-transparent bottom-right .header-actions (4-icon .dock-group + standalone orange #adminBtn)
+  assert.match(html, /<\/main>\s*<div class="header-actions" role="toolbar"/);
+  assert.match(html, /\.header-actions\s*\{[^}]*position:\s*fixed;[^}]*flex-direction:\s*column;[^}]*opacity:\s*0\.78;/s);
+  assert.match(html, /<button[^>]*id="adminBtn"[\s\S]*<\/button>\s*<div class="dock-group">/);
+  for (const id of ['guideBtn', 'exportCsvBtn', 'langBtn', 'themeBtn', 'adminBtn']) {
+    assert.match(html, new RegExp(`id="${id}"`), `vertical icon dock must include #${id}`);
+  }
+  assert.doesNotMatch(html, /id="githubNavBtn"/, 'duplicate top/dock GitHub button should be merged into footer');
+  assert.match(html, /class="btn dock-btn dock-btn-primary"\s+id="adminBtn"/, '#adminBtn should use distinct primary accent class');
+  assert.match(html, /body\.modal-open\s+\.header-actions\s*\{[^}]*pointer-events:\s*none;/s);
+
+  // 2) Footer GitHub link includes Octocat SVG icon before GitHub text
+  const footerGhMatch = html.match(/<a[^>]*id="footerGithubLink"[^>]*>[\s\S]*?<\/a>/);
+  assert.ok(footerGhMatch, '#footerGithubLink should be present');
+  assert.match(footerGhMatch[0], /<svg[\s\S]*<\/svg>\s*<span>GitHub<\/span>/);
+
+  // 3) Responsive #adminLockBtn with icon + inner data-i18n span and no inline width:100%
+  assert.match(html, /<button[^>]*id="adminLockBtn"[^>]*>/);
+  const lockBtnTag = html.match(/<button[^>]*id="adminLockBtn"[^>]*>[\s\S]*?<\/button>/)?.[0] || '';
+  assert.ok(lockBtnTag.includes('class="btn btn-sm sidebar-lock-btn"'), 'lock button should use .sidebar-lock-btn');
+  assert.ok(!lockBtnTag.includes('width:100%'), 'lock button must not hardcode inline width:100%');
+  assert.ok(lockBtnTag.includes('<span data-i18n="lock">'), 'lock button label span should carry data-i18n="lock"');
+  assert.match(html, /\.settings-modal\.is-locked\s+\.settings-sidebar\s*\{\s*display:\s*none;/);
+  assert.match(html, /\.settings-modal:not\(\.is-locked\)\s+\.settings-sidebar\s*\{[^}]*display:\s*grid;/s);
+
+  // 4) Unified bar+label segment buttons with top-right caption, borderless/paddingless label, and per-cycle dismissible reconcile banner
+  assert.match(html, /class="panel-caption ribbon-head-note"\s+id="shareRibbonCaption"/);
+  assert.match(html, /\.ribbon-label\s*\{[^}]*padding:\s*0;[^}]*border:\s*none;/s);
+  assert.match(scriptMatch[1], /class="ribbon-seg ribbon-seg-btn/);
+  assert.match(scriptMatch[1], /class="ribbon-bar"/);
+  assert.match(scriptMatch[1], /class="ribbon-label"/);
+  assert.match(scriptMatch[1], /data-dismiss-reconcile=/);
+  assert.match(scriptMatch[1], /agf_dismiss_reconcile_key/);
+  assert.match(scriptMatch[1], /data-dismiss-coverage=/);
+  assert.match(scriptMatch[1], /agf_dismiss_coverage_key/);
+  assert.match(scriptMatch[1], /function layoutShareLegend\(\)/);
+  assert.match(scriptMatch[1], /function syncLegendActiveState\(\)/);
 });

@@ -354,8 +354,14 @@ function applyTheme() {
   const tb = document.getElementById('themeBtn');
   if (tb) {
     tb.innerHTML = theme === 'dark'
-      ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="4.2" stroke="currentColor" stroke-width="1.8"/><path d="M12 2.8V5M12 19V21.2M4.8 4.8L6.4 6.4M17.6 17.6L19.2 19.2M2.8 12H5M19 12H21.2M4.8 19.2L6.4 17.6M17.6 6.4L19.2 4.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>'
-      : '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M20.2 14.5A8.2 8.2 0 0 1 9.5 3.8A8.5 8.5 0 1 0 20.2 14.5Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>';
+      ? '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="4.2" stroke="currentColor" stroke-width="1.8"/><path d="M12 2.8V5M12 19V21.2M4.8 4.8L6.4 6.4M17.6 17.6L19.2 19.2M2.8 12H5M19 12H21.2M4.8 19.2L6.4 17.6M17.6 6.4L19.2 4.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>'
+      : '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M20.2 14.5A8.2 8.2 0 0 1 9.5 3.8A8.5 8.5 0 1 0 20.2 14.5Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>';
+    const themeTip = theme === 'dark'
+      ? (lang === 'zh' ? '切换浅色模式' : 'Light mode')
+      : (lang === 'zh' ? '切换深色模式' : 'Dark mode');
+    tb.setAttribute('data-tip', themeTip);
+    tb.title = themeTip;
+    tb.setAttribute('aria-label', themeTip);
   }
 }
 applyTheme();
@@ -496,7 +502,24 @@ function mqHealthCls(pct) {
 
 function applyI18n() {
   document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
-  document.getElementById('langBtn').textContent = lang === 'zh' ? 'EN' : '中文';
+  const setDockTip = (id, label) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.setAttribute('data-tip', label);
+    el.title = label;
+    el.setAttribute('aria-label', label);
+  };
+  const langTip = lang === 'zh' ? '切换为 English' : 'Switch to 中文';
+  const langLbl = document.getElementById('langBtnLabel');
+  if (langLbl) langLbl.textContent = lang === 'zh' ? 'EN' : '中文';
+  setDockTip('langBtn', langTip);
+  setDockTip('guideBtn', t('guideBtn'));
+  setDockTip('exportCsvBtn', t('exportCsv'));
+  setDockTip('adminBtn', t('admin'));
+  const themeTip = theme === 'dark'
+    ? (lang === 'zh' ? '切换浅色模式' : 'Light mode')
+    : (lang === 'zh' ? '切换深色模式' : 'Dark mode');
+  setDockTip('themeBtn', themeTip);
   document.querySelector('th.col-share').title = t('reportedShareHelp');
   document.querySelectorAll('[data-i18n]').forEach((el) => {
     const k = el.getAttribute('data-i18n');
