@@ -5,6 +5,11 @@
 import { normalizeUsageSource } from './usage-sources.mjs';
 
 export const MODEL_ENUM_MAP = Object.freeze({
+  // Gemini Helium (MODEL_PLACEHOLDER_M556..M559)
+  1556: 'Gemini Helium',
+  1557: 'Gemini Helium',
+  1558: 'Gemini Helium',
+  1559: 'Gemini Helium',
   // Gemini 4 Neon (MODEL_PLACEHOLDER_M532..M537)
   1532: 'Gemini 4 Neon',
   1533: 'Gemini 4 Neon',

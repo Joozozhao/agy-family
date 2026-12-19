@@ -308,9 +308,14 @@ test('delta sync skips unchanged buckets and transmits only modified buckets unt
 
 test('unknown model enums receive conservative fallback pricing and invite URI carries optional viewKey', () => {
   assert.equal(resolveModelEnum(1525), 'Gemini 4 Hydrogen');
+  assert.equal(resolveModelEnum(1557), 'Gemini Helium');
+  assert.equal(resolveModelEnum(1558), 'Gemini Helium');
   assert.equal(resolveModelEnum(1402), 'Claude Opus 5.5');
   assert.equal(normalizeModelName('Model #1525'), 'Gemini 4 Hydrogen');
+  assert.equal(normalizeModelName('Model #1558'), 'Gemini Helium');
+  assert.equal(normalizeModelName('MODEL_PLACEHOLDER_M558'), 'Gemini Helium');
   assert.equal(isKnownModelRate('Gemini 4 Neon'), true);
+  assert.equal(isKnownModelRate('Gemini Helium'), true);
   assert.equal(isKnownModelRate('Claude Opus 5.5'), true);
   assert.equal(isKnownModelRate('Model #9999'), false);
   const est = estimateUsageUsd({ model: 'Model #9999', input: 500_000, output: 100_000, cacheRead: 0 });
