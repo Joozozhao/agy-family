@@ -8650,8 +8650,13 @@ test('clean mode and standalone privacy tab: dock toggle, module config, hidden 
   assert.match(privacyPane, /id="setMaskIp"/);
   assert.match(privacyPane, /data-cm-key="chart"/);
 
-  // 3) Clean mode CSS hides ALL small explanatory text, Tokens/steps column, share reference cost sub-row, and device row
-  assert.match(html, /html\[data-clean-mode="on"\]\s+\.kpi-sub[\s\S]*\.panel-caption[\s\S]*\.member-dev-row[\s\S]*th\.col-tok[\s\S]*td\.col-tok[\s\S]*td\.col-share\s+\.sub-cell[\s\S]*display:\s*none\s*!important;/);
+  // 3) Clean mode CSS hides small helper descriptions, Tokens/steps column, share ref cost, and device row
+  //    while keeping online status (.member-sub), master account (.mq-sub-acct), and over-quota alerts (#myStatusBanner, #reconcileBanner) visible
+  assert.match(html, /html\[data-clean-mode="on"\]\s+\.kpi-sub:not\(#kpiMasterSub\)[\s\S]*\.panel-caption[\s\S]*\.member-dev-row[\s\S]*th\.col-tok[\s\S]*td\.col-tok[\s\S]*td\.col-share\s+\.sub-cell[\s\S]*display:\s*none\s*!important;/);
+  assert.doesNotMatch(html, /html\[data-clean-mode="on"\]\s+\.member-sub/, 'clean mode should keep .member-sub (online status + account email) visible');
+  assert.doesNotMatch(html, /data-cm-banners="hide"\]\s+#myStatusBanner/, 'clean mode should keep #myStatusBanner (personal over-quota alert) visible');
+  assert.doesNotMatch(html, /data-cm-banners="hide"\]\s+#reconcileBanner/, 'clean mode should keep #reconcileBanner (master quota alert) visible');
+  assert.match(html, /#kpiMasterSub:not\(:has\(\.mq-sub-acct\)\)/, 'clean mode should preserve master account info (.mq-sub-acct)');
   assert.match(html, /html\[data-clean-mode="on"\]\[data-cm-any-telemetry="hide"\]\s+\.workspace-grid/);
 
   // 4) Server persists and returns normalized cleanModeConfig via PATCH /api/admin/settings & GET /api/board

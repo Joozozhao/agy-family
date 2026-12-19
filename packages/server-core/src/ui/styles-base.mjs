@@ -1723,21 +1723,21 @@ export const STYLES_BASE = `  :root {
   html[data-clean-mode="on"][data-cm-any-telemetry="hide"] .workspace-grid {
     grid-template-columns: minmax(0, 1fr);
   }
-  html[data-clean-mode="on"][data-cm-banners="hide"] #reconcileBanner,
-  html[data-clean-mode="on"][data-cm-banners="hide"] #coverageBanner,
-  html[data-clean-mode="on"][data-cm-banners="hide"] #myStatusBanner { display: none !important; }
+  html[data-clean-mode="on"][data-cm-banners="hide"] #coverageBanner { display: none !important; }
   html[data-clean-mode="on"][data-cm-footer="hide"] [data-cm="footer"] { display: none; }
 
-  /* Hide ALL small helper descriptions / captions / subtexts & secondary table details in Clean Mode */
-  html[data-clean-mode="on"] .kpi-sub,
+  /* Hide small helper descriptions / captions & secondary table details in Clean Mode
+     while preserving online status (.member-sub), member/master account info (.mq-sub-acct), and over-quota alerts (#myStatusBanner, #reconcileBanner) */
+  html[data-clean-mode="on"] .kpi-sub:not(#kpiMasterSub),
+  html[data-clean-mode="on"] #kpiMasterSub:not(:has(.mq-sub-acct)),
+  html[data-clean-mode="on"] #kpiMasterSub .mq-sub-item,
+  html[data-clean-mode="on"] #kpiMasterSub .mq-sub-row:not(:has(.mq-sub-acct)),
   html[data-clean-mode="on"] .panel-caption,
   html[data-clean-mode="on"] .ribbon-head-note,
-  html[data-clean-mode="on"] .member-sub,
   html[data-clean-mode="on"] .member-dev-row,
   html[data-clean-mode="on"] th.col-tok,
   html[data-clean-mode="on"] td.col-tok,
   html[data-clean-mode="on"] td.col-share .sub-cell,
-  html[data-clean-mode="on"] .mq-sub-row,
   html[data-clean-mode="on"] .model-meta,
   html[data-clean-mode="on"] .foot > span:first-child {
     display: none !important;

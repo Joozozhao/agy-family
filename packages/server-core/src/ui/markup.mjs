@@ -743,7 +743,7 @@ export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER
               </label>
               <label class="setting-row setting-switch-row" for="setCmBanners">
                 <span class="setting-row-copy">
-                  <span class="setting-row-title" data-i18n="cmBanners">顶部提示横幅</span>
+                  <span class="setting-row-title" data-i18n="cmBanners">顶部待核对横幅</span>
                 </span>
                 <span class="agf-switch">
                   <input type="checkbox" role="switch" id="setCmBanners" class="agf-switch-input" data-cm-key="banners" />
