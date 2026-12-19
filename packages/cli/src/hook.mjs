@@ -40,7 +40,13 @@ import {
 import { openUrlInSystemBrowser } from './browser.mjs';
 import { readHostsRegistry, resolveHostEntry, resolveHostStateDir, savedBoardCredentials } from './host.mjs';
 import { formatPendingWindow } from '../../core/src/quota-display.mjs';
-import { clearLastSyncError, recordLastSyncError, wakePendingSync, withClientSyncLock } from './pending-sync.mjs';
+import {
+  clearLastSyncError,
+  recordLastSyncError,
+  wakePendingSync,
+  withClientSyncLock,
+  withNodeEnvProxy,
+} from './pending-sync.mjs';
 import { formatDoctorReport, resolveActiveSyncError, runFamilyDoctor } from './doctor.mjs';
 import {
   assertCurrentClient,
@@ -1142,10 +1148,12 @@ async function runHookSelfUpdate({
   let child;
   try {
     logFd = openSync(logPath, 'w', 0o600);
+    const nextEnv = withNodeEnvProxy(process.env);
     child = spawnFn(executable, [cliPath, 'update', '--from-hook'], {
       detached: true,
       windowsHide: true,
       stdio: ['ignore', logFd, logFd],
+      ...(nextEnv !== process.env ? { env: nextEnv } : {}),
     });
   } catch (err) {
     return {
@@ -2030,6 +2038,7 @@ export function handleStop({ home = homedir(), executable = process.execPath, cl
     if (dueUrls.length > 0) {
       // Batch all due master-only boards into one sequential detached process to avoid
       // spawning concurrent probes/ConPTY instances and duplicating startup pending recovery.
+      const nextEnv = withNodeEnvProxy(process.env);
       const child = spawnFn(
         executable,
         [cliPath, 'master', 'sync', ...dueUrls.flatMap((u) => ['--url', u]), '--quiet', '--after-turn'],
@@ -2037,6 +2046,7 @@ export function handleStop({ home = homedir(), executable = process.execPath, cl
           detached: true,
           stdio: 'ignore',
           windowsHide: true,
+          ...(nextEnv !== process.env ? { env: nextEnv } : {}),
         },
       );
       child.on?.('error', () => {});

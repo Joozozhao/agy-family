@@ -149,14 +149,32 @@ export async function buildSyncPayload({
   lookbackDays = DEFAULT_LOOKBACK_DAYS,
   usageSince = null,
   stateDir = '',
-  now = Date.now(),
+  now,
   refreshPersonalQuota = true,
   forcePersonalQuota = false,
   personalQuotaFetch = null,
   personalQuotaTimeoutMs = undefined,
   readKeyring = undefined,
   freshSystemCredential = false,
+  persistCache = true,
+  multiGroup = undefined,
 } = {}) {
+  const hasExplicitNow = now !== undefined;
+  const startNow = hasExplicitNow ? now : Date.now();
+  let effectiveMultiGroup = Boolean(multiGroup);
+  if (multiGroup === undefined && home) {
+    try {
+      const cfgPath = join(home, '.config', 'agy-family', 'client.json');
+      if (existsSync(cfgPath)) {
+        const rawCfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
+        if (Array.isArray(rawCfg?.memberships) && rawCfg.memberships.length > 1) {
+          effectiveMultiGroup = true;
+        }
+      }
+    } catch {
+      // Fall back to single-group attribution if client.json is unreadable.
+    }
+  }
   // Normal scans consume verified snapshots only. Legacy embedders can supply
   // their own transport explicitly; never initiate an OAuth exchange from a hook.
   if (refreshPersonalQuota !== false && typeof personalQuotaFetch === 'function') {
@@ -168,7 +186,7 @@ export async function buildSyncPayload({
         home,
         stateDir,
         expectedEmailHash: quotaExpectedHash,
-        now,
+        now: startNow,
         force: forcePersonalQuota === true,
         fetchFn: personalQuotaFetch || undefined,
         env: personalQuotaFetch ? {} : undefined,
@@ -190,12 +208,12 @@ export async function buildSyncPayload({
     trustHostedSources: Boolean(trustHostedSources),
     forceRead: fullSync,
   });
-  const sinceMs = now - Math.max(1, Number(lookbackDays) || DEFAULT_LOOKBACK_DAYS) * 24 * 60 * 60 * 1000;
+  const sinceMs = startNow - Math.max(1, Number(lookbackDays) || DEFAULT_LOOKBACK_DAYS) * 24 * 60 * 60 * 1000;
   const memberUsageSinceMs =
     usageSince !== null && usageSince !== undefined && Number.isFinite(Number(usageSince)) && Number(usageSince) > 0
       ? toHourBucketMs(Number(usageSince))
       : null;
-  const allBuckets = aggregateHourlyBuckets(scan.entries, { sinceMs, now, preserveSurface: true });
+  const allBuckets = aggregateHourlyBuckets(scan.entries, { sinceMs, now: startNow, preserveSurface: true });
 
   const detected =
     activeEmailHash !== null && activeEmailHash !== undefined
@@ -216,10 +234,12 @@ export async function buildSyncPayload({
           hintEmail,
           ideStateDbPath,
           sqlJsModule,
-          now,
+          ...(hasExplicitNow ? { now } : {}),
           ...(readKeyring !== undefined ? { readSystemCredential: readKeyring } : {}),
           freshSystemCredential,
+          persistCache,
         });
+  const postScanNow = hasExplicitNow ? now : Math.max(startNow, Date.now());
 
   const verifiedHosted = Array.isArray(scan.verifiedHostedSources) ? scan.verifiedHostedSources : [];
   const primaryActiveHash =
@@ -231,7 +251,7 @@ export async function buildSyncPayload({
       : detected.source || 'none';
   const activeBySource = { ...(detected.bySource || {}) };
   if (cleanExpected) {
-    const cliFallback = detected.bySource?.cli || detected.emailHash || null;
+    const cliFallback = detected.bySource?.cli || (detected.emailHash === cleanExpected ? cleanExpected : null);
     for (const src of USAGE_SOURCES) {
       if (!isHostedUsageSource(src)) continue;
       if (verifiedHosted.includes(src)) {
@@ -248,7 +268,8 @@ export async function buildSyncPayload({
     activeBySource,
     syncedHashes,
     ledger: accountLedger,
-    now,
+    multiGroup: effectiveMultiGroup,
+    now: postScanNow,
   });
 
   // Apply usageSince cutoff AFTER account attribution so account-ledger.json still tracks full
@@ -260,7 +281,7 @@ export async function buildSyncPayload({
       : attr.buckets;
 
   const useDelta = !fullSync && syncedHashes && typeof syncedHashes === 'object';
-  const nativeForks = describeNativeForks(scan, attr, allBuckets, attributedBuckets, { sinceMs, now, memberUsageSinceMs });
+  const nativeForks = describeNativeForks(scan, attr, allBuckets, attributedBuckets, { sinceMs, now: startNow, memberUsageSinceMs });
   let previous = useDelta ? syncedHashes : null;
   if (resendNativeForks && previous && nativeForks?.affected) {
     previous = { ...previous };
@@ -269,7 +290,7 @@ export async function buildSyncPayload({
   const diff = diffSyncBuckets(attributedBuckets, previous, { fullSync: !useDelta });
   if (nativeForks) nativeForks.complete = diff.buckets.filter(b => b.forkCopies).length === nativeForks.affected;
   const nextSyncedHashes =
-    attr.hasMismatchSource && syncedHashes && typeof syncedHashes === 'object'
+    (attr.hasMismatchSource || attr.hasDeferredUnknown) && syncedHashes && typeof syncedHashes === 'object'
       ? { ...syncedHashes, ...diff.nextSyncedHashes }
       : diff.nextSyncedHashes;
 
@@ -281,10 +302,20 @@ export async function buildSyncPayload({
     }
   }
 
+  const diffHasVerifiedBuckets =
+    diff.buckets.length > 0 &&
+    Boolean(attr.verifiedBucketKeys && diff.buckets.some((b) => attr.verifiedBucketKeys.has(bucketKey(b))));
+  const diffHasUnverifiedOnlyOnMismatch =
+    diff.buckets.length > 0 &&
+    !diffHasVerifiedBuckets &&
+    cleanExpected &&
+    attr.accountStatus === 'mismatch';
   const effectiveStatus =
-    diff.buckets.length > 0 && cleanExpected && attr.accountStatus === 'mismatch'
+    diffHasVerifiedBuckets && cleanExpected && attr.accountStatus === 'mismatch'
       ? 'verified'
-      : attr.accountStatus;
+      : diffHasUnverifiedOnlyOnMismatch
+        ? 'unknown'
+        : attr.accountStatus;
   // On account mismatch, send an opaque non-PII sentinel hash (derived only from the board's own expectedEmailHash)
   // so the server reliably marks `mismatch` (including older boards) without exposing the member's unrelated personal
   // account email hash to offline dictionary reversal.
@@ -292,11 +323,13 @@ export async function buildSyncPayload({
     ? createHash('sha256').update(`agy-family-mismatch:${cleanExpected}`).digest('hex')
     : null;
   const effectiveReportedHash =
-    diff.buckets.length > 0 && cleanExpected && attr.accountStatus === 'mismatch'
+    diffHasVerifiedBuckets && cleanExpected && attr.accountStatus === 'mismatch'
       ? cleanExpected
       : effectiveStatus === 'mismatch'
         ? mismatchSentinelHash
-        : primaryActiveHash || null;
+        : effectiveStatus === 'unknown'
+          ? null
+          : primaryActiveHash || null;
 
   const rawPlat = typeof process !== 'undefined' ? process.platform : '';
   const platformLabel = rawPlat === 'darwin' ? 'macOS' : rawPlat === 'win32' ? 'Windows' : rawPlat === 'linux' ? 'Linux' : '';
@@ -305,12 +338,12 @@ export async function buildSyncPayload({
   const subscriptionQuota = cleanExpected && extractLocalSubscriptionQuota({
     home,
     expectedEmailHash: cleanExpected,
-    now,
+    now: postScanNow,
   });
 
   const effectiveDeviceId = String(deviceId || deriveAnonymousDeviceId()).slice(0, 32);
   const canSendOdometer = Boolean(scan.complete && !(attr.pausedByMismatch && diff.buckets.length === 0));
-  const sessionCutoffMs = now - 30 * 24 * 60 * 60 * 1000;
+  const sessionCutoffMs = postScanNow - 30 * 24 * 60 * 60 * 1000;
   // Anonymous per-conversation odometer: hashes `deviceId|source:filename` locally so zero filenames/paths leave the device.
   const sessionWatermarks = canSendOdometer && Array.isArray(scan.fileSummaries)
     ? scan.fileSummaries
@@ -342,9 +375,13 @@ export async function buildSyncPayload({
       source: primarySource,
       status: effectiveStatus,
     },
-    syncedAt: now,
-    ...(scan.complete && ['verified', 'unbound', 'mismatch'].includes(effectiveStatus) && lookbackDays >= 7
-      ? { usageThroughAt: now } : {}),
+    syncedAt: postScanNow,
+    ...(scan.complete &&
+    !attr.hasDeferredUnknown &&
+    ['verified', 'unbound', 'mismatch'].includes(effectiveStatus) &&
+    lookbackDays >= 7
+      ? { usageThroughAt: postScanNow }
+      : {}),
     lookbackDays: Math.max(1, Number(lookbackDays) || DEFAULT_LOOKBACK_DAYS),
     odometer: canSendOdometer ? scan.odometer || { dbFiles: 0, allTimeSteps: 0, allTimeTokens: 0 } : null,
     ...(nativeForks ? { nativeForks } : {}),

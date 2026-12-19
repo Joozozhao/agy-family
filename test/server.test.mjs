@@ -8141,7 +8141,6 @@ test('self-hosted server-node hardening: 0o600 DB permissions, Brotli/Gzip compr
   const { brotliDecompressSync, gunzipSync } = await import('node:zlib');
 
   const dir = mkdtempSync(join(tmpdir(), 'agf-server-node-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const dbPath = join(dir, 'data', 'family.db');
 
   const inst = await startNodeServer({
@@ -8151,7 +8150,12 @@ test('self-hosted server-node hardening: 0o600 DB permissions, Brotli/Gzip compr
     adminKey: 'adm_stage3_test',
     disableBackgroundJobs: true,
   });
-  t.after(() => inst.close());
+  t.after(async () => {
+    await inst.close();
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {}
+  });
 
   const baseUrl = `http://127.0.0.1:${inst.port}`;
 
@@ -8347,7 +8351,9 @@ test('Stage 6 hardening: agy-family backup CLI works locally, via explicit --url
   });
   t.after(async () => {
     await inst.close();
-    rmSync(tmp, { recursive: true, force: true });
+    try {
+      rmSync(tmp, { recursive: true, force: true });
+    } catch {}
   });
 
   // backupTo('') must reject before resolve('') turns empty string into process.cwd()

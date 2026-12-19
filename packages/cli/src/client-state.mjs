@@ -1018,12 +1018,20 @@ export async function pushClientSync({ cfg, payload, nextSyncedHashes, attribute
       if (captureUnconfirmed(bases, pending, scan, attributedHashes, canReplay)) saveBasis();
     }
   }
+  const coverageSatisfied = Boolean(
+    (outgoing.usageThroughAt && (result.usageThroughAt === undefined || result.usageThroughAt !== null)) ||
+      (!deferred &&
+        !result.resendNativeForks &&
+        scan?.complete &&
+        (Number(outgoing.lookbackDays) || 0) >= 7 &&
+        !payload.usageThroughAt),
+  );
   return {
     ...result,
     expiredBucketCount: expired.size,
     lowerBoundBucketCount: Object.values(bases).filter(b => !b.rows).length,
-    usageSyncComplete: Boolean(outgoing.usageThroughAt && !pending.size &&
-      result.acceptedBuckets === outgoing.buckets.length &&
-      (result.usageThroughAt === undefined || result.usageThroughAt !== null)),
+    usageSyncComplete: Boolean(
+      coverageSatisfied && !pending.size && result.acceptedBuckets === outgoing.buckets.length,
+    ),
   };
 }

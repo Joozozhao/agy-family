@@ -227,6 +227,7 @@ function readEmailHashFromSystemCredential({
   now = Date.now(),
   cachedSystemCred = null,
   freshSystemCredential = false,
+  persistCache = true,
   execFileSyncFn = undefined,
 } = {}) {
   const scopeFp = fingerprintCredentialUserScope({ home, platform, env });
@@ -246,7 +247,9 @@ function readEmailHashFromSystemCredential({
   });
   const email = secret ? extractEmailFromSystemCredentialSecret(secret) : '';
   const emailHash = email ? hashEmailSha256(email) || '' : '';
-  writeSystemCredentialAccountCache(emailHash, { home, scopeFp, now });
+  if (persistCache !== false) {
+    writeSystemCredentialAccountCache(emailHash, { home, scopeFp, now });
+  }
   return emailHash;
 }
 
@@ -340,9 +343,17 @@ export function readEmailFromOAuthTokenFile(tokPath) {
     }
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return { email: '', mtimeMs: 0 };
+    const token = parsed.token && typeof parsed.token === 'object' ? parsed.token : parsed;
     const email =
-      normalizeEmail(parsed.id_token_email || parsed.email || parsed.token?.email || '') ||
-      decodeJwtEmailUnsafe(parsed.id_token || parsed.token?.id_token || '');
+      normalizeEmail(
+        parsed.id_token_email ||
+          parsed.email ||
+          parsed.account?.email ||
+          token.email ||
+          token.id_token_email ||
+          '',
+      ) ||
+      decodeJwtEmailUnsafe(parsed.id_token || parsed.idToken || token.id_token || token.idToken || '');
     return { email, mtimeMs: email ? safeMtimeMs(tokPath) : 0 };
   } catch {
     return { email: '', mtimeMs: 0 };
@@ -352,7 +363,9 @@ export function readEmailFromOAuthTokenFile(tokPath) {
 export function readEmailFromCliTokenFile(home) {
   const candidates = [
     join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+    join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified'),
     join(home, '.gemini', 'jetski-standalone-oauth-token'),
+    join(home, '.gemini', 'jetski-standalone-oauth-token-unified'),
   ];
   let best = { email: '', mtimeMs: 0 };
   for (const tokPath of candidates) {
@@ -391,7 +404,7 @@ export function inspectHostedRootAuth(conversationsDir) {
   }
 
   let best = { email: '', mtimeMs: 0 };
-  for (const filename of ['antigravity-oauth-token', 'acp_token.json']) {
+  for (const filename of ['antigravity-oauth-token', 'antigravity-oauth-token-unified', 'acp_token.json']) {
     const res = readEmailFromOAuthTokenFile(join(appDataDir, filename));
     if (res.email && res.mtimeMs >= best.mtimeMs) {
       best = res;
@@ -571,12 +584,15 @@ export async function detectLocalActiveAccountHash({
   sqlJsModule = null,
   platform = process.platform,
   env = process.env,
-  now = Date.now(),
+  now,
   readSystemCredential = undefined,
   freshSystemCredential = false,
+  persistCache = true,
   execFileSyncFn = undefined,
   maxCacheAgeMs = ACTIVE_CACHE_TTL_MS,
 } = {}) {
+  const hasExplicitNow = now !== undefined;
+  const startNow = hasExplicitNow ? now : Date.now();
   const cleanExpected = normalizeSha256Hex(expectedEmailHash);
   const explicitHint = normalizeSha256Hex(hintEmailHash) || hashEmailSha256(hintEmail) || '';
 
@@ -646,7 +662,8 @@ export async function detectLocalActiveAccountHash({
     ideMtimeMs = chosen.mtimeMs;
   }
 
-  const cached = readActiveAccountCache(home, now, maxCacheAgeMs);
+  const effectiveNow = hasExplicitNow ? now : Math.max(startNow, Date.now());
+  const cached = readActiveAccountCache(home, effectiveNow, maxCacheAgeMs);
   // The legacy Windows slot may still identify the previous account long
   // after a switch (#33). Until the next official login check, prefer the
   // last direct observation within the normal, bounded account-cache TTL.
@@ -670,9 +687,10 @@ export async function detectLocalActiveAccountHash({
       home,
       platform,
       env,
-      now,
+      now: effectiveNow,
       cachedSystemCred: cached.systemCred,
       freshSystemCredential,
+      persistCache,
       execFileSyncFn,
     });
     if (sysHash) {
@@ -684,7 +702,7 @@ export async function detectLocalActiveAccountHash({
   const resolvedDesktop = ideHash || cached.desktop || cached.ide || explicitHint || cliHash || cached.any || null;
   const resolvedDesktopApp = desktopAppHash || (ideStateHash ? null : cached.desktop || null);
   const resolvedIde = ideStateHash || cached.ide || null;
-  const resolvedCli = explicitHint || cliHash || cached.cli || ideHash || cached.any || null;
+  const resolvedCli = explicitHint || cliHash || cached.cli || null;
   // Surface-strict hashes with zero cross-surface fallback (used by PreInvocation lock & version-gate
   // checks so a personal login on IDE/Desktop can never exempt a locked CLI session, or vice versa).
   const strictBySource = {
@@ -841,6 +859,7 @@ export function applyAccountAttributionFilter(
     activeBySource = null,
     syncedHashes = null,
     ledger = null,
+    multiGroup = false,
     now = Date.now(),
   } = {},
 ) {
@@ -856,6 +875,8 @@ export function applyAccountAttributionFilter(
       accountStatus: 'unbound',
       pausedByMismatch: false,
       hasMismatchSource: false,
+      hasDeferredUnknown: false,
+      verifiedBucketKeys: new Set(),
       nextLedger: ledger || null,
     };
   }
@@ -890,6 +911,8 @@ export function applyAccountAttributionFilter(
   }
 
   let hasMismatchSource = Boolean(primaryActive && primaryActive !== expected);
+  let hasDeferredUnknown = false;
+  const verifiedBucketKeys = new Set();
   const adjusted = [];
 
   for (const b of rawBuckets || []) {
@@ -949,6 +972,53 @@ export function applyAccountAttributionFilter(
       continue;
     }
 
+    // On a multi-group machine (#17), if a surface's active account is temporarily unknown (`!sourceActive`),
+    // never let another group's active Desktop/IDE login claim that surface's unattributed delta (nor poison `excluded`).
+    // Hold `nextLastRaw[key]` at its previous verified watermark until the surface's identity resolves.
+    if (!sourceActive && multiGroup) {
+      const prevRaw = validPrev ? nextLastRaw[key] : null;
+      if (!prevRaw) {
+        if (cur.in + cur.out + cur.cache > 0 || cur.steps > 0) {
+          hasDeferredUnknown = true;
+        }
+        continue;
+      }
+      if (
+        cur.in > prevRaw.in ||
+        cur.out > prevRaw.out ||
+        cur.cache > prevRaw.cache ||
+        cur.think > prevRaw.think ||
+        cur.steps > prevRaw.steps
+      ) {
+        hasDeferredUnknown = true;
+      }
+      const ex = nextExcluded[key] || { in: 0, out: 0, cache: 0, think: 0, steps: 0 };
+      const inputTokens = Math.max(0, prevRaw.in - ex.in);
+      const outputTokens = Math.max(0, prevRaw.out - ex.out);
+      const cacheReadTokens = Math.max(0, prevRaw.cache - ex.cache);
+      const thinkingTokens = Math.max(0, prevRaw.think - ex.think);
+      const steps = Math.max(0, prevRaw.steps - ex.steps);
+      if (inputTokens + outputTokens + cacheReadTokens === 0 && steps === 0) continue;
+      verifiedBucketKeys.add(legacyKey);
+      adjusted.push({
+        hourMs: b.hourMs,
+        source: b.source,
+        model: b.model,
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        thinkingTokens,
+        steps: Math.max(1, steps),
+        estUsd: estimateUsageUsd({
+          model: b.model,
+          input: inputTokens,
+          output: outputTokens,
+          cacheRead: cacheReadTokens,
+        }),
+      });
+      continue;
+    }
+
     nextLastRaw[key] = cur;
     const ex = nextExcluded[key] || { in: 0, out: 0, cache: 0, think: 0, steps: 0 };
     const inputTokens = Math.max(0, cur.in - ex.in);
@@ -958,6 +1028,10 @@ export function applyAccountAttributionFilter(
     const steps = Math.max(0, cur.steps - ex.steps);
 
     if (inputTokens + outputTokens + cacheReadTokens === 0 && steps === 0) continue;
+
+    if (sourceActive === expected) {
+      verifiedBucketKeys.add(legacyKey);
+    }
 
     adjusted.push({
       hourMs: b.hourMs,
@@ -995,6 +1069,8 @@ export function applyAccountAttributionFilter(
     accountStatus,
     pausedByMismatch,
     hasMismatchSource,
+    hasDeferredUnknown,
+    verifiedBucketKeys,
     nextLedger: {
       expectedEmailHash: expected,
       initialized: true,

@@ -13,6 +13,24 @@ import { claimAutoSyncSlot, resolveSyncIntervalSeconds } from '../../core/src/sy
 
 const resolveStateDir = (home, stateDir = '') => stateDir || join(home, '.config', 'agy-family');
 
+export function hasHttpProxyEnv(env = process.env) {
+  if (!env || typeof env !== 'object') return false;
+  return [env.HTTPS_PROXY, env.https_proxy, env.HTTP_PROXY, env.http_proxy].some(
+    (v) => typeof v === 'string' && v.trim() !== '',
+  );
+}
+
+export function supportsNodeUseEnvProxy() {
+  return Boolean(process.allowedNodeEnvironmentFlags?.has?.('--use-env-proxy'));
+}
+
+export function withNodeEnvProxy(env = process.env) {
+  if (!env || typeof env !== 'object') return env;
+  if (env.NODE_USE_ENV_PROXY !== undefined) return env;
+  if (!hasHttpProxyEnv(env) || !supportsNodeUseEnvProxy()) return env;
+  return { ...env, NODE_USE_ENV_PROXY: '1' };
+}
+
 function lastSyncErrorPath(home, stateDir = '') {
   return join(resolveStateDir(home, stateDir), 'last-sync-error.json');
 }
@@ -203,7 +221,12 @@ export function wakePendingSync({
       const spawnArgs = targetMembershipId
         ? [cliPath, 'drain-pending', worker, targetMembershipId]
         : [cliPath, 'drain-pending', worker];
-      const child = spawnFn(executable, spawnArgs, { detached: true, stdio: 'ignore', windowsHide: true });
+      const nextEnv = withNodeEnvProxy(process.env);
+      const spawnOpts =
+        nextEnv !== process.env
+          ? { detached: true, stdio: 'ignore', windowsHide: true, env: nextEnv }
+          : { detached: true, stdio: 'ignore', windowsHide: true };
+      const child = spawnFn(executable, spawnArgs, spawnOpts);
       child.on?.('error', () => {});
       child.unref();
       db.prepare('UPDATE pending SET worker=?, pid=?, lease_until=? WHERE id=1').run(

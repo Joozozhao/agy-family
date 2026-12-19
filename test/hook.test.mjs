@@ -2021,3 +2021,150 @@ test('deployToCloudflare reconciles mixed Web Deploy Hook + CLI D1 duplicate-col
     /D1 migration failed: Authentication error/,
   );
 });
+
+test('#44: withNodeEnvProxy propagates HTTP(S)_PROXY to background workers and CLI fetches remote boards through HTTP_PROXY automatically', async (t) => {
+  const {
+    hasHttpProxyEnv,
+    supportsNodeUseEnvProxy,
+    withNodeEnvProxy,
+    wakePendingSync,
+  } = await import('../packages/cli/src/pending-sync.mjs');
+  const { execFile } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const { promisify } = await import('node:util');
+  const http = await import('node:http');
+  const net = await import('node:net');
+  const execFileAsync = promisify(execFile);
+
+  // 1. Unit checks: no-op when unset, respects explicit NODE_USE_ENV_PROXY=0, sets '1' when proxy is present
+  const cleanEnv = { PATH: '/usr/bin' };
+  assert.equal(hasHttpProxyEnv(cleanEnv), false);
+  assert.equal(withNodeEnvProxy(cleanEnv), cleanEnv, 'must return identical env object when no proxy is configured');
+
+  const optOutEnv = { HTTP_PROXY: 'http://127.0.0.1:7897', NODE_USE_ENV_PROXY: '0' };
+  assert.equal(withNodeEnvProxy(optOutEnv), optOutEnv, 'must respect explicit NODE_USE_ENV_PROXY=0 opt-out');
+
+  const proxyEnv = { HTTPS_PROXY: '   ', http_proxy: 'http://127.0.0.1:7897' };
+  assert.equal(hasHttpProxyEnv(proxyEnv), true, 'whitespace HTTPS_PROXY must not shadow valid http_proxy');
+  if (supportsNodeUseEnvProxy()) {
+    assert.equal(withNodeEnvProxy(proxyEnv).NODE_USE_ENV_PROXY, '1');
+  }
+
+  // 2. wakePendingSync forwards NODE_USE_ENV_PROXY=1 in child env when HTTP_PROXY is active
+  const home = mkdtempSync(join(tmpdir(), 'agf-44-proxy-'));
+  const tunnelSockets = new Set();
+  let upstream = null;
+  let proxy = null;
+  t.after(async () => {
+    for (const sock of tunnelSockets) {
+      try {
+        sock.destroy();
+      } catch {}
+    }
+    proxy?.closeAllConnections?.();
+    upstream?.closeAllConnections?.();
+    await Promise.all([
+      proxy ? new Promise((r) => proxy.close(r)) : Promise.resolve(),
+      upstream ? new Promise((r) => upstream.close(r)) : Promise.resolve(),
+    ]);
+    try {
+      rmSync(home, { recursive: true, force: true });
+    } catch {}
+  });
+
+  let spawnedOpts = null;
+  const origHttpProxy = process.env.HTTP_PROXY;
+  const origNodeUseProxy = process.env.NODE_USE_ENV_PROXY;
+  try {
+    process.env.HTTP_PROXY = 'http://127.0.0.1:7897';
+    delete process.env.NODE_USE_ENV_PROXY;
+    wakePendingSync({
+      home,
+      cfg: { url: 'https://fam.example.test', token: 'agf_tok_44' },
+      cliPath: '/bin/cli.mjs',
+      enqueue: true,
+      spawnFn(_exe, _args, opts) {
+        spawnedOpts = opts;
+        return { pid: process.pid, unref() {} };
+      },
+    });
+  } finally {
+    if (origHttpProxy === undefined) delete process.env.HTTP_PROXY;
+    else process.env.HTTP_PROXY = origHttpProxy;
+    if (origNodeUseProxy === undefined) delete process.env.NODE_USE_ENV_PROXY;
+    else process.env.NODE_USE_ENV_PROXY = origNodeUseProxy;
+  }
+  if (supportsNodeUseEnvProxy()) {
+    assert.equal(spawnedOpts?.env?.NODE_USE_ENV_PROXY, '1');
+  }
+
+  // 3. End-to-end CLI verification: `agy-family status --url http://board.proxy44.invalid` succeeds via HTTP_PROXY tunnel
+  if (!supportsNodeUseEnvProxy()) return;
+
+  upstream = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json', Connection: 'close' });
+    res.end(
+      JSON.stringify({
+        boardTitle: 'WSL Proxy Family',
+        period: 'today',
+        totals: { tokens: 1000, steps: 2, estUsd: 0.05 },
+        members: [],
+      }),
+    );
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+
+  const connectTargets = [];
+  proxy = http.createServer((req, res) => {
+    connectTargets.push(req.url);
+    res.writeHead(200, { 'Content-Type': 'application/json', Connection: 'close' });
+    res.end(
+      JSON.stringify({
+        boardTitle: 'WSL Proxy Family',
+        period: 'today',
+        totals: { tokens: 1000, steps: 2, estUsd: 0.05 },
+        members: [],
+      }),
+    );
+  });
+  proxy.on('connect', (req, clientSock, head) => {
+    connectTargets.push(req.url);
+    tunnelSockets.add(clientSock);
+    clientSock.on('close', () => tunnelSockets.delete(clientSock));
+    const upSock = net.connect(upstream.address().port, '127.0.0.1', () => {
+      clientSock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head?.length) upSock.write(head);
+      upSock.pipe(clientSock);
+      clientSock.pipe(upSock);
+    });
+    tunnelSockets.add(upSock);
+    upSock.on('close', () => tunnelSockets.delete(upSock));
+    upSock.on('error', () => {
+      try {
+        clientSock.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+      } catch {
+        clientSock.destroy();
+      }
+    });
+    clientSock.on('error', () => upSock.destroy());
+  });
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+
+  const cliBin = fileURLToPath(new URL('../packages/cli/bin/agy-family.mjs', import.meta.url));
+  const proxyUrl = `http://127.0.0.1:${proxy.address().port}`;
+  const cleanChildEnv = {
+    PATH: process.env.PATH,
+    SystemRoot: process.env.SystemRoot || '',
+    HOME: home,
+    USERPROFILE: home,
+    HTTP_PROXY: proxyUrl,
+    HTTPS_PROXY: proxyUrl,
+  };
+  const { stdout } = await execFileAsync(
+    process.execPath,
+    [cliBin, 'status', '--url', 'http://board.proxy44.invalid', '--view-key', 'vk_proxy44_test'],
+    { env: cleanChildEnv, encoding: 'utf8', timeout: 15_000 },
+  );
+  assert.ok(connectTargets.some((u) => u.includes('board.proxy44.invalid')), 'CLI fetch must route through HTTP_PROXY');
+  assert.match(stdout, /WSL Proxy Family/);
+});

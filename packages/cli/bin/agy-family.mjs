@@ -65,10 +65,13 @@ import { openUrlInSystemBrowser } from '../src/browser.mjs';
 import {
   clearLastSyncError,
   drainPendingSync,
+  hasHttpProxyEnv,
   recordLastSyncError,
+  supportsNodeUseEnvProxy,
   wakePendingSync,
   withClientConfigLock,
   withClientSyncLock,
+  withNodeEnvProxy,
 } from '../src/pending-sync.mjs';
 import { formatDoctorReport, resolveActiveSyncError, runFamilyDoctor } from '../src/doctor.mjs';
 import { formatPendingWindow } from '../../core/src/quota-display.mjs';
@@ -790,6 +793,7 @@ async function uploadUsage({
     stateDir,
     refreshPersonalQuota: false,
     freshSystemCredential: dryRun || !quiet,
+    persistCache: !dryRun,
   });
 
   if (probe?.requested && !probe.captured) delete payload.subscriptionQuota;
@@ -1005,6 +1009,7 @@ async function runHookCommand(eventArg) {
               const now = Date.now();
               if (!prev?.ts || now - Number(prev.ts) >= hostPushIntervalMs) {
                 writePrivateJson(throttlePath, { ts: now });
+                const nextEnv = withNodeEnvProxy(process.env);
                 const child = spawn(
                   process.execPath,
                   [THIS_CLI_PATH, 'master', 'sync', '--url', normUrl, '--quiet', '--no-probe'],
@@ -1012,6 +1017,7 @@ async function runHookCommand(eventArg) {
                     detached: true,
                     stdio: 'ignore',
                     windowsHide: true,
+                    ...(nextEnv !== process.env ? { env: nextEnv } : {}),
                   },
                 );
                 child.unref();
@@ -1061,7 +1067,7 @@ async function runHookCommand(eventArg) {
               detached: true,
               stdio: 'ignore',
               windowsHide: true,
-              env: { ...process.env, AGY_FAMILY_SYNC_CLAIMED: '1' },
+              env: withNodeEnvProxy({ ...process.env, AGY_FAMILY_SYNC_CLAIMED: '1' }),
             });
             child.unref();
           }
@@ -1429,9 +1435,48 @@ async function bindMasterAccountLocally({
   return saved;
 }
 
+const LOCAL_ONLY_COMMANDS = new Set([
+  'help',
+  '--help',
+  '-h',
+  '--version',
+  '-v',
+  'audit',
+  'hook',
+  'uninstall',
+  'trust-hosted',
+]);
+
 async function main() {
   const args = process.argv.slice(2);
   const cmd = args[0] || 'help';
+
+  const isLocalHookEvent = cmd === 'hook-run' && (args[1] === 'stop' || args[1] === 'statusline');
+  const hasPreloadImport = process.execArgv.some((a) => a === '--import' || a.startsWith('--import='));
+  if (
+    !LOCAL_ONLY_COMMANDS.has(cmd) &&
+    !isLocalHookEvent &&
+    !hasPreloadImport &&
+    !process.env.AGY_TEST_PROFILE &&
+    !process.env.AGY_FAMILY_PROXY_BOOTSTRAPPED &&
+    process.env.NODE_USE_ENV_PROXY === undefined &&
+    !process.execArgv.includes('--use-env-proxy') &&
+    hasHttpProxyEnv(process.env) &&
+    supportsNodeUseEnvProxy()
+  ) {
+    const proxied = spawnSync(process.execPath, [...process.execArgv, THIS_CLI_PATH, ...args], {
+      stdio: 'inherit',
+      windowsHide: true,
+      env: {
+        ...process.env,
+        NODE_USE_ENV_PROXY: '1',
+        AGY_FAMILY_PROXY_BOOTSTRAPPED: '1',
+      },
+    });
+    if (!proxied.error) {
+      process.exit(proxied.status ?? (proxied.signal ? 1 : 0));
+    }
+  }
 
   // Keep the preview alias. Signing in is local and independent of any board.
   if (cmd === 'login' || cmd === 'logout') return runQuotaAuthCommand(cmd, args.slice(1));

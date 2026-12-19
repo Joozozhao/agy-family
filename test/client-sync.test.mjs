@@ -17,10 +17,21 @@ import { makeStepMetadata } from './fixtures/usage.mjs';
 
 const runNode = promisify(execFile);
 const cli = fileURLToPath(new URL('../packages/cli/bin/agy-family.mjs', import.meta.url));
-const preload = fileURLToPath(new URL('./fixtures/isolated-cli.mjs', import.meta.url));
+const preload = new URL('./fixtures/isolated-cli.mjs', import.meta.url).href;
+function safeRmDir(dir) {
+  try {
+    rmSync(dir, { recursive: true, force: true });
+  } catch {
+    setImmediate(() => {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {}
+    });
+  }
+}
 function profile(t) {
   const home = mkdtempSync(join(tmpdir(), 'agf-client-'));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
+  t.after(() => safeRmDir(home));
   mkdirSync(clientConfigDir(home), { recursive: true });
   return home;
 }
@@ -153,7 +164,7 @@ test('CLI credentials follow the complete selected board URL and explicit keys w
     );
   });
   await new Promise((ready) => server.listen(0, '127.0.0.1', ready));
-  t.after(() => new Promise((done) => server.close(done)));
+  t.after(() => new Promise((done) => { server.closeAllConnections?.(); server.close(done); }));
   const origin = `http://127.0.0.1:${server.address().port}`;
   const a = `${origin}/team`, b = `${origin}/Team`, other = `${origin}/other`;
   const hosts = { active: 'a', hosts: [{ id: 'a', url: `${a}/`, adminKey: 'a-key' }, { id: 'b', url: b, adminKey: 'b-key' }] };
@@ -405,7 +416,7 @@ test('CLI and hook confirm binding before first hosted sync, preserve native cov
     }
   });
   await new Promise((done) => server.listen(0, '127.0.0.1', done));
-  t.after(() => new Promise((done) => server.close(done)));
+  t.after(() => new Promise((done) => { server.closeAllConnections?.(); server.close(done); }));
   const origin = 'http://127.0.0.1:' + server.address().port;
   async function check(hook, parentAlias) {
     const home = profile(t);
@@ -1114,7 +1125,7 @@ test('v0.7.11 audit #1: pushClientSync handles !canReplay (unknown account) clea
   const { pushClientSync, readJsonSafe, clientConfigDir } = await import('../packages/cli/src/client-state.mjs');
   const { bucketKey, bucketFingerprint, hashEmailSha256 } = await import('../packages/core/src/index.mjs');
   const home = mkdtempSync(join(tmpdir(), 'agf-audit1-replay-'));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
+  t.after(() => safeRmDir(home));
   const dir = clientConfigDir(home);
   mkdirSync(dir, { recursive: true });
 

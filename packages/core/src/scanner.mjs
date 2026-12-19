@@ -657,7 +657,8 @@ export async function scanLocalUsage({
       const fingerprints = [];
       let readOk = false;
       try {
-        const blobs = activeReader.readStepMetadata(fullPath);
+        const readPath = isSymlink ? (resolvedRealFile || realpathSync.native(fullPath)) : fullPath;
+        const blobs = activeReader.readStepMetadata(readPath);
         scannedDbs += 1;
         readOk = true;
         for (const blob of blobs) {

@@ -16,7 +16,17 @@ import { makeStepMetadata } from './fixtures/usage.mjs';
 
 function profile(t) {
   const home = mkdtempSync(join(tmpdir(), 'agf-coverage-'));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
+  t.after(() => {
+    try {
+      rmSync(home, { recursive: true, force: true });
+    } catch {
+      setImmediate(() => {
+        try {
+          rmSync(home, { recursive: true, force: true });
+        } catch {}
+      });
+    }
+  });
   mkdirSync(clientConfigDir(home), { recursive: true });
   return home;
 }

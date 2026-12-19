@@ -3001,3 +3001,276 @@ test('scanLocalUsage invalidates warm cache when a symlinked DB accumulates unch
     db.close();
   }
 });
+
+test('#43: buildSyncPayload resamples live clock after scanLocalUsage and never lets stale Desktop app_storage poison CLI attribution', async (t) => {
+  const {
+    ingestStatusLineQuotaPayload,
+    defaultDesktopAppStoragePaths,
+    writeActiveAccountCache,
+  } = await import('../packages/core/src/index.mjs');
+  const home = mkdtempSync(join(tmpdir(), 'agf-43-race-'));
+  t.after(() => {
+    try {
+      rmSync(home, { recursive: true, force: true });
+    } catch {}
+  });
+
+  const familyEmail = 'fam.cli43@example.test';
+  const staleDesktopEmail = 'other.groupb@example.test';
+  const familyHash = hashEmailSha256(familyEmail);
+  const staleDesktopHash = hashEmailSha256(staleDesktopEmail);
+
+  // Desktop App (`app_storage.json`) holds a stale different account (e.g. another family group or personal email)
+  const appStorageFile = defaultDesktopAppStoragePaths({ home })[0];
+  mkdirSync(join(appStorageFile, '..'), { recursive: true });
+  writeFileSync(appStorageFile, JSON.stringify({ 'agy.onboarding.lastLoginUsername': staleDesktopEmail }));
+
+  const cliConvDir = join(home, '.gemini', 'antigravity-cli', 'conversations');
+  mkdirSync(cliConvDir, { recursive: true });
+  writeFileSync(join(cliConvDir, 'live-cli.db'), 'sqlite-fixture');
+
+  // 1. Mid-scan statusline write (`observedAt > scanStartNow`): must NOT be discarded as "from the future"!
+  let midScanWroteAt = 0;
+  const slowReader = {
+    readStepMetadata() {
+      const start = Date.now();
+      while (Date.now() - start < 15) {
+        // Busy-wait 15ms so statusline observedAt is strictly greater than buildSyncPayload entry Date.now().
+      }
+      midScanWroteAt = Date.now();
+      writeActiveAccountCache(familyHash, { home, slot: 'cli', source: 'statusline', now: midScanWroteAt });
+      ingestStatusLineQuotaPayload(
+        {
+          email: familyEmail,
+          quota: { 'gemini-weekly': { remaining_fraction: 0.64 } },
+        },
+        { home, now: midScanWroteAt },
+      );
+      return [makeStepMetadata({ tsMs: midScanWroteAt - 1000, modelEnum: 1535, input: 12_000, output: 1_200, cacheRead: 0 })];
+    },
+  };
+
+  const synced = await buildSyncPayload({
+    deviceId: 'dev_43',
+    clientKind: 'cli',
+    home,
+    roots: [{ source: 'cli', dir: cliConvDir }],
+    reader: slowReader,
+    expectedEmailHash: familyHash,
+    refreshPersonalQuota: false,
+    readKeyring: false,
+  });
+
+  assert.equal(synced.payload.account.status, 'verified', 'mid-scan statusline refresh must remain valid after scan completes');
+  assert.equal(synced.payload.buckets.length, 1, 'active CLI turn must not be falsely excluded');
+  assert.equal(synced.payload.buckets[0].inputTokens, 12_000);
+  assert.equal(synced.payload.subscriptionQuota?.buckets?.['gemini-weekly']?.remainingFraction, 0.64);
+  assert.deepEqual(synced.nextAccountLedger.excluded, {});
+
+  // 2. Even when CLI identity cache is completely absent, stale Desktop `app_storage.json` MUST NOT populate `bySource.cli`
+  //    (preventing single-group permanent `excluded` loss and multi-group cross-board CLI leakage),
+  //    while Desktop-only `primaryHash` & `bySource.desktop` remain intact!
+  rmSync(join(home, '.config', 'agy-family', 'active-account.json'), { force: true });
+  const noCliDet = await detectLocalActiveAccountHash({
+    home,
+    clientKind: 'cli',
+    readSystemCredential: false,
+    persistCache: false,
+  });
+  assert.equal(noCliDet.emailHash, staleDesktopHash, 'Desktop-only primaryHash remains intact');
+  assert.equal(noCliDet.bySource.desktop, staleDesktopHash);
+  assert.equal(noCliDet.bySource.cli, null, 'bySource.cli must not borrow Desktop ideHash');
+
+  const curHourStart = Math.floor(Date.now() / 3_600_000) * 3_600_000;
+  const baseTs = Math.max(curHourStart + 1000, Date.now() - 2000);
+  const otherBoardSync = await buildSyncPayload({
+    deviceId: 'dev_43',
+    clientKind: 'cli',
+    home,
+    roots: [{ source: 'cli', dir: cliConvDir }],
+    reader: {
+      readStepMetadata: () => [makeStepMetadata({ tsMs: baseTs, modelEnum: 1535, input: 12_000, output: 1_200, cacheRead: 0 })],
+    },
+    expectedEmailHash: familyHash,
+    refreshPersonalQuota: false,
+    readKeyring: false,
+    persistCache: false,
+  });
+  assert.deepEqual(otherBoardSync.nextAccountLedger.excluded, {}, 'stale Desktop account must never write CLI steps into excluded');
+  assert.equal(otherBoardSync.payload.account.status, 'unknown', 'unverified CLI buckets under Desktop mismatch must report unknown, never forged verified');
+  assert.equal(otherBoardSync.payload.account.emailHash, null, 'must never forge bound emailHash when never detected on machine');
+  assert.equal(otherBoardSync.payload.usageThroughAt, undefined, 'must withhold coverage watermark on unknown status');
+
+  // Verify pushClientSync against a real server response (`usageThroughAt: null`) marks `usageSyncComplete: true`
+  // so `drain-pending` does not loop every 15m while wire `usageThroughAt` stays withheld!
+  const { pushClientSync } = await import('../packages/cli/src/client-state.mjs');
+  const pushUnknownRes = await pushClientSync({
+    home,
+    cfg: { url: 'https://fam43.example.test', token: 'agf_43', memberId: 'mem_43', expectedEmailHash: familyHash },
+    ...otherBoardSync,
+    fetchFn: async (_url, opts) => {
+      const sent = JSON.parse(opts.body);
+      assert.equal(sent.usageThroughAt, undefined);
+      return Response.json({ ok: true, acceptedBuckets: sent.buckets.length, usageThroughAt: null });
+    },
+  });
+  assert.equal(pushUnknownRes.usageSyncComplete, true, 'withheld identity coverage must still complete drain-pending');
+
+  // Consecutive 2nd turn in the same hour under the same unverified state MUST remain `unknown` (never flip to forged `verified`)
+  const otherBoardSync2 = await buildSyncPayload({
+    deviceId: 'dev_43',
+    clientKind: 'cli',
+    home,
+    roots: [{ source: 'cli', dir: cliConvDir }],
+    reader: {
+      readStepMetadata: () => [
+        makeStepMetadata({ tsMs: baseTs, modelEnum: 1535, input: 12_000, output: 1_200, cacheRead: 0 }),
+        makeStepMetadata({ tsMs: baseTs + 500, modelEnum: 1535, input: 6_000, output: 600, cacheRead: 0 }),
+      ],
+    },
+    expectedEmailHash: familyHash,
+    accountLedger: otherBoardSync.nextAccountLedger,
+    syncedHashes: otherBoardSync.nextSyncedHashes,
+    refreshPersonalQuota: false,
+    readKeyring: false,
+    persistCache: false,
+  });
+  assert.equal(otherBoardSync2.payload.account.status, 'unknown', '2nd unverified turn must still report unknown');
+  assert.equal(otherBoardSync2.payload.account.emailHash, null);
+  assert.equal(otherBoardSync2.payload.usageThroughAt, undefined);
+
+  // 3. Multi-group (#17) cross-board protection: when 2 memberships exist and CLI identity is unknown while Desktop = Group B,
+  //    Group B must NEVER claim unattributed CLI deltas, and Group A receives 100% once CLI identity resolves!
+  const stepTs = Date.now() - 1000;
+  const fixedReader = {
+    readStepMetadata: () => [makeStepMetadata({ tsMs: stepTs, modelEnum: 1535, input: 15_000, output: 1_500, cacheRead: 0 })],
+  };
+  const mgGroupB = await buildSyncPayload({
+    deviceId: 'dev_43',
+    clientKind: 'cli',
+    home,
+    roots: [{ source: 'cli', dir: cliConvDir }],
+    reader: fixedReader,
+    expectedEmailHash: staleDesktopHash,
+    multiGroup: true,
+    refreshPersonalQuota: false,
+    readKeyring: false,
+    persistCache: false,
+  });
+  assert.equal(mgGroupB.payload.buckets.length, 0, 'Group B must not steal unverified CLI steps from Desktop login');
+  assert.equal(mgGroupB.payload.usageThroughAt, undefined, 'deferred unknown surface withholds multi-group coverage');
+
+  const mgGroupADeferred = await buildSyncPayload({
+    deviceId: 'dev_43',
+    clientKind: 'cli',
+    home,
+    roots: [{ source: 'cli', dir: cliConvDir }],
+    reader: fixedReader,
+    expectedEmailHash: familyHash,
+    multiGroup: true,
+    refreshPersonalQuota: false,
+    readKeyring: false,
+    persistCache: false,
+  });
+  assert.equal(mgGroupADeferred.payload.buckets.length, 0);
+  assert.deepEqual(mgGroupADeferred.nextAccountLedger.excluded, {});
+
+  // Now statusline identifies CLI = Group A -> Group A gets all 15_000 tokens and Group B excludes them!
+  writeActiveAccountCache(familyHash, { home, slot: 'cli', source: 'statusline', now: Date.now() });
+  const mgGroupAResolved = await buildSyncPayload({
+    deviceId: 'dev_43',
+    clientKind: 'cli',
+    home,
+    roots: [{ source: 'cli', dir: cliConvDir }],
+    reader: fixedReader,
+    expectedEmailHash: familyHash,
+    accountLedger: mgGroupADeferred.nextAccountLedger,
+    multiGroup: true,
+    refreshPersonalQuota: false,
+    readKeyring: false,
+  });
+  assert.equal(mgGroupAResolved.payload.account.status, 'verified');
+  assert.equal(mgGroupAResolved.payload.buckets.length, 1);
+  assert.equal(mgGroupAResolved.payload.buckets[0].inputTokens, 15_000);
+});
+
+test('#44: WSL2 / Linux unified token files (`jetski-standalone-oauth-token-unified`) identify active account read-only without violating #33 Cloud Code isolation', async (t) => {
+  const {
+    readLocalActiveEmailHint,
+    readLocalAntigravityCredential,
+  } = await import('../packages/core/src/index.mjs');
+  const home = mkdtempSync(join(tmpdir(), 'agf-44-wsl-'));
+  t.after(() => {
+    try {
+      rmSync(home, { recursive: true, force: true });
+    } catch {}
+  });
+
+  const geminiDir = join(home, '.gemini');
+  const wslDesktopConvDir = join(geminiDir, 'antigravity', 'conversations');
+  mkdirSync(wslDesktopConvDir, { recursive: true });
+  writeFileSync(join(wslDesktopConvDir, 'wsl-session.db'), '');
+
+  const familyEmail = 'hardy.family@example.test';
+  const personalEmail = 'hardy.personal@example.test';
+  const familyHash = hashEmailSha256(familyEmail);
+  const unifiedPath = join(geminiDir, 'jetski-standalone-oauth-token-unified');
+
+  // 1. Only `jetski-standalone-oauth-token-unified` exists (legacy symlink deleted by Antigravity refresh)
+  writeFileSync(unifiedPath, JSON.stringify({ id_token_email: familyEmail, access_token: 'downscoped-unified-tok' }));
+  const hint1 = readLocalActiveEmailHint({ home, readSystemCredential: false });
+  assert.equal(hint1?.email, familyEmail);
+  assert.equal(hint1?.emailHash, familyHash);
+
+  const now = Date.UTC(2026, 11, 18, 12, 0, 0);
+  const reader1 = {
+    readStepMetadata: () => [makeStepMetadata({ tsMs: now - 60_000, modelEnum: 1535, input: 20_000, output: 2_000, cacheRead: 0 })],
+  };
+  const sync1 = await buildSyncPayload({
+    deviceId: 'dev_44_wsl',
+    clientKind: 'cli',
+    home,
+    roots: [{ source: 'desktop', dir: wslDesktopConvDir }],
+    reader: reader1,
+    expectedEmailHash: familyHash,
+    now,
+    refreshPersonalQuota: false,
+    readKeyring: false,
+  });
+  assert.equal(sync1.payload.account.status, 'verified');
+  assert.equal(sync1.payload.buckets.length, 1);
+  assert.equal(sync1.payload.buckets[0].inputTokens, 20_000);
+
+  // 2. User switches to personal Google account in WSL2 (`jetski-standalone-oauth-token-unified` updated):
+  //    personal desktop delta MUST be excluded (`mismatch`) instead of silently billed under `unknown`!
+  writeFileSync(unifiedPath, JSON.stringify({ id_token_email: personalEmail, access_token: 'downscoped-personal-tok' }));
+  const reader2 = {
+    readStepMetadata: () => [
+      makeStepMetadata({ tsMs: now - 60_000, modelEnum: 1535, input: 20_000, output: 2_000, cacheRead: 0 }),
+      makeStepMetadata({ tsMs: now - 30_000, modelEnum: 1535, input: 95_000, output: 9_500, cacheRead: 0 }),
+    ],
+  };
+  const sync2 = await buildSyncPayload({
+    deviceId: 'dev_44_wsl',
+    clientKind: 'cli',
+    home,
+    roots: [{ source: 'desktop', dir: wslDesktopConvDir }],
+    reader: reader2,
+    expectedEmailHash: familyHash,
+    accountLedger: sync1.nextAccountLedger,
+    syncedHashes: sync1.nextSyncedHashes,
+    now: now + 30_000,
+    refreshPersonalQuota: false,
+    readKeyring: false,
+  });
+  assert.equal(sync2.payload.account.status, 'mismatch', 'personal account in -unified file must trigger mismatch');
+  assert.equal(sync2.payload.buckets.length, 0, 'personal turns must be excluded from family board');
+
+  // 3. #33 invariant preserved: Cloud Code credential reader still refuses downscoped `-unified` file!
+  const cloudCred = readLocalAntigravityCredential({
+    home,
+    readKeyring: false,
+    expectedEmailHash: familyHash,
+  });
+  assert.equal(cloudCred, null, 'cloud-quota.mjs must never send downscoped -unified token to Cloud Code API');
+});
