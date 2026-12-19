@@ -3,11 +3,11 @@
 // into `~/.config/agy-family/quota-cache.json`, chaining cleanly with any existing user statusLine command.
 // NEVER reads, stores, or transmits Google OAuth tokens or client secrets.
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { accessSync, chmodSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, chmodSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, win32 as pathWin32 } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   defaultDesktopAppStoragePaths,
@@ -1097,6 +1097,385 @@ function shQuote(val) {
   return `'${String(val).replaceAll("'", "'\\''")}'`;
 }
 
+// Strict ASCII, whitespace-free, quote-free path check so Go's `exec.Command("cmd", "/c", command)`
+// (`syscall.EscapeArg`) passes the launcher path to `cmd.exe /c` untouched without `\"` escaping (#48).
+// Disallow `/` on real Windows because `cmd.exe /c` treats `/` in unquoted commands as a switch prefix.
+const SAFE_WIN_NATIVE_CMD_PATH_RE = /^[A-Za-z0-9_.:\\-]+$/;
+const SAFE_POSIX_SIM_CMD_PATH_RE = /^[A-Za-z0-9_.:\\/-]+$/;
+
+function isSafeWinCmdPath(p) {
+  const s = String(p || '');
+  if (!s) return false;
+  return process.platform === 'win32' ? SAFE_WIN_NATIVE_CMD_PATH_RE.test(s) : SAFE_POSIX_SIM_CMD_PATH_RE.test(s);
+}
+
+function winLauncherMetaPath(home) {
+  return join(home, '.config', 'agy-family', 'win-launcher.json');
+}
+
+export function winPathToFileUrlHref(filePath) {
+  const s = String(filePath || '');
+  if (process.platform !== 'win32' && /^[A-Za-z]:[\\/]/.test(s)) {
+    return new URL(`file:///${s.replace(/\\/g, '/')}`).href;
+  }
+  return pathToFileURL(s).href;
+}
+
+function unlinkJunctionSafe(juncPath) {
+  try {
+    if (!lstatSync(juncPath, { throwIfNoEntry: false })) return;
+  } catch {
+    return;
+  }
+  try {
+    rmdirSync(juncPath);
+    return;
+  } catch {}
+  try {
+    unlinkSync(juncPath);
+  } catch {}
+}
+
+function queryWindowsCurrentUserSid(env = process.env) {
+  if (process.platform !== 'win32') return '';
+  try {
+    const sysRoot = env?.SystemRoot || process.env.SystemRoot || 'C:\\Windows';
+    const whoamiExe = join(sysRoot, 'System32', 'whoami.exe');
+    const res = spawnSync(existsSync(whoamiExe) ? whoamiExe : 'whoami.exe', ['/user', '/fo', 'csv', '/nh'], {
+      env,
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 5000,
+    });
+    if (res.status !== 0) return '';
+    // Matches both NT Authority (`S-1-5-...`) and Microsoft Entra ID / Azure AD (`S-1-12-...`) SIDs.
+    const m = String(res.stdout || '').trim().match(/,"?(S-1-[0-9-]+)"?\s*$/m);
+    return m ? m[1] : '';
+  } catch {
+    return '';
+  }
+}
+
+function verifyPrivateWindowsDirAcl(dir, userSid, env = process.env) {
+  if (process.platform !== 'win32' || !dir || !userSid) return false;
+  try {
+    const sysRoot = env?.SystemRoot || process.env.SystemRoot || 'C:\\Windows';
+    const icaclsExe = join(sysRoot, 'System32', 'icacls.exe');
+    const res = spawnSync(existsSync(icaclsExe) ? icaclsExe : 'icacls.exe', [dir], {
+      env,
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 5000,
+    });
+    if (res.status !== 0) return false;
+    const rawOut = String(res.stdout || '');
+    const aceBody = rawOut.startsWith(dir) ? rawOut.slice(dir.length) : rawOut;
+    // Locale-independent verification: after `/inheritance:r` + 3 `/grant:r` SIDs (`SYSTEM`, `Administrators`,
+    // `userSid` — or 2 if `userSid` is an elevated built-in account), zero `(I)` inherited ACE tokens may exist
+    // and total `:(` ACE entries must be strictly 2..3.
+    if (/\(I\)/i.test(aceBody)) return false;
+    const aceCount = (aceBody.match(/:\(/g) || []).length;
+    if (aceCount < 2 || aceCount > 3) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function queryWindowsShortDirPath(targetDir, env = process.env) {
+  if (process.platform !== 'win32' || !targetDir) return '';
+  try {
+    const sysRoot = env?.SystemRoot || process.env.SystemRoot || 'C:\\Windows';
+    const cmdExe = join(sysRoot, 'System32', 'cmd.exe');
+    const res = spawnSync(
+      existsSync(cmdExe) ? cmdExe : 'cmd.exe',
+      ['/d', '/c', 'for %I in ("%AGYF_SHORT_TARGET%") do @echo %~sI'],
+      {
+        env: { ...env, AGYF_SHORT_TARGET: targetDir },
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 5000,
+      },
+    );
+    if (res.status !== 0) return '';
+    const shortDir = String(res.stdout || '').trim().split(/\r?\n/)[0]?.trim() || '';
+    if (!shortDir || !isSafeWinCmdPath(shortDir)) return '';
+    if (realpathSync(shortDir).toLowerCase() !== realpathSync(targetDir).toLowerCase()) return '';
+    return shortDir;
+  } catch {
+    return '';
+  }
+}
+
+export function resolveWindowsLauncherDir({ home = homedir(), env = process.env } = {}) {
+  const primaryDir = home ? join(home, '.config', 'agy-family', 'bin') : '';
+  if (primaryDir && isSafeWinCmdPath(primaryDir)) {
+    try {
+      mkdirSync(primaryDir, { recursive: true });
+      return primaryDir;
+    } catch {}
+  }
+
+  const metaFile = home ? winLauncherMetaPath(home) : '';
+  const cachedMeta = metaFile ? readJsonSafe(metaFile) : null;
+
+  // Tier 1 (Windows): keep launcher inside `%USERPROFILE%`'s private per-user DACL via 8.3 short directory path.
+  if (primaryDir && process.platform === 'win32') {
+    try {
+      mkdirSync(primaryDir, { recursive: true });
+      if (
+        cachedMeta?.kind === 'short83' &&
+        cachedMeta.dir &&
+        isSafeWinCmdPath(cachedMeta.dir) &&
+        existsSync(cachedMeta.dir) &&
+        realpathSync(cachedMeta.dir).toLowerCase() === realpathSync(primaryDir).toLowerCase()
+      ) {
+        return cachedMeta.dir;
+      }
+      const shortDir = queryWindowsShortDirPath(primaryDir, env);
+      if (shortDir) {
+        if (metaFile) writeJsonAtomic(metaFile, { kind: 'short83', dir: shortDir }, 0o600);
+        return shortDir;
+      }
+    } catch {}
+  }
+
+  // Tier 2: When 8.3 short names are unavailable (or in cross-platform POSIX unit tests simulating spaced/Unicode home),
+  // allocate a random unguessable directory and lock down its DACL exclusively to SYSTEM, Administrators, and current user SID.
+  if (process.platform !== 'win32') {
+    if (
+      cachedMeta?.kind === 'private' &&
+      cachedMeta.dir &&
+      isSafeWinCmdPath(cachedMeta.dir) &&
+      existsSync(cachedMeta.dir)
+    ) {
+      return cachedMeta.dir;
+    }
+    const customRoot =
+      env?.AGY_WIN_LAUNCHER_FALLBACK_ROOT && isSafeWinCmdPath(env.AGY_WIN_LAUNCHER_FALLBACK_ROOT)
+        ? env.AGY_WIN_LAUNCHER_FALLBACK_ROOT
+        : '';
+    const baseRoot = customRoot || tmpdir();
+    try {
+      mkdirSync(baseRoot, { recursive: true });
+      const privDir = join(baseRoot, `agyf-${randomBytes(16).toString('hex')}`);
+      if (!isSafeWinCmdPath(privDir)) return '';
+      mkdirSync(privDir, { mode: 0o700 });
+      if (metaFile) writeJsonAtomic(metaFile, { kind: 'private', dir: privDir }, 0o600);
+      return privDir;
+    } catch {
+      return '';
+    }
+  }
+
+  const userSid = queryWindowsCurrentUserSid(env);
+  if (!userSid) return '';
+
+  if (
+    cachedMeta?.kind === 'programdata' &&
+    cachedMeta.dir &&
+    (!cachedMeta.sid || cachedMeta.sid === userSid) &&
+    isSafeWinCmdPath(cachedMeta.dir) &&
+    existsSync(cachedMeta.dir) &&
+    verifyPrivateWindowsDirAcl(cachedMeta.dir, userSid, env)
+  ) {
+    return cachedMeta.dir;
+  }
+
+  const customWinRoot =
+    env?.AGY_WIN_LAUNCHER_FALLBACK_ROOT && isSafeWinCmdPath(env.AGY_WIN_LAUNCHER_FALLBACK_ROOT)
+      ? env.AGY_WIN_LAUNCHER_FALLBACK_ROOT
+      : '';
+  const baseRoot = customWinRoot || env?.ProgramData || 'C:\\ProgramData';
+  const privDir = join(baseRoot, `agyf-${randomBytes(16).toString('hex')}`);
+  if (!isSafeWinCmdPath(privDir)) return '';
+  try {
+    if (customWinRoot) {
+      mkdirSync(baseRoot, { recursive: true });
+    }
+    mkdirSync(privDir);
+    const sysRoot = env?.SystemRoot || process.env.SystemRoot || 'C:\\Windows';
+    const icaclsExe = join(sysRoot, 'System32', 'icacls.exe');
+    const aclRes = spawnSync(
+      existsSync(icaclsExe) ? icaclsExe : 'icacls.exe',
+      [
+        privDir,
+        '/inheritance:r',
+        '/grant:r',
+        '*S-1-5-18:(OI)(CI)F',
+        '*S-1-5-32-544:(OI)(CI)F',
+        `*${userSid}:(OI)(CI)F`,
+      ],
+      { env, encoding: 'utf8', windowsHide: true, timeout: 5000 },
+    );
+    if (
+      aclRes.status !== 0 ||
+      readdirSync(privDir).length !== 0 ||
+      !verifyPrivateWindowsDirAcl(privDir, userSid, env)
+    ) {
+      try {
+        rmdirSync(privDir);
+      } catch {}
+      return '';
+    }
+    if (metaFile) writeJsonAtomic(metaFile, { kind: 'programdata', dir: privDir, sid: userSid }, 0o600);
+    return privDir;
+  } catch {
+    try {
+      rmdirSync(privDir);
+    } catch {}
+    return '';
+  }
+}
+
+export function buildWindowsCmdBatchContent(executable, inlineEval, { launcherDir = '' } = {}) {
+  const exe = String(executable || '').trim();
+  if (!exe || /["\r\n&|<>^%]/.test(exe) || /[\\/]$/.test(exe)) {
+    throw new Error('Invalid Node.js executable path for Windows command.');
+  }
+  const evalCode = String(inlineEval || '').trim();
+  if (!evalCode || /["\r\n%]/.test(evalCode) || /\\$/.test(evalCode)) {
+    throw new Error('Invalid inline Node.js script for Windows batch launcher.');
+  }
+
+  let batchExe = exe;
+  if (!/^[\x20-\x7E]+$/.test(batchExe) && launcherDir && process.platform === 'win32') {
+    try {
+      const targetDir = dirname(exe);
+      const juncDir = join(launcherDir, 'node-rt');
+      let reuse = false;
+      if (lstatSync(juncDir, { throwIfNoEntry: false })) {
+        try {
+          reuse = realpathSync(juncDir).toLowerCase() === realpathSync(targetDir).toLowerCase();
+        } catch {
+          reuse = false;
+        }
+        if (!reuse) unlinkJunctionSafe(juncDir);
+      }
+      if (!reuse) {
+        symlinkSync(targetDir, juncDir, 'junction');
+      }
+      const candidateExe = join(juncDir, basename(exe));
+      if (existsSync(candidateExe) && /^[\x20-\x7E]+$/.test(candidateExe)) {
+        batchExe = candidateExe;
+      }
+    } catch {
+      // Fall back to saved/restored UTF-8 codepage wrapper below.
+    }
+  }
+
+  if (/^[\x20-\x7E]+$/.test(batchExe)) {
+    return [
+      '@echo off',
+      'setlocal DisableDelayedExpansion',
+      `"${batchExe}" -e "${evalCode}"`,
+      'exit /b %ERRORLEVEL%',
+      '',
+    ].join('\r\n');
+  }
+  return [
+    '@echo off',
+    'setlocal DisableDelayedExpansion',
+    'set "_AGYF_CP="',
+    'for /f "tokens=2 delims=:." %%a in (\'chcp\') do set "_AGYF_CP=%%a"',
+    'chcp 65001 >nul',
+    `"${batchExe}" -e "${evalCode}"`,
+    'set "_AGYF_RC=%ERRORLEVEL%"',
+    'if defined _AGYF_CP chcp %_AGYF_CP% >nul',
+    'exit /b %_AGYF_RC%',
+    '',
+  ].join('\r\n');
+}
+
+export function writeWindowsCmdLauncher({
+  home = '',
+  env = process.env,
+  targetDir = '',
+  fileName,
+  executable,
+  inlineEval,
+} = {}) {
+  if (!/^[A-Za-z0-9_.-]+\.cmd$/.test(String(fileName || ''))) {
+    throw new Error(`Invalid Windows launcher filename: ${fileName}`);
+  }
+  const dir =
+    targetDir && isSafeWinCmdPath(targetDir)
+      ? (() => {
+          try {
+            mkdirSync(targetDir, { recursive: true });
+            return targetDir;
+          } catch {
+            return '';
+          }
+        })()
+      : resolveWindowsLauncherDir({ home, env });
+  if (!dir) {
+    return buildWindowsNodeInvocation(executable, `-e "${inlineEval}"`);
+  }
+  const content = buildWindowsCmdBatchContent(executable, inlineEval, { launcherDir: dir });
+  const joiner = process.platform === 'win32' || dir.includes('\\') ? pathWin32.join : join;
+  const cmdPath = joiner(dir, fileName);
+  const tmpPath = `${cmdPath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o700 });
+  try {
+    renameSync(tmpPath, cmdPath);
+  } catch {
+    writeFileSync(cmdPath, content, { encoding: 'utf8', mode: 0o700 });
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {}
+  }
+  return cmdPath;
+}
+
+export function removeWindowsCmdLaunchers({ home = homedir(), env = process.env, fileNames = [] } = {}) {
+  const metaFile = home ? winLauncherMetaPath(home) : '';
+  const meta = metaFile ? readJsonSafe(metaFile) : null;
+  const dirs = new Set();
+  if (home) dirs.add(join(home, '.config', 'agy-family', 'bin'));
+  if (meta?.dir) dirs.add(meta.dir);
+
+  for (const dir of dirs) {
+    if (!dir || !existsSync(dir)) continue;
+    for (const name of fileNames) {
+      try {
+        rmSync(join(dir, name), { force: true });
+      } catch {}
+    }
+    try {
+      const remaining = readdirSync(dir);
+      const hasCmd = remaining.some((n) => n.toLowerCase().endsWith('.cmd'));
+      if (!hasCmd) {
+        unlinkJunctionSafe(join(dir, 'node-rt'));
+      }
+    } catch {}
+  }
+
+  const primaryBin = home ? join(home, '.config', 'agy-family', 'bin') : '';
+  if (primaryBin) {
+    try {
+      if (existsSync(primaryBin) && readdirSync(primaryBin).length === 0) {
+        rmdirSync(primaryBin);
+      }
+    } catch {}
+  }
+
+  if (meta?.dir) {
+    try {
+      if (meta.kind === 'short83') {
+        if (!existsSync(primaryBin) && metaFile && existsSync(metaFile)) {
+          rmSync(metaFile, { force: true });
+        }
+      } else if (meta.kind === 'programdata' || meta.kind === 'private') {
+        if (existsSync(meta.dir) && readdirSync(meta.dir).length === 0) {
+          rmdirSync(meta.dir);
+          if (metaFile && existsSync(metaFile)) rmSync(metaFile, { force: true });
+        }
+      }
+    } catch {}
+  }
+}
+
 export function buildWindowsNodeInvocation(executable, argsTail) {
   const exe = String(executable || '').trim();
   if (!exe || /["\r\n&|<>^%]/.test(exe)) {
@@ -1105,13 +1484,20 @@ export function buildWindowsNodeInvocation(executable, argsTail) {
   return /\s/.test(exe) ? `call "${exe}" ${argsTail}` : `${exe} ${argsTail}`;
 }
 
-export function buildStatusLineTapCommand(executable, cliPath, platform = process.platform) {
+export function buildStatusLineTapCommand(executable, cliPath, platform = process.platform, { home = '', env = process.env } = {}) {
   if (platform === 'win32') {
-    const encoded = Buffer.from(pathToFileURL(cliPath).href).toString('base64');
-    return buildWindowsNodeInvocation(
-      executable,
-      `-e "process.argv=['node','agy-family','hook-run','statusline'];import(Buffer.from('${encoded}','base64').toString())"`,
-    );
+    const encoded = Buffer.from(winPathToFileUrlHref(cliPath)).toString('base64');
+    const inlineEval = `process.argv=['node','agy-family','hook-run','statusline'];import(Buffer.from('${encoded}','base64').toString())`;
+    if (home) {
+      return writeWindowsCmdLauncher({
+        home,
+        env,
+        fileName: 'agy-family-hook-run-statusline.cmd',
+        executable,
+        inlineEval,
+      });
+    }
+    return buildWindowsNodeInvocation(executable, `-e "${inlineEval}"`);
   }
   return `${shQuote(executable)} ${shQuote(cliPath)} hook-run statusline`;
 }
@@ -1130,6 +1516,7 @@ export function installStatusLineTap({
   cliPath,
   home = homedir(),
   platform = process.platform,
+  env = process.env,
 } = {}) {
   const settingsFile = agyCliSettingsPath(home);
   const chainFile = statusLineChainPath(home);
@@ -1161,7 +1548,7 @@ export function installStatusLineTap({
     }
   }
 
-  const tapCommand = buildStatusLineTapCommand(executable, cliPath, platform);
+  const tapCommand = buildStatusLineTapCommand(executable, cliPath, platform, { home, env });
   const nextSettings = {
     ...existingSettings,
     statusLine: {
@@ -1180,7 +1567,7 @@ export function installStatusLineTap({
   };
 }
 
-export function uninstallStatusLineTap({ home = homedir() } = {}) {
+export function uninstallStatusLineTap({ home = homedir(), env = process.env } = {}) {
   const settingsFile = agyCliSettingsPath(home);
   const chainFile = statusLineChainPath(home);
   const settings = readJsonSafe(settingsFile);
@@ -1205,6 +1592,7 @@ export function uninstallStatusLineTap({ home = homedir() } = {}) {
     }
   }
   if (existsSync(chainFile)) rmSync(chainFile, { force: true });
+  removeWindowsCmdLaunchers({ home, env, fileNames: ['agy-family-hook-run-statusline.cmd'] });
   return { restored, hadChained: Boolean(chain?.command && !isManagedStatusLineCommand(chain.command)) };
 }
 
@@ -1800,6 +2188,7 @@ export async function probeLiveQuotaViaAgyCli({
 
   let capturedPayload = null;
   let tmpDir = '';
+  let probeCmdCleanupPath = '';
   const childEnv = withPrependedPath(
     { ...agyChildEnv({ home, env, platform, profile }), TERM: 'xterm-256color' },
     platform === 'win32'
@@ -1844,12 +2233,30 @@ export async function probeLiveQuotaViaAgyCli({
         { encoding: 'utf8', mode: 0o700 },
       );
 
-      // On Windows `agy` runs statusLine via `cmd /c`: using `call "<absNode>" "<script>"` (or `<absNode> "<script>"`)
-      // avoids both CWD `node.exe` hijacking and `cmd /c`'s outer-quote stripping quirk when paths contain spaces.
-      const statusLineCmd =
-        platform === 'win32'
-          ? buildWindowsNodeInvocation(executable, `"${capScript}"`)
-          : `${shQuote(executable)} ${shQuote(capScript)}`;
+      // On Windows `agy` runs statusLine via Go `exec.Command("cmd", "/c", command)`, whose `syscall.EscapeArg`
+      // escapes `"` into `\"` (breaking `cmd.exe /c` when paths have spaces or `-e "..."` quotes, #48).
+      // Emit a zero-quote, space-free `.cmd` launcher instead.
+      let statusLineCmd;
+      if (platform === 'win32') {
+        const encodedCap = Buffer.from(winPathToFileUrlHref(capScript)).toString('base64');
+        const inlineCap = `import(Buffer.from('${encodedCap}','base64').toString())`;
+        const useTmpDirectly = isSafeWinCmdPath(tmpDir);
+        statusLineCmd = writeWindowsCmdLauncher({
+          home,
+          env: childEnv,
+          ...(useTmpDirectly ? { targetDir: tmpDir } : {}),
+          fileName: useTmpDirectly
+            ? 'agy-family-probe-cap.cmd'
+            : `agy-family-probe-${randomBytes(6).toString('hex')}.cmd`,
+          executable,
+          inlineEval: inlineCap,
+        });
+        if (!useTmpDirectly && statusLineCmd.endsWith('.cmd')) {
+          probeCmdCleanupPath = statusLineCmd;
+        }
+      } else {
+        statusLineCmd = `${shQuote(executable)} ${shQuote(capScript)}`;
+      }
       writeFileSync(
         settingsFile,
         JSON.stringify({
@@ -1980,6 +2387,11 @@ export async function probeLiveQuotaViaAgyCli({
     } catch {}
     return { probed: true, captured: false, matchedMaster: false, quota: null, reason: 'timeout' };
   } finally {
+    if (probeCmdCleanupPath) {
+      try {
+        rmSync(probeCmdCleanupPath, { force: true });
+      } catch {}
+    }
     if (tmpDir) {
       try {
         rmSync(tmpDir, { recursive: true, force: true });

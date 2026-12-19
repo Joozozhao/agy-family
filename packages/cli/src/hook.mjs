@@ -32,10 +32,13 @@ import {
   noteAutoSyncCompleted,
   readLocalActiveEmailHint,
   rememberServerSyncInterval,
+  removeWindowsCmdLaunchers,
   requestWebLoginTicket,
   resolveMasterConfigForBoard,
   sameBoardUrl,
+  winPathToFileUrlHref,
   writeActiveAccountCache,
+  writeWindowsCmdLauncher,
 } from '../../core/src/index.mjs';
 import { openUrlInSystemBrowser } from './browser.mjs';
 import { readHostsRegistry, resolveHostEntry, resolveHostStateDir, savedBoardCredentials } from './host.mjs';
@@ -172,16 +175,23 @@ function isManagedSkillDir(dir) {
 
 const ALLOWED_HOOK_EVENTS = new Set(['pre-invocation', 'stop', 'statusline']);
 
-export function buildHookCommand(executable, cliPath, eventArg, platform = process.platform) {
+export function buildHookCommand(executable, cliPath, eventArg, platform = process.platform, { home = '', env = process.env } = {}) {
   if (!ALLOWED_HOOK_EVENTS.has(eventArg)) {
     throw new Error(`Unsupported hook event: ${eventArg}`);
   }
   if (platform === 'win32') {
-    const encodedUrl = Buffer.from(pathToFileURL(cliPath).href).toString('base64');
-    return buildWindowsNodeInvocation(
-      executable,
-      `-e "process.argv=['node','agy-family','hook-run','${eventArg}'];import(Buffer.from('${encodedUrl}','base64').toString())"`,
-    );
+    const encodedUrl = Buffer.from(winPathToFileUrlHref(cliPath)).toString('base64');
+    const inlineEval = `process.argv=['node','agy-family','hook-run','${eventArg}'];import(Buffer.from('${encodedUrl}','base64').toString())`;
+    if (home) {
+      return writeWindowsCmdLauncher({
+        home,
+        env,
+        fileName: `agy-family-hook-run-${eventArg}.cmd`,
+        executable,
+        inlineEval,
+      });
+    }
+    return buildWindowsNodeInvocation(executable, `-e "${inlineEval}"`);
   }
   return `${shQuote(executable)} ${shQuote(cliPath)} hook-run ${eventArg}`;
 }
@@ -199,14 +209,14 @@ function readHooksFile(filePath) {
   }
 }
 
-function stopCommand(executable, cliPath, platform) {
-  return [{ type: 'command', command: buildHookCommand(executable, cliPath, 'stop', platform), timeout: 5 }];
+function stopCommand(executable, cliPath, platform, opts) {
+  return [{ type: 'command', command: buildHookCommand(executable, cliPath, 'stop', platform, opts), timeout: 5 }];
 }
 
 // Binding a manager alone needs a Stop event, without changing slash commands,
 // existing memberships or a hook that the user disabled in Antigravity.
 export function configureMasterStopHook({
-  home = homedir(), executable = process.execPath, cliPath, platform = process.platform, remove = false,
+  home = homedir(), executable = process.execPath, cliPath, platform = process.platform, remove = false, env = process.env,
 } = {}) {
   const file = agyHooksPath(home);
   const { data, error } = readHooksFile(file);
@@ -215,9 +225,10 @@ export function configureMasterStopHook({
   if (remove) {
     if (!entry || Object.keys(entry).length !== 1 || !entry.Stop?.[0]?.command?.includes('hook-run')) return false;
     delete data[FAMILY_HOOK_NAME];
+    removeWindowsCmdLaunchers({ home, env, fileNames: ['agy-family-hook-run-stop.cmd'] });
   } else {
     if (entry || !cliPath) return false;
-    data[FAMILY_HOOK_NAME] = { Stop: stopCommand(executable, cliPath, platform) };
+    data[FAMILY_HOOK_NAME] = { Stop: stopCommand(executable, cliPath, platform, { home, env }) };
   }
   writeJsonAtomic(file, data);
   return true;
@@ -228,6 +239,7 @@ export function installAntigravityIntegration({
   executable = process.execPath,
   cliPath,
   platform = process.platform,
+  env = process.env,
 } = {}) {
   if (!cliPath) throw new Error('cliPath is required to install Antigravity hook.');
 
@@ -254,11 +266,11 @@ export function installAntigravityIntegration({
       PreInvocation: [
         {
           type: 'command',
-          command: buildHookCommand(executable, cliPath, 'pre-invocation', platform),
+          command: buildHookCommand(executable, cliPath, 'pre-invocation', platform, { home, env }),
           timeout: 15,
         },
       ],
-      Stop: stopCommand(executable, cliPath, platform),
+      Stop: stopCommand(executable, cliPath, platform, { home, env }),
     },
   };
   writeJsonAtomic(hooksFile, nextHooks);
@@ -266,12 +278,17 @@ export function installAntigravityIntegration({
   return { hooksFile, skillFile, migratedLegacySkill, installed: true };
 }
 
-export function uninstallAntigravityIntegration({ home = homedir() } = {}) {
+export function uninstallAntigravityIntegration({ home = homedir(), env = process.env } = {}) {
   const hooksFile = agyHooksPath(home);
   const skillDir = agySkillDir(home);
   const legacyDir = legacyAgySkillDir(home);
 
   cancelAllPendingSyncs(home);
+  removeWindowsCmdLaunchers({
+    home,
+    env,
+    fileNames: ['agy-family-hook-run-pre-invocation.cmd', 'agy-family-hook-run-stop.cmd'],
+  });
   let removedHook = false;
   const { exists, data, error } = readHooksFile(hooksFile);
   if (exists && !error && data && Object.prototype.hasOwnProperty.call(data, FAMILY_HOOK_NAME)) {

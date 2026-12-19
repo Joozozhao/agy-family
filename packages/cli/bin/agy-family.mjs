@@ -2556,6 +2556,8 @@ async function main() {
       'update.lock',
       'last-update.log',
       'last-update-result.json',
+      'win-launcher.json',
+      'bin',
     ]) {
       safeRm(join(cfgDir, f));
     }
@@ -2683,6 +2685,7 @@ async function main() {
       });
       if (hookRes.status !== 0) {
         installAntigravityIntegration({ executable: process.execPath, cliPath: targetCliPath });
+        installStatusLineTap({ executable: process.execPath, cliPath: targetCliPath });
       }
 
       let toVersion = CLI_VERSION;

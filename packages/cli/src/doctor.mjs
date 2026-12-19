@@ -7,6 +7,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
   AGY_FAMILY_VERSION,
+  agyCliSettingsPath,
   defaultConversationRoots,
   detectLocalActiveAccountHash,
   formatMasterBindingLabel,
@@ -90,6 +91,25 @@ export async function runFamilyDoctor({
   });
   if (chainLoop) {
     warnings.push('statusline-chain.json 指向了受管自身命令（已自动防递归，可运行 agy-family hook on 重新修复）。');
+  }
+  if (tapInfo.installed && !tapInfo.enabled) {
+    warnings.push('statusLine 钩子当前处于禁用状态（可能因旧版路径引号错误被自动停用，运行 agy-family hook on 即可修复并重新开启）。');
+  } else if (process.platform === 'win32') {
+    const rawSlCmd = tapInfo.installed
+      ? String(readJsonSafe(agyCliSettingsPath(home))?.statusLine?.command || '')
+      : '';
+    const rawHooks = hookInfo?.hooksFile ? readJsonSafe(hookInfo.hooksFile)?.['agy-family'] : null;
+    const hasQuotedHook =
+      rawSlCmd.includes('"') ||
+      Boolean(
+        rawHooks &&
+          [...(rawHooks.PreInvocation || []), ...(rawHooks.Stop || [])].some((h) =>
+            String(h?.command || '').includes('"'),
+          ),
+      );
+    if (hasQuotedHook) {
+      warnings.push('检测到旧版带双引号的 Windows 钩子命令（与 nvm/含空格路径冲突），请运行 agy-family hook on 升级为零引号 .cmd 启动器。');
+    }
   }
 
   // 3. Conversation SQLite roots
