@@ -1727,11 +1727,8 @@ export const STYLES_BASE = `  :root {
   html[data-clean-mode="on"][data-cm-footer="hide"] [data-cm="footer"] { display: none; }
 
   /* Hide small helper descriptions / captions & secondary table details in Clean Mode
-     while preserving online status (.member-sub), member/master account info (.mq-sub-acct), and over-quota alerts (#myStatusBanner, #reconcileBanner) */
-  html[data-clean-mode="on"] .kpi-sub:not(#kpiMasterSub),
-  html[data-clean-mode="on"] #kpiMasterSub:not(:has(.mq-sub-acct)),
-  html[data-clean-mode="on"] #kpiMasterSub .mq-sub-item,
-  html[data-clean-mode="on"] #kpiMasterSub .mq-sub-row:not(:has(.mq-sub-acct)),
+     while preserving online status (.member-sub), inline master account (#kpiMasterAcct), and over-quota alerts (#myStatusBanner, #reconcileBanner) */
+  html[data-clean-mode="on"] .kpi-sub,
   html[data-clean-mode="on"] .panel-caption,
   html[data-clean-mode="on"] .ribbon-head-note,
   html[data-clean-mode="on"] .member-dev-row,
@@ -1858,6 +1855,18 @@ export const STYLES_BASE = `  :root {
     font-size: 11.5px;
     font-weight: 500;
     color: var(--muted);
+  }
+  .kpi-head-main {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .kpi-head-acct {
+    font-size: 11px;
+    font-weight: 400;
+    color: var(--body);
   }
   #heroPacingReset {
     font-size: 11px;

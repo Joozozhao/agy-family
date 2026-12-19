@@ -89,7 +89,10 @@ export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER
   <section class="kpi-grid">
     <button type="button" class="kpi-card clickable" id="masterQuotaBtn" data-cm="kpiMaster">
       <div class="kpi-head">
-        <span id="kpiMasterTitle" data-i18n="kpiMaster">主号订阅额度</span>
+        <span class="kpi-head-main">
+          <span id="kpiMasterTitle" data-i18n="kpiMaster">主号订阅额度</span>
+          <span id="kpiMasterAcct" class="kpi-head-acct mono" hidden></span>
+        </span>
         <span id="kpiMasterMeta" class="mono" style="font-size:11px;color:var(--primary)" data-i18n="bindMasterLink">立即同步</span>
       </div>
       <div id="kpiMasterBody">
