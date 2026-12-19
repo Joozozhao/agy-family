@@ -1270,9 +1270,9 @@ function renderMemberRows(d, opts) {
         '</div>' +
       '</div></td>' +
       '<td data-label="' + esc(t('colCap')) + '"><div class="meter-box" data-meter-mid="' + esc(m.id) + '">' + meterBoxInner + '</div></td>' +
-      '<td class="c" data-label="' + esc(t('colUsd')) + '"><div class="spend-cell mono" title="' + esc(shareCellTip) + '">' + fmtPct(m.sharePct, m.usedUsd) + '</div><div class="sub-cell mono">' + subParts.map((p) => '<span class="nw">' + esc(p) + '</span>').join('') + '</div></td>' +
-      '<td class="c" data-label="' + esc(t('colTokens')) + '"><div class="mono" style="font-weight:500">' + fmtTok(m.usedTokens) + '</div><div class="sub-cell mono"><span class="nw">' + m.steps + (lang === 'zh' ? ' 轮' : ' steps') + '</span>' + (m.cacheHitPct > 0 ? '<span class="nw">' + m.cacheHitPct + '% ' + (lang === 'zh' ? '缓存' : 'cache') + '</span>' : '') + '</div></td>' +
-      '<td class="c" data-label="' + esc(t('colMix')) + '"><div class="model-cell-main">' + primaryModel + '</div><div class="sub-cell mono">' + esc(clientSub) + '</div></td>' +
+      '<td class="c col-share" data-label="' + esc(t('colUsd')) + '"><div class="spend-cell mono" title="' + esc(shareCellTip) + '">' + fmtPct(m.sharePct, m.usedUsd) + '</div><div class="sub-cell mono">' + subParts.map((p) => '<span class="nw">' + esc(p) + '</span>').join('') + '</div></td>' +
+      '<td class="c col-tok" data-label="' + esc(t('colTokens')) + '"><div class="mono" style="font-weight:500">' + fmtTok(m.usedTokens) + '</div><div class="sub-cell mono"><span class="nw">' + m.steps + (lang === 'zh' ? ' 轮' : ' steps') + '</span>' + (m.cacheHitPct > 0 ? '<span class="nw">' + m.cacheHitPct + '% ' + (lang === 'zh' ? '缓存' : 'cache') + '</span>' : '') + '</div></td>' +
+      '<td class="c col-model" data-label="' + esc(t('colMix')) + '"><div class="model-cell-main">' + primaryModel + '</div><div class="sub-cell mono">' + esc(clientSub) + '</div></td>' +
     '</tr>';
     if (isExpanded) {
       rowHtml += '<tr class="detail-row"><td colspan="5" id="detail-cell-' + esc(m.id) + '"></td></tr>';
@@ -1474,6 +1474,10 @@ function renderBoard(d, opts) {
   if (d.serverVersion) {
     boardServerVersion = d.serverVersion;
     syncDisplayedVersion(d.serverVersion);
+  }
+  if (d.rules && d.rules.cleanModeConfig && typeof applyCleanMode === 'function') {
+    cleanModeConfig = normalizeClientCleanModeConfig(d.rules.cleanModeConfig);
+    applyCleanMode();
   }
   const title = d.boardTitle || 'Antigravity 家庭组';
   document.getElementById('boardTitle').textContent = title;

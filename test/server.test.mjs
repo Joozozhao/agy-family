@@ -8623,3 +8623,69 @@ test('dashboard UI polish: vertical semi-transparent bottom-right icon dock, foo
   assert.match(scriptMatch[1], /function layoutShareLegend\(\)/);
   assert.match(scriptMatch[1], /function syncLegendActiveState\(\)/);
 });
+
+test('clean mode and standalone privacy tab: dock toggle, module config, hidden small text, and settings persistence', async () => {
+  const html = renderDashboardHtml({ boardTitle: 'Clean Mode Test' });
+  const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch, 'dashboard HTML should contain an inline script block');
+  assert.doesNotThrow(() => new Function(scriptMatch[1]), 'inline dashboard script must parse cleanly');
+
+  // 1) Right-side dock includes #cleanModeBtn inside .dock-group
+  assert.match(html, /<div class="dock-group">[\s\S]*id="cleanModeBtn"[\s\S]*<\/div>/);
+
+  // 2) Privacy tab is standalone and placed right after Notifications and before Integrity audit
+  assert.match(
+    html,
+    /data-tab="notify"[\s\S]*data-tab="privacy"[\s\S]*data-tab="audit"/,
+  );
+  assert.match(html, /id="pane-privacy"/);
+  assert.match(html, /id="cleanModeSwitchList"/);
+  assert.match(html, /id="savePrivacyBtn"/);
+  // Access & privacy controls live inside #pane-privacy, not #pane-rules
+  const rulesPane = html.match(/id="pane-rules">([\s\S]*?)id="pane-notify"/)?.[1] || '';
+  assert.doesNotMatch(rulesPane, /id="setAccessMode"/, 'access & privacy must be moved out of #pane-rules');
+  const privacyPane = html.match(/id="pane-privacy">([\s\S]*?)id="pane-audit"/)?.[1] || '';
+  assert.match(privacyPane, /id="setAccessMode"/);
+  assert.match(privacyPane, /id="setMaskEmail"/);
+  assert.match(privacyPane, /id="setMaskIp"/);
+  assert.match(privacyPane, /data-cm-key="chart"/);
+
+  // 3) Clean mode CSS hides ALL small explanatory text, Tokens/steps column, share reference cost sub-row, and device row
+  assert.match(html, /html\[data-clean-mode="on"\]\s+\.kpi-sub[\s\S]*\.panel-caption[\s\S]*\.member-dev-row[\s\S]*th\.col-tok[\s\S]*td\.col-tok[\s\S]*td\.col-share\s+\.sub-cell[\s\S]*display:\s*none\s*!important;/);
+  assert.match(html, /html\[data-clean-mode="on"\]\[data-cm-any-telemetry="hide"\]\s+\.workspace-grid/);
+
+  // 4) Server persists and returns normalized cleanModeConfig via PATCH /api/admin/settings & GET /api/board
+  const adminKey = 'adm_clean_mode_test';
+  const db = createSqliteAdapter(':memory:');
+  const app = createApp({ db, adminKey, autoMigrate: true });
+  const req = (path, init = {}) =>
+    app(new Request(`https://board.test${path}`, {
+      ...init,
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'agy-family',
+        ...(init.headers || {}),
+      },
+    }));
+
+  const patchRes = await req('/api/admin/settings', {
+    method: 'PATCH',
+    headers: { 'X-Admin-Key': adminKey },
+    body: JSON.stringify({
+      cleanModeConfig: { kpiMaster: false, chart: true, models: 'invalid', unknownKey: true },
+    }),
+  });
+  assert.equal(patchRes.status, 200);
+  const patchData = await patchRes.json();
+  assert.equal(patchData.settings.cleanModeConfig.kpiMaster, false);
+  assert.equal(patchData.settings.cleanModeConfig.chart, true);
+  assert.equal(patchData.settings.cleanModeConfig.models, false, 'invalid boolean should fall back to default false');
+  assert.equal('unknownKey' in patchData.settings.cleanModeConfig, false, 'unknown keys must be stripped');
+
+  const boardRes = await req('/api/board?period=7d');
+  assert.equal(boardRes.status, 200);
+  const board = await boardRes.json();
+  assert.equal(board.rules.cleanModeConfig.kpiMaster, false);
+  assert.equal(board.rules.cleanModeConfig.chart, true);
+  assert.equal(board.rules.cleanModeConfig.ribbon, true);
+});

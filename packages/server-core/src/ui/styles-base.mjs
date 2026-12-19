@@ -1697,6 +1697,51 @@ export const STYLES_BASE = `  :root {
   @media (hover: none) {
     .header-actions .dock-btn[data-tip]::after { display: none; }
   }
+  .header-actions .dock-btn.is-active {
+    background: var(--ink);
+    color: var(--surface-card);
+  }
+  .header-actions .dock-btn.is-active:hover {
+    background: var(--ink);
+    color: var(--surface-card);
+    opacity: 0.92;
+  }
+
+  /* Clean Mode (清爽模式): hide configured modules and ALL small explanatory text */
+  html[data-clean-mode="on"][data-cm-any-kpi="hide"] .kpi-grid { display: none; }
+  html[data-clean-mode="on"] .kpi-grid {
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  }
+  html[data-clean-mode="on"][data-cm-kpi-master="hide"] [data-cm="kpiMaster"] { display: none; }
+  html[data-clean-mode="on"][data-cm-kpi-total="hide"] [data-cm="kpiTotal"] { display: none; }
+  html[data-clean-mode="on"][data-cm-kpi-quota="hide"] [data-cm="kpiQuota"] { display: none; }
+  html[data-clean-mode="on"][data-cm-kpi-cache="hide"] [data-cm="kpiCache"] { display: none; }
+  html[data-clean-mode="on"][data-cm-ribbon="hide"] #ribbonStrip { display: none; }
+  html[data-clean-mode="on"][data-cm-chart="hide"] [data-cm="chart"] { display: none; }
+  html[data-clean-mode="on"][data-cm-models="hide"] [data-cm="models"] { display: none; }
+  html[data-clean-mode="on"][data-cm-any-telemetry="hide"] .telemetry-col { display: none; }
+  html[data-clean-mode="on"][data-cm-any-telemetry="hide"] .workspace-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  html[data-clean-mode="on"][data-cm-banners="hide"] #reconcileBanner,
+  html[data-clean-mode="on"][data-cm-banners="hide"] #coverageBanner,
+  html[data-clean-mode="on"][data-cm-banners="hide"] #myStatusBanner { display: none !important; }
+  html[data-clean-mode="on"][data-cm-footer="hide"] [data-cm="footer"] { display: none; }
+
+  /* Hide ALL small helper descriptions / captions / subtexts & secondary table details in Clean Mode */
+  html[data-clean-mode="on"] .kpi-sub,
+  html[data-clean-mode="on"] .panel-caption,
+  html[data-clean-mode="on"] .ribbon-head-note,
+  html[data-clean-mode="on"] .member-sub,
+  html[data-clean-mode="on"] .member-dev-row,
+  html[data-clean-mode="on"] th.col-tok,
+  html[data-clean-mode="on"] td.col-tok,
+  html[data-clean-mode="on"] td.col-share .sub-cell,
+  html[data-clean-mode="on"] .mq-sub-row,
+  html[data-clean-mode="on"] .model-meta,
+  html[data-clean-mode="on"] .foot > span:first-child {
+    display: none !important;
+  }
 
   /* Main Console Shell — Single-Screen 1080p Fit on Desktop */
   .shell {

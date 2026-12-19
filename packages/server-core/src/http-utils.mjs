@@ -56,6 +56,7 @@ export const ALLOWED_SETTINGS_KEYS = new Set([
   'boardViewKey',
   'maskPublicEmail',
   'maskPublicIp',
+  'cleanModeConfig',
   'minClientVersion',
   'overQuotaAction',
   'autoLockRequireFullSync',
@@ -63,6 +64,27 @@ export const ALLOWED_SETTINGS_KEYS = new Set([
   'deployHookUrl',
   'deployHookToken',
 ]);
+
+export const DEFAULT_CLEAN_MODE_CONFIG = Object.freeze({
+  kpiMaster: true,
+  kpiTotal: true,
+  kpiQuota: true,
+  kpiCache: false,
+  ribbon: true,
+  chart: false,
+  models: false,
+  banners: false,
+  footer: false,
+});
+
+export function normalizeCleanModeConfig(raw) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const out = {};
+  for (const [k, def] of Object.entries(DEFAULT_CLEAN_MODE_CONFIG)) {
+    out[k] = typeof src[k] === 'boolean' ? src[k] : def;
+  }
+  return out;
+}
 
 export const SESSION_COOKIE_NAME = 'agf_session';
 export const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;

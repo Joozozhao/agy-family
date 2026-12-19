@@ -11,6 +11,7 @@ import {
   ARCHIVED_DEVICE_ID,
   buildSubscriptionQuotaParams,
   inferPublicOrigin,
+  normalizeCleanModeConfig,
   normalizeMinClientVersionSetting,
   parseMemberEmailInput,
   parseQuotaPctInput,
@@ -1026,6 +1027,9 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     }
     if (body && body.maskPublicIp !== undefined) {
       body.maskPublicIp = Boolean(body.maskPublicIp);
+    }
+    if (body && body.cleanModeConfig !== undefined) {
+      body.cleanModeConfig = normalizeCleanModeConfig(body.cleanModeConfig);
     }
     if (body && body.monthlyPlanCurrency !== undefined) {
       const cur = String(body.monthlyPlanCurrency || 'USD').toUpperCase();

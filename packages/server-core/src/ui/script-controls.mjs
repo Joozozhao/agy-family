@@ -1354,6 +1354,11 @@ document.getElementById('guideOverlay').addEventListener('click', (e) => {
   }
 });
 
+document.getElementById('cleanModeBtn')?.addEventListener('click', () => {
+  cleanMode = !cleanMode;
+  localStorage.setItem('agf_clean_mode', cleanMode ? '1' : '0');
+  applyCleanMode();
+});
 document.getElementById('langBtn').addEventListener('click', () => {
   lang = lang === 'zh' ? 'en' : 'zh';
   localStorage.setItem('agf_lang', lang);
@@ -1491,6 +1496,40 @@ document.getElementById('createMemberBtn').addEventListener('click', async () =>
     }
   });
 });
+document.getElementById('savePrivacyBtn')?.addEventListener('click', async () => {
+  const btn = document.getElementById('savePrivacyBtn');
+  const msg = document.getElementById('privacyMsg');
+  const nextCleanModeConfig = {};
+  document.querySelectorAll('#cleanModeSwitchList input[data-cm-key]').forEach((inp) => {
+    const key = inp.getAttribute('data-cm-key');
+    if (key) nextCleanModeConfig[key] = Boolean(inp.checked);
+  });
+  await withBtnLoading(btn, async () => {
+    try {
+      const res = await adminReq('/api/admin/settings', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          boardAccessMode: document.getElementById('setAccessMode')?.value === 'cli-only' ? 'cli-only' : 'public',
+          maskPublicEmail: Boolean(document.getElementById('setMaskEmail')?.checked),
+          maskPublicIp: Boolean(document.getElementById('setMaskIp')?.checked),
+          cleanModeConfig: nextCleanModeConfig,
+        }),
+      });
+      if (typeof normalizeClientCleanModeConfig === 'function') {
+        cleanModeConfig = normalizeClientCleanModeConfig(res?.settings?.cleanModeConfig || nextCleanModeConfig);
+        applyCleanMode();
+      }
+      const txt = lang === 'zh' ? '✓ 已保存隐私与显示配置' : '✓ Saved privacy & display settings';
+      if (msg) { msg.style.color = 'var(--good)'; msg.textContent = txt; }
+      showToast(txt, 'ok');
+      fetchBoard();
+    } catch (e) {
+      if (msg) { msg.style.color = 'var(--danger)'; msg.textContent = e.message; }
+      showToast(e.message, 'err');
+    }
+  });
+});
+
 document.getElementById('saveSettingsBtn').addEventListener('click', async () => {
   const btn = document.getElementById('saveSettingsBtn');
   const nextViewKey = document.getElementById('setViewKey').value.trim();
@@ -1503,9 +1542,6 @@ document.getElementById('saveSettingsBtn').addEventListener('click', async () =>
           boardTitle: document.getElementById('setBoardTitle').value.trim(),
           overQuotaAction: document.getElementById('setOverQuotaAction')?.value || 'notify',
           autoLockRequireFullSync: Boolean(document.getElementById('setAutoLockRequireFullSync')?.checked),
-          boardAccessMode: document.getElementById('setAccessMode')?.value === 'cli-only' ? 'cli-only' : 'public',
-          maskPublicEmail: Boolean(document.getElementById('setMaskEmail')?.checked),
-          maskPublicIp: Boolean(document.getElementById('setMaskIp')?.checked),
           unlimitedQuotaPools: [
             ...(document.getElementById('setUnlimitedGemini')?.checked ? ['gemini'] : []),
             ...(document.getElementById('setUnlimitedClaude')?.checked ? ['thirdParty'] : []),
