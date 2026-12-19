@@ -944,7 +944,7 @@ function renderMemberRows(d, opts) {
   };
   const renderSubPoolBar = (famLabel, poolObj) => {
     if (!poolObj || !poolObj.available) return '';
-    const famIco = '<span class="meter-fam" title="' + esc(famLabel) + '" aria-label="' + esc(famLabel) + '">' + famIconSvg(famLabel, 14) + '</span>';
+    const famIco = '<span class="meter-fam" title="' + esc(famLabel) + '">' + famIconSvg(famLabel, 13) + '<span>' + esc(famLabel) + '</span></span>';
     if (poolObj.status === 'pending') {
       return '<div class="meter-pool-row">' +
         '<div class="meter-pool-top">' + famIco + '<span class="meter-val zero">' + esc(lang === 'zh' ? '待核对' : 'Pending') + '</span></div>' +
@@ -1905,7 +1905,7 @@ function renderBoard(d, opts) {
     const tp = mq.thirdParty || {};
     const isWeeklyExhausted = (fam) => fam.weeklyPct !== null && fam.weeklyPct !== undefined && Number(fam.weeklyPct) <= 0.5;
     const wkLbl = lang === 'zh' ? '周' : 'wk';
-    const mqGemIco = '<svg class="fam-ico fam-ico-gemini" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">' +
+    const mqGemIco = '<svg class="fam-ico fam-ico-gemini" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true">' +
       '<g clip-path="url(#agfGemClip)">' +
         '<rect width="24" height="24" fill="#4285F4"/>' +
         '<rect width="24" height="24" fill="url(#agfGemTop)"/>' +
@@ -1914,7 +1914,7 @@ function renderBoard(d, opts) {
         '<rect width="24" height="24" fill="url(#agfGemRight)"/>' +
       '</g>' +
     '</svg>';
-    const mqClaudeIco = '<svg class="fam-ico fam-ico-claude" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">' +
+    const mqClaudeIco = '<svg class="fam-ico fam-ico-claude" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true">' +
       '<g stroke="#D97757" stroke-width="2.1" stroke-linecap="round">' +
         '<line x1="12" y1="3" x2="12" y2="21"/>' +
         '<line x1="3" y1="12" x2="21" y2="12"/>' +
@@ -1931,11 +1931,11 @@ function renderBoard(d, opts) {
     if (k4Body) {
       k4Body.innerHTML =
         '<div class="mq-bars">' +
-          '<div class="mq-row"><span class="mq-fam" title="Gemini" aria-label="Gemini">' + mqGemIco + '</span>' +
+          '<div class="mq-row"><span class="mq-fam">' + mqGemIco + '<span>Gemini</span></span>' +
             renderSlot('gemini-5h', '5h', g.fiveHourPct, g.fiveHourResetInMs, g.fiveHourResetAt, isWeeklyExhausted(g)) +
             renderSlot('gemini-weekly', wkLbl, g.weeklyPct, g.weeklyResetInMs, g.weeklyResetAt) +
           '</div>' +
-          '<div class="mq-row"><span class="mq-fam" title="Claude" aria-label="Claude">' + mqClaudeIco + '</span>' +
+          '<div class="mq-row"><span class="mq-fam">' + mqClaudeIco + '<span>Claude</span></span>' +
             renderSlot('3p-5h', '5h', tp.fiveHourPct, tp.fiveHourResetInMs, tp.fiveHourResetAt, isWeeklyExhausted(tp)) +
             renderSlot('3p-weekly', wkLbl, tp.weeklyPct, tp.weeklyResetInMs, tp.weeklyResetAt) +
           '</div>' +

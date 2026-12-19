@@ -2392,7 +2392,7 @@ export const STYLES_MODALS = `  /* Expanded Row 3-Col Sub-Pane */
   }
   .mq-row {
     display: grid;
-    grid-template-columns: 22px minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-columns: 62px minmax(0, 1fr) minmax(0, 1fr);
     align-items: center;
     gap: 8px;
     font-size: 11px;
@@ -2400,9 +2400,7 @@ export const STYLES_MODALS = `  /* Expanded Row 3-Col Sub-Pane */
   .mq-fam {
     display: inline-flex;
     align-items: center;
-    justify-content: center;
-    width: 20px;
-    height: 20px;
+    gap: 4px;
     font-weight: 600;
     color: var(--body);
     white-space: nowrap;

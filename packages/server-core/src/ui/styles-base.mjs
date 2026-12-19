@@ -2359,7 +2359,7 @@ export const STYLES_BASE = `  :root {
   .meter-fam {
     display: inline-flex;
     align-items: center;
-    justify-content: center;
+    gap: 4px;
     line-height: 1;
     font-family: var(--font-sans);
     font-weight: 500;
