@@ -266,8 +266,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   maskPublicIp: true,
   cleanModeConfig: {
     kpiMaster: true,
-    kpiTotal: true,
-    kpiQuota: true,
+    kpiTotal: false,
+    kpiQuota: false,
     kpiCache: false,
     ribbon: true,
     chart: false,

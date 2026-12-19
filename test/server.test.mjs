@@ -8649,6 +8649,8 @@ test('clean mode and standalone privacy tab: dock toggle, module config, hidden 
   assert.match(privacyPane, /id="setMaskEmail"/);
   assert.match(privacyPane, /id="setMaskIp"/);
   assert.match(privacyPane, /data-cm-key="chart"/);
+  assert.doesNotMatch(privacyPane, /id="setCmKpiTotal"[^>]*checked/, 'kpiTotal should default to hidden in clean mode');
+  assert.doesNotMatch(privacyPane, /id="setCmKpiQuota"[^>]*checked/, 'kpiQuota should default to hidden in clean mode');
 
   // 3) Clean mode CSS hides small helper descriptions, Tokens/steps column, share ref cost, and device row
   //    while keeping online status (.member-sub), master account (.mq-sub-acct), and over-quota alerts (#myStatusBanner, #reconcileBanner) visible
@@ -8691,6 +8693,8 @@ test('clean mode and standalone privacy tab: dock toggle, module config, hidden 
   assert.equal(boardRes.status, 200);
   const board = await boardRes.json();
   assert.equal(board.rules.cleanModeConfig.kpiMaster, false);
+  assert.equal(board.rules.cleanModeConfig.kpiTotal, false);
+  assert.equal(board.rules.cleanModeConfig.kpiQuota, false);
   assert.equal(board.rules.cleanModeConfig.chart, true);
   assert.equal(board.rules.cleanModeConfig.ribbon, true);
 });

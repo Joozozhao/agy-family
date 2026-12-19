@@ -67,8 +67,8 @@ export const ALLOWED_SETTINGS_KEYS = new Set([
 
 export const DEFAULT_CLEAN_MODE_CONFIG = Object.freeze({
   kpiMaster: true,
-  kpiTotal: true,
-  kpiQuota: true,
+  kpiTotal: false,
+  kpiQuota: false,
   kpiCache: false,
   ribbon: true,
   chart: false,

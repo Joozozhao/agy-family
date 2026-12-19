@@ -692,7 +692,7 @@ export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER
                   <span class="setting-row-title" data-i18n="cmKpiTotal">家庭组总用量卡片</span>
                 </span>
                 <span class="agf-switch">
-                  <input type="checkbox" role="switch" id="setCmKpiTotal" class="agf-switch-input" data-cm-key="kpiTotal" checked />
+                  <input type="checkbox" role="switch" id="setCmKpiTotal" class="agf-switch-input" data-cm-key="kpiTotal" />
                   <span class="agf-switch-track" aria-hidden="true"><span class="agf-switch-thumb"></span></span>
                 </span>
               </label>
@@ -701,7 +701,7 @@ export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER
                   <span class="setting-row-title" data-i18n="cmKpiQuota">配额状态卡片</span>
                 </span>
                 <span class="agf-switch">
-                  <input type="checkbox" role="switch" id="setCmKpiQuota" class="agf-switch-input" data-cm-key="kpiQuota" checked />
+                  <input type="checkbox" role="switch" id="setCmKpiQuota" class="agf-switch-input" data-cm-key="kpiQuota" />
                   <span class="agf-switch-track" aria-hidden="true"><span class="agf-switch-thumb"></span></span>
                 </span>
               </label>

@@ -199,8 +199,8 @@ let theme = localStorage.getItem('agf_theme') || 'light';
 let cleanMode = localStorage.getItem('agf_clean_mode') === '1';
 const DEFAULT_CLEAN_MODE_CFG = {
   kpiMaster: true,
-  kpiTotal: true,
-  kpiQuota: true,
+  kpiTotal: false,
+  kpiQuota: false,
   kpiCache: false,
   ribbon: true,
   chart: false,
