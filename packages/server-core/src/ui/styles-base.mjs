@@ -2357,6 +2357,10 @@ export const STYLES_BASE = `  :root {
     line-height: 1.2;
   }
   .meter-fam {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    line-height: 1;
     font-family: var(--font-sans);
     font-weight: 500;
     color: var(--body);

@@ -2392,15 +2392,24 @@ export const STYLES_MODALS = `  /* Expanded Row 3-Col Sub-Pane */
   }
   .mq-row {
     display: grid;
-    grid-template-columns: 48px minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-columns: 22px minmax(0, 1fr) minmax(0, 1fr);
     align-items: center;
     gap: 8px;
     font-size: 11px;
   }
   .mq-fam {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
     font-weight: 600;
     color: var(--body);
     white-space: nowrap;
+  }
+  .fam-ico {
+    display: block;
+    flex-shrink: 0;
   }
   .mq-slot {
     display: flex;

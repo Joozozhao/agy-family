@@ -4,6 +4,15 @@ import { SERVER_VERSION } from '../http-utils.mjs';
 
 export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER_VERSION }) {
   return `<body>
+<svg aria-hidden="true" width="0" height="0" style="position:absolute;width:0;height:0;overflow:hidden">
+  <defs>
+    <clipPath id="agfGemClip"><path d="M12 1.5C12.7 7.6 16.4 11.3 22.5 12C16.4 12.7 12.7 16.4 12 22.5C11.3 16.4 7.6 12.7 1.5 12C7.6 11.3 11.3 7.6 12 1.5Z"/></clipPath>
+    <radialGradient id="agfGemTop" cx="50%" cy="10%" r="55%"><stop offset="0%" stop-color="#EA4335"/><stop offset="100%" stop-color="#EA4335" stop-opacity="0"/></radialGradient>
+    <radialGradient id="agfGemLeft" cx="10%" cy="50%" r="55%"><stop offset="0%" stop-color="#FBBC04"/><stop offset="100%" stop-color="#FBBC04" stop-opacity="0"/></radialGradient>
+    <radialGradient id="agfGemBot" cx="50%" cy="90%" r="55%"><stop offset="0%" stop-color="#34A853"/><stop offset="100%" stop-color="#34A853" stop-opacity="0"/></radialGradient>
+    <radialGradient id="agfGemRight" cx="90%" cy="50%" r="65%"><stop offset="0%" stop-color="#4285F4"/><stop offset="100%" stop-color="#4285F4" stop-opacity="0"/></radialGradient>
+  </defs>
+</svg>
 <div class="top-progress" id="topProgress" aria-hidden="true"><div class="top-progress-bar"></div></div>
 <header class="topbar">
   <div class="brand-cluster">
