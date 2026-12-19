@@ -1881,12 +1881,21 @@ function renderBoard(d, opts) {
           (lang === 'zh' ? '主号同步' : 'Synced from master');
       }
 
+      const k4Acct = document.getElementById('kpiMasterAcct');
+      if (k4Acct) {
+        if (mq.accountLabel) {
+          k4Acct.textContent = mq.accountLabel;
+          k4Acct.hidden = false;
+        } else {
+          k4Acct.textContent = '';
+          k4Acct.hidden = true;
+        }
+      }
       const rows = [];
-      if (mq.accountLabel || syncLabel) {
+      if (syncLabel) {
         rows.push(
           '<div class="mq-sub-row">' +
-            (mq.accountLabel ? '<span class="mq-sub-acct">' + esc(mq.accountLabel) + '</span>' : '') +
-            (syncLabel ? '<span class="mq-sub-item">' + esc(syncLabel) + '</span>' : '') +
+            '<span class="mq-sub-item">' + esc(syncLabel) + '</span>' +
           '</div>',
         );
       }
@@ -1908,6 +1917,11 @@ function renderBoard(d, opts) {
       k4Sub.innerHTML = rows.join('');
     }
   } else {
+    const k4Acct = document.getElementById('kpiMasterAcct');
+    if (k4Acct) {
+      k4Acct.textContent = '';
+      k4Acct.hidden = true;
+    }
     if (k4Meta) {
       k4Meta.style.color = 'var(--primary)';
       k4Meta.textContent = t('bindMasterLink');

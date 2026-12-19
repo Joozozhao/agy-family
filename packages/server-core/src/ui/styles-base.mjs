@@ -1681,6 +1681,18 @@ export const STYLES_BASE = `  :root {
     font-weight: 500;
     color: var(--muted);
   }
+  .kpi-head-main {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .kpi-head-acct {
+    font-size: 11px;
+    font-weight: 400;
+    color: var(--body);
+  }
   #heroPacingReset {
     font-size: 11px;
     line-height: 1.35;
