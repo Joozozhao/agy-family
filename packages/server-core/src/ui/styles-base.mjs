@@ -1719,6 +1719,10 @@ export const STYLES_BASE = `  :root {
   html[data-clean-mode="on"][data-cm-ribbon="hide"] #ribbonStrip { display: none; }
   html[data-clean-mode="on"][data-cm-chart="hide"] [data-cm="chart"] { display: none; }
   html[data-clean-mode="on"][data-cm-models="hide"] [data-cm="models"] { display: none; }
+  html[data-clean-mode="on"][data-cm-chart="hide"][data-cm-models="show"] .telemetry-col,
+  html[data-clean-mode="on"][data-cm-chart="show"][data-cm-models="hide"] .telemetry-col {
+    grid-template-rows: minmax(0, 1fr);
+  }
   html[data-clean-mode="on"][data-cm-any-telemetry="hide"] .telemetry-col { display: none; }
   html[data-clean-mode="on"][data-cm-any-telemetry="hide"] .workspace-grid {
     grid-template-columns: minmax(0, 1fr);

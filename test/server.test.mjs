@@ -8659,6 +8659,7 @@ test('clean mode and standalone privacy tab: dock toggle, module config, hidden 
   assert.doesNotMatch(html, /data-cm-banners="hide"\]\s+#myStatusBanner/, 'clean mode should keep #myStatusBanner (personal over-quota alert) visible');
   assert.doesNotMatch(html, /data-cm-banners="hide"\]\s+#reconcileBanner/, 'clean mode should keep #reconcileBanner (master quota alert) visible');
   assert.match(html, /#kpiMasterSub:not\(:has\(\.mq-sub-acct\)\)/, 'clean mode should preserve master account info (.mq-sub-acct)');
+  assert.match(html, /html\[data-clean-mode="on"\]\[data-cm-chart="hide"\]\[data-cm-models="show"\]\s+\.telemetry-col[\s\S]*grid-template-rows:\s*minmax\(0,\s*1fr\);/);
   assert.match(html, /html\[data-clean-mode="on"\]\[data-cm-any-telemetry="hide"\]\s+\.workspace-grid/);
 
   // 4) Server persists and returns normalized cleanModeConfig via PATCH /api/admin/settings & GET /api/board
