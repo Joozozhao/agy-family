@@ -1853,17 +1853,20 @@ function renderBoard(d, opts) {
       k4Meta.style.color = mq.stale ? 'var(--warn)' : 'var(--muted)';
       k4Meta.innerHTML = '<span class="mq-tier-pill">' + esc(shortTier) + '</span> ' + esc(syncAge);
     }
-    const renderSlot = (key, winLbl, pct, resetMs, resetAt) => {
+    const renderSlot = (key, winLbl, pct, resetMs, resetAt, weeklyExhausted = false) => {
       const info = quotaWindowInfo(mq, key);
       const hasVal = pct !== null && pct !== undefined;
-      const cls = mqHealthCls(pct);
+      const cls = weeklyExhausted ? 'disabled' : mqHealthCls(pct);
       const valStr = hasVal ? Math.round(Number(pct)) + '%' : '—';
       const cd = fmtResetCountdown(resetMs);
       const exactTm = resetAt && Number(resetMs) > 0 ? new Date(Number(resetAt)).toLocaleString() : '';
       const tip = cd
         ? (lang === 'zh' ? cd + ' 后重置' + (exactTm ? '（' + exactTm + '）' : '') : 'resets in ' + cd + (exactTm ? ' (' + exactTm + ')' : ''))
         : '';
-      const details = hasVal ? [tip,info.text,info.time].filter(Boolean).join(' · ') : tip;
+      const pausedNote = weeklyExhausted
+        ? (lang === 'zh' ? '周额度已用尽，5h 额度暂不可用' : 'Weekly quota exhausted; 5h limit unavailable')
+        : '';
+      const details = hasVal ? [pausedNote, tip, info.text, info.time].filter(Boolean).join(' · ') : tip;
       return '<div class="mq-slot" title="' + esc(details) + '">' +
         '<div class="mq-slot-top"><span class="' + (hasVal && info.warn ? 'mq-warn' : '') + '">' + (hasVal && info.warn ? '! ' : '') + esc(winLbl) + (cd ? ' ' + esc(cd) : '') + '</span><strong class="mono ' + cls + '">' + esc(valStr) + '</strong></div>' +
         '<div class="mq-track"><div class="mq-fill ' + cls + '" style="width:' + (hasVal ? Math.max(0, Math.min(100, Number(pct))) : 0) + '%"></div></div>' +
@@ -1871,16 +1874,17 @@ function renderBoard(d, opts) {
     };
     const g = mq.gemini || {};
     const tp = mq.thirdParty || {};
+    const isWeeklyExhausted = (fam) => fam.weeklyPct !== null && fam.weeklyPct !== undefined && Number(fam.weeklyPct) <= 0.5;
     const wkLbl = lang === 'zh' ? '周' : 'wk';
     if (k4Body) {
       k4Body.innerHTML =
         '<div class="mq-bars">' +
           '<div class="mq-row"><span class="mq-fam">Gemini</span>' +
-            renderSlot('gemini-5h', '5h', g.fiveHourPct, g.fiveHourResetInMs, g.fiveHourResetAt) +
+            renderSlot('gemini-5h', '5h', g.fiveHourPct, g.fiveHourResetInMs, g.fiveHourResetAt, isWeeklyExhausted(g)) +
             renderSlot('gemini-weekly', wkLbl, g.weeklyPct, g.weeklyResetInMs, g.weeklyResetAt) +
           '</div>' +
           '<div class="mq-row"><span class="mq-fam">Claude</span>' +
-            renderSlot('3p-5h', '5h', tp.fiveHourPct, tp.fiveHourResetInMs, tp.fiveHourResetAt) +
+            renderSlot('3p-5h', '5h', tp.fiveHourPct, tp.fiveHourResetInMs, tp.fiveHourResetAt, isWeeklyExhausted(tp)) +
             renderSlot('3p-weekly', wkLbl, tp.weeklyPct, tp.weeklyResetInMs, tp.weeklyResetAt) +
           '</div>' +
         '</div>';

@@ -2436,6 +2436,8 @@ export const STYLES_MODALS = `  /* Expanded Row 3-Col Sub-Pane */
   }
   .mq-fill.low { background: var(--warn); }
   .mq-fill.limited { background: var(--danger); }
+  .mq-fill.disabled { background: var(--muted); opacity: 0.45; }
+  .mq-slot-top strong.disabled { color: var(--muted); }
   .mq-sub {
     display: flex;
     flex-direction: column;
