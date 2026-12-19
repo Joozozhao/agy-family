@@ -1692,6 +1692,8 @@ export const STYLES_BASE = `  :root {
     font-size: 11px;
     font-weight: 400;
     color: var(--body);
+    word-break: break-all;
+    overflow-wrap: anywhere;
   }
   #heroPacingReset {
     font-size: 11px;
