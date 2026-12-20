@@ -990,7 +990,9 @@ function renderMemberRows(d, opts) {
           : Math.min(100, m.usedUsd > 0 ? m.sharePct : 0);
     const isExpanded = expandedMemberId === m.id;
     const isMe = Boolean(myMemberId && m.id === myMemberId);
-    const roleTag = m.role === 'manager' ? '<span class="ntag ntag-gray">' + esc(t('roleManagerShort')) + '</span>' : '';
+    const roleTag = m.role === 'manager'
+      ? '<span class="ntag ntag-role"' + (m.color ? ' style="--role-color:' + esc(m.color) + '"' : '') + '>' + esc(t('roleManagerShort')) + '</span>'
+      : '';
     const meTag = isMe ? '<span class="ntag ntag-me">' + (lang === 'zh' ? '我' : 'You') + '</span>' : '';
     const su = isSubMode ? (m.subscriptionUsage || null) : null;
     const gPool = su?.gemini?.available ? su.gemini : null;

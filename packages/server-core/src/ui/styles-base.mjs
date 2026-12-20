@@ -1948,6 +1948,11 @@ export const STYLES_BASE = `  :root {
     font-weight: 500;
   }
   .ntag-me { background: rgba(245, 78, 0, 0.12); color: var(--primary); }
+  .ntag-role {
+    color: var(--role-color, var(--ink));
+    background: color-mix(in srgb, var(--role-color, var(--muted)) 14%, transparent);
+    border: 1px solid color-mix(in srgb, var(--role-color, var(--muted)) 28%, transparent);
+  }
 
   /* Row 2: Two-Pane Workspace Grid (Left Member Ledger + Right Telemetry Stack) */
   .workspace-grid {
