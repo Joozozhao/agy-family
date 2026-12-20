@@ -66,9 +66,9 @@ test('#35: only a trusted adjacent weekly sample can explain missing coverage', 
     const end = reset + week + delay;
     assert.equal(pending(quota(end - week + 8 * hour, end, 84), { ...row, reset_at: end, observed_at: end - week + 8 * hour }), expected);
   }
-  const watermark = { ...row, covered_at: reset + hour, covered_pct: 96, covered_usd: 24 };
+  const watermark = { ...row, covered_at: reset + hour, covered_pct: 96, covered_usd: 72 };
   assert.equal(pending(current, watermark), 7.8);
-  assert.equal(pending(current, { ...watermark, covered_pct: 95, covered_usd: 30 }), 4.3);
+  assert.equal(pending(current, { ...watermark, covered_pct: 95, covered_usd: 90 }), 4.3);
   assert.equal(pending(current, row, [120]), 0);
   assert.equal(pending(current, row, [0]), 0);
   assert.equal(pending(current, row, []), 16);
@@ -89,7 +89,7 @@ test('#35: only a trusted adjacent weekly sample can explain missing coverage', 
 
 test('#35: a resetless full watermark only carries costs in the included hours', () => {
   const row = { pool: 'gemini-weekly', reset_at: reset + week, observed_at: current.observedAt,
-    remaining_pct: 84, covered_pct: 100, covered_usd: 54 };
+    remaining_pct: 84, covered_pct: 100, covered_usd: 162 };
   const start = Math.floor(reset / hour) * hour;
   const pending = covered_at => allocate(current, [{ ...row, covered_at }], [36, 18]).pools.gemini.pendingCoveragePct;
   assert.equal(pending(start - 1), 0);
@@ -108,7 +108,7 @@ test('#35: old schemas still advance and clear watermarks without backfilling a 
     assert.deepEqual(statements, []);
     await recordPoolChanges(db, null, previous);
     await save(db, previous, await rows(db), [320, 320, 320]);
-    if (version === 18) assert.equal((await rows(db))[0].covered_usd, 960);
+    if (version === 18) assert.equal((await rows(db))[0].covered_usd, 2880);
     await recordPoolChanges(db, previous, current);
     if (version === 18) assert.equal((await rows(db))[0].covered_usd, null);
     await ensureSchema(db);
@@ -155,7 +155,7 @@ test('#35: version rejection leaves the estimate provisional until a successful 
   await sync(a, 320);
   await sync(c, 320);
   await sync(b, 320, previous);
-  assert.equal(JSON.parse((await rows(db))[0].baseline_json).usdPerPct, 12);
+  assert.equal(JSON.parse((await rows(db))[0].baseline_json).usdPerPct, 36);
   // A stale plan replay used to inflate Alice's next allocation to 10.7 and lock her at 8%.
   await recordPoolChanges(db, null, { ...previous, observedAt: now - 1, planTier: 'Google AI Pro' });
   now = current.observedAt;
@@ -197,7 +197,7 @@ test('#35: version rejection leaves the estimate provisional until a successful 
     assert.equal(covered.baseline_json, invalidated[0].baseline_json);
     assert.equal(covered.covered_at, now);
     assert.equal(covered.covered_pct, newer.gemini.weeklyPct);
-    assert.equal(covered.covered_usd, 192);
+    assert.equal(covered.covered_usd, 576);
     await save(db, newer, invalidated, [36, 18, 138]);
     assert.equal((await rows(db))[0].baseline_json, invalidated[0].baseline_json);
   }
@@ -322,14 +322,14 @@ for (const event of ['later drop', 'admin invalidation']) {
     }
     await save(db, t1, snapshot, [80, 80, 80]);
     const [row] = await rows(db);
-    assert.deepEqual([row.covered_pct, row.covered_at, row.covered_usd], [80, t1.observedAt, 240]);
+    assert.deepEqual([row.covered_pct, row.covered_at, row.covered_usd], [80, t1.observedAt, 720]);
     if (event === 'later drop') {
       assert.equal(row.baseline_json, null);
       assert.equal(allocate(t2, await rows(db), [120, 120]).pools.gemini.pendingCoveragePct, 10);
       await save(db, t2, await rows(db), [120, 120, 120]);
       const newer = await rows(db);
       assert.equal(newer[0].covered_pct, 70);
-      assert.equal(JSON.parse(newer[0].baseline_json).usdPerPct, 12);
+      assert.equal(JSON.parse(newer[0].baseline_json).usdPerPct, 36);
       await save(db, t1, snapshot, [80, 80, 80]);
       assert.deepEqual(await rows(db), newer);
     } else {
@@ -386,9 +386,9 @@ for (const delayed of [false, true]) {
     syncGate.resume();
     await inFlight;
     const [row] = await rows(db);
-    assert.deepEqual([row.covered_pct, row.covered_at, row.covered_usd], [20, start + 3000, 960]);
+    assert.deepEqual([row.covered_pct, row.covered_at, row.covered_usd], [20, start + 3000, 2880]);
 
-    // Both schedules end at the same price. Neither may use the obsolete $12 rate.
+    // Both schedules end at the same price. Neither may use the obsolete $36 rate.
     const lastEdit = now;
     const pricing = await db.get("SELECT value FROM settings WHERE key = 'customPricing'");
     assert.equal(JSON.parse(pricing.value)['gemini-4-carbon'].input, 2);
@@ -399,7 +399,7 @@ for (const delayed of [false, true]) {
     assert.deepEqual([alice.subscriptionUsage.gemini.memberPoolPct, alice.lock.locked], [10.7, true]);
     assert.deepEqual(JSON.parse(row.baseline_json), { invalidatedAt: lastEdit });
     await sync(c, 138);
-    assert.equal(JSON.parse((await rows(db))[0].baseline_json).usdPerPct, 6);
+    assert.equal(JSON.parse((await rows(db))[0].baseline_json).usdPerPct, 18);
   });
 }
 
@@ -446,7 +446,7 @@ for (const [scenario, pct, concurrent] of [
     const [row] = await rows(db);
     assert.deepEqual([row.remaining_pct, row.observed_at, row.reset_at], [pct, at, end]);
     assert.deepEqual([row.covered_pct, row.covered_at, row.covered_usd],
-      pct === 20 ? [30, t0, 840] : [null, null, null]);
+      pct === 20 ? [30, t0, 2520] : [null, null, null]);
     assert.deepEqual(JSON.parse(row.baseline_json), { invalidatedAt: Math.max(t0 + 5 * 60_000, at) });
   });
 }
@@ -475,7 +475,7 @@ test('#35 refinement: resetless 100% idle watermark in reset hour never carries 
     membersRaw: members,
     now: idleAt,
   });
-  assert.equal(idleAlloc.quotaWindows.find(w => w.pool === 'gemini-weekly').usd, 960);
+  assert.equal(idleAlloc.quotaWindows.find(w => w.pool === 'gemini-weekly').usd, 2880);
   await recordCoveredWatermarks(
     db,
     { members, masterSubscriptionQuota: idleQuota, summary: { quotaWindows: idleAlloc.quotaWindows } },
@@ -544,7 +544,7 @@ test('#35 refinement: concurrent earlier coverage sample does not block a newer 
   await recordPoolChanges(db, q1, q15);
   await save(db, q15, await rows(db), [300, 300, 300]);
   const sampleAtT15 = JSON.parse((await rows(db))[0].baseline_json);
-  assert.equal(sampleAtT15.usdPerPct, 12);
+  assert.equal(sampleAtT15.usdPerPct, 36);
 
   // T2 rebound read `snapshotBeforeRebound` earlier; it must still invalidate sampleAtT15.
   await recordPoolChanges({ all: async () => snapshotBeforeRebound, batch: db.batch }, q1, q2Rebound);
@@ -559,7 +559,7 @@ test('#35 refinement: pricingCache rate change and #34 fork re-baseline invalida
   await sync(a, 320);
   await sync(c, 320);
   await sync(b, 320, previous);
-  assert.equal(JSON.parse((await rows(db))[0].baseline_json).usdPerPct, 12);
+  assert.equal(JSON.parse((await rows(db))[0].baseline_json).usdPerPct, 36);
 
   // 1) Remote pricingCache update with changed model rates invalidates baseline; unchanged refresh does not.
   now += 2000;

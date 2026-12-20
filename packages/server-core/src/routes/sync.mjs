@@ -3,7 +3,7 @@
 import { isHostedUsageSource, normalizeUsageSource } from '../../../core/src/usage-sources.mjs';
 
 import { MAX_BUCKET_AGE_MS, MAX_BUCKETS_PER_SYNC } from '../../../core/src/buckets.mjs';
-import { estimateUsageUsd, isKnownModelRate } from '../../../core/src/pricing.mjs';
+import { estimateUsageUsd, isKnownModelRate, lookupQuotaMultiplier } from '../../../core/src/pricing.mjs';
 import { normalizeModelName } from '../../../core/src/protobuf.mjs';
 import { QUOTA_WINDOWS } from '../../../core/src/quota-windows.mjs';
 import { clampSyncIntervalSeconds } from '../../../core/src/sync-interval-policy.mjs';
@@ -648,7 +648,10 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
           if (bpk) bypassIncreasedPools.add(bpk);
           else bypassHasUnclassified = true;
         }
-        if (curTok >= prevTok + 1000 || nb.estUsd >= prevEstUsd + 0.05) {
+        const qMult = lookupQuotaMultiplier(nb.model, {
+          quotaMultipliers: settings.quotaMultipliers || null,
+        }).multiplier;
+        if (curTok >= prevTok + 1000 || deltaUsd * qMult >= 0.05) {
           const pk = classifyQuotaPoolForModel(normalizeModelName(nb.model));
           if (pk) increasedPools.add(pk);
         }

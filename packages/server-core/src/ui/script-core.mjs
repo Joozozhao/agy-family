@@ -32,7 +32,7 @@ const I18N = {
     reportedShareHelp: '按当前筛选范围内已上报用量的参考费用计算。',
     hourlyTitle: '最近 24 小时用量占比节律',
     modelTitle: '模型使用占比', modelSub: '三级缓存定价 · 金额仅作参考',
-    pricingTierLbl: '模型参考单价（自定义 / models.dev / 内置）',
+    pricingTierLbl: '模型参考单价与额度倍率（自定义 / models.dev / 内置）',
     syncPricingBtn: '同步最新定价',
     privacyNote: '隐私承诺：客户端仅只读扫描本地 SQLite 数值元数据，绝不上传 Prompt、代码、文件路径或 Google 凭据。',
     ok: '份额内', warn: '略超份额', over: '超出份额', online: '在线', idle: '闲置', offline: '离线', never: '尚未同步',
@@ -117,7 +117,7 @@ const I18N = {
     reportedShareHelp: 'Calculated from the reference cost of usage reported in this view.',
     hourlyTitle: '24-hour usage share rhythm',
     modelTitle: 'Model usage share', modelSub: '3-tier pricing · USD as ref',
-    pricingTierLbl: 'Model reference pricing (Custom / models.dev / Built-in)',
+    pricingTierLbl: 'Model reference pricing & quota multipliers',
     syncPricingBtn: 'Sync live pricing',
     privacyNote: 'Privacy guarantee: clients read only numeric SQLite stats — zero prompts, code, paths, or Google tokens leave your device.',
     ok: 'Balanced', warn: 'Above share', over: 'Over share', online: 'Online', idle: 'Idle', offline: 'Offline', never: 'No sync yet',
@@ -237,6 +237,7 @@ let latestInviteUri = '';
 let adminMembersCache = [];
 let adminPricingTable = [];
 let adminCustomPricing = {};
+let adminQuotaMultipliers = {};
 let adminServerVersion = '';
 let adminClientVersionOptions = [];
 let boardServerVersion = '';
@@ -625,7 +626,14 @@ function applyI18n() {
     newQuotaEl.placeholder = lang === 'zh' ? '留空自动均分 · 0 = 仅网页端不分配' : 'Blank = auto-equal · 0 = web-only (no share)';
   }
   const tpBtn = document.getElementById('togglePricingEditorBtn');
-  if (tpBtn) tpBtn.textContent = lang === 'zh' ? '查看 / 自定义单价' : 'View / Edit rates';
+  if (tpBtn) tpBtn.textContent = lang === 'zh' ? '查看 / 自定义单价与倍率' : 'View / Edit rates & weights';
+  const psIn = document.getElementById('pricingSearchInput');
+  if (psIn) psIn.placeholder = lang === 'zh' ? '搜索模型（如 gemini-4 / opus / flash）' : 'Search models (e.g. gemini-4 / opus / flash)';
+  const puCap = document.getElementById('pricingUnitCaption');
+  if (puCap) puCap.textContent = lang === 'zh' ? '$/1M In / Out / Cache · 额度倍率 ×' : '$/1M In / Out / Cache · Quota weight ×';
+  if (typeof renderPricingEditor === 'function' && document.getElementById('pricingEditorBox')?.classList.contains('open')) {
+    renderPricingEditor();
+  }
   const advSum = document.getElementById('advancedRulesSummary');
   if (advSum) advSum.textContent = lang === 'zh' ? '高级设置（时区 / 预警 / 离线 / 最低版本门禁 / 查看密码）' : 'Advanced (Timezone / Warn / Offline / Min Version / View Key)';
   const mqDesc = document.getElementById('masterCliGuideDesc');

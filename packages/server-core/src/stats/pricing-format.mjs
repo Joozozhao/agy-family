@@ -2,10 +2,14 @@
 
 import {
   BUILTIN_RATES_MAP,
+  canonicalizeModelMultiplierKey,
   fetchRemotePricingCache,
   isValidRateEntry,
+  lookupDefaultQuotaMultiplier,
+  lookupQuotaMultiplier,
   lookupRates,
   normalizeModelKey,
+  normalizeQuotaMultiplierValue,
   PRICING_RETRY_COOLDOWN_MS,
   PRICING_TTL_MS,
 } from '../../../core/src/pricing.mjs';
@@ -27,38 +31,84 @@ export function computeBucketCostParts(row, settings = {}) {
     useLocalSources: false,
     fallback: true,
   });
+  const qm = lookupQuotaMultiplier(modName, {
+    quotaMultipliers: settings.quotaMultipliers || null,
+  });
+  const rateInfo = rate
+    ? {
+        input: rate.input,
+        output: rate.output,
+        cacheRead: rate.cacheRead,
+        source: rate.source,
+        isEstimated: Boolean(rate.isFallback),
+        quotaMultiplier: qm.multiplier,
+        quotaMultiplierSource: qm.source,
+      }
+    : null;
   if (inp + out + cached <= 0) {
     return {
       usd: 0,
       inputUsd: 0,
       outputUsd: 0,
       cacheReadUsd: 0,
-      rate: rate
-        ? { input: rate.input, output: rate.output, cacheRead: rate.cacheRead, source: rate.source, isEstimated: Boolean(rate.isFallback) }
-        : null,
+      quotaMultiplier: qm.multiplier,
+      quotaMultiplierSource: qm.source,
+      rawQuotaWeightUsd: 0,
+      quotaWeightUsd: 0,
+      rate: rateInfo,
     };
   }
   const inputUsd = (inp * (rate?.input || 0)) / 1_000_000;
   const outputUsd = (out * (rate?.output || 0)) / 1_000_000;
   const cacheReadUsd = (cached * (rate?.cacheRead || 0)) / 1_000_000;
-  const usd = Math.round((inputUsd + outputUsd + cacheReadUsd) * 10_000) / 10_000;
+  const rawUsd = inputUsd + outputUsd + cacheReadUsd;
+  const usd = Math.round(rawUsd * 10_000) / 10_000;
+  const rawQuotaWeightUsd = rawUsd * qm.multiplier;
+  const quotaWeightUsd = Math.round(rawQuotaWeightUsd * 10_000) / 10_000;
   return {
     usd,
     inputUsd,
     outputUsd,
     cacheReadUsd,
-    rate: rate
-      ? { input: rate.input, output: rate.output, cacheRead: rate.cacheRead, source: rate.source, isEstimated: Boolean(rate.isFallback) }
-      : null,
+    quotaMultiplier: qm.multiplier,
+    quotaMultiplierSource: qm.source,
+    rawQuotaWeightUsd,
+    quotaWeightUsd,
+    rate: rateInfo,
   };
 }
 
 export function buildEffectivePricingTable(settings = {}) {
   const merged = new Map();
+  const quotaMultipliers =
+    settings.quotaMultipliers && typeof settings.quotaMultipliers === 'object' ? settings.quotaMultipliers : null;
+
+  const computeRowMultiplierMeta = (id) => {
+    const qm = lookupQuotaMultiplier(id, { quotaMultipliers });
+    const defQm = lookupDefaultQuotaMultiplier(id);
+    const isDirectCustom = Boolean(qm.isCustom && !qm.inherited);
+    let fallbackMult = defQm.multiplier;
+    if (quotaMultipliers) {
+      const withoutSelf = { ...quotaMultipliers };
+      delete withoutSelf[id];
+      fallbackMult = lookupQuotaMultiplier(id, {
+        quotaMultipliers: Object.keys(withoutSelf).length > 0 ? withoutSelf : null,
+      }).multiplier;
+    }
+    return {
+      quotaMultiplier: qm.multiplier,
+      defaultQuotaMultiplier: defQm.multiplier,
+      fallbackQuotaMultiplier: fallbackMult,
+      quotaMultiplierSource: qm.source,
+      isCustomMultiplier: isDirectCustom,
+      isInheritedMultiplier: Boolean(qm.inherited && qm.multiplier !== 1),
+    };
+  };
+
   const addLayer = (mapObj, sourceLabel, isCustom) => {
     if (!mapObj || typeof mapObj !== 'object') return;
     for (const [rawKey, entry] of Object.entries(mapObj)) {
-      const id = normalizeModelKey(rawKey);
+      const id = canonicalizeModelMultiplierKey(rawKey) || normalizeModelKey(rawKey);
       if (!id || !isValidRateEntry(entry)) continue;
       const prev = merged.get(id);
       merged.set(id, {
@@ -69,6 +119,7 @@ export function buildEffectivePricingTable(settings = {}) {
         cacheRead: Number(entry.cacheRead ?? 0),
         source: sourceLabel,
         isCustom: Boolean(isCustom),
+        ...computeRowMultiplierMeta(id),
       });
     }
   };
@@ -77,14 +128,62 @@ export function buildEffectivePricingTable(settings = {}) {
   addLayer(settings.pricingCache?.rates, cacheSrc, false);
   addLayer(settings.customPricing, 'custom', true);
 
+  // Also include any custom `quotaMultipliers` keys for unlisted/new models (e.g. `model-9999`)
+  // so they remain publicly visible on `board.rules.quotaMultipliers` and editable/resettable in Admin UI.
+  if (quotaMultipliers) {
+    for (const [rawKey, rawMult] of Object.entries(quotaMultipliers)) {
+      const mult = normalizeQuotaMultiplierValue(rawMult);
+      if (mult === null) continue;
+      const id = canonicalizeModelMultiplierKey(rawKey);
+      if (!id || merged.has(id)) continue;
+      const fallbackRate = lookupRates(id, {
+        customPricing: settings.customPricing || null,
+        pricingCache: settings.pricingCache || null,
+        useLocalSources: false,
+        fallback: true,
+      });
+      merged.set(id, {
+        id,
+        label: id,
+        input: Number(fallbackRate.input),
+        output: Number(fallbackRate.output),
+        cacheRead: Number(fallbackRate.cacheRead ?? 0),
+        source: fallbackRate.source || 'fallback',
+        isCustom: false,
+        ...computeRowMultiplierMeta(id),
+      });
+    }
+  }
+
   return Array.from(merged.values()).sort((a, b) => {
-    if (a.isCustom !== b.isCustom) return a.isCustom ? -1 : 1;
+    const aCustomized = a.isCustom || a.isCustomMultiplier;
+    const bCustomized = b.isCustom || b.isCustomMultiplier;
+    if (aCustomized !== bCustomized) return aCustomized ? -1 : 1;
     return a.label.localeCompare(b.label);
   });
 }
 
+export function buildPublicQuotaMultipliersSummary(settings = {}) {
+  const table = buildEffectivePricingTable(settings);
+  const out = [];
+  for (const row of table) {
+    if (Math.abs((Number(row.quotaMultiplier) || 1) - 1) <= 1e-6) continue;
+    out.push({
+      id: row.id,
+      label: row.label,
+      multiplier: row.quotaMultiplier,
+      source: row.quotaMultiplierSource,
+    });
+  }
+  return out;
+}
+
 export function computeBucketUsdServer(row, settings = {}) {
   return computeBucketCostParts(row, settings).usd;
+}
+
+export function computeBucketQuotaWeightUsdServer(row, settings = {}) {
+  return computeBucketCostParts(row, settings).quotaWeightUsd;
 }
 
 export async function syncServerPricingCache(
@@ -140,6 +239,24 @@ export async function syncServerPricingCache(
       await invalidateWeeklyBaselines(db, stmts, now);
     }
     await runBatchedWrites(db, stmts);
+    if (ratesChanged) {
+      try {
+        await db.run(
+          `UPDATE quota_pool_changes
+           SET covered_pct = CASE WHEN covered_pct >= 99.5 THEN covered_pct ELSE NULL END,
+               covered_at = CASE WHEN covered_pct >= 99.5 THEN covered_at ELSE NULL END,
+               covered_usd = CASE WHEN covered_pct >= 99.5 THEN 0 ELSE NULL END`,
+        );
+      } catch {
+        // Optional covered_* columns on pre-0018 schemas.
+      }
+      try {
+        await db.run('DELETE FROM quota_solo_baselines');
+        await db.run('DELETE FROM quota_solo_samples');
+      } catch {
+        // Optional tables on older schemas.
+      }
+    }
   }
   return {
     ok: res.ok,

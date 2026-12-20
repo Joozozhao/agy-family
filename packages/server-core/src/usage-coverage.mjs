@@ -203,10 +203,17 @@ export async function recordCoveredWatermarks(db, board, { skipPools = null, cha
     }
     // Only learn from a measured, fully covered weekly drop. Older databases keep the original SQL.
     const row = Array.isArray(changes) ? changes.find(r => r.pool === w.pool) : null;
+    const invalidatedAt = Number(readBaseline(row)?.invalidatedAt) || 0;
+    const boardGeneratedAt = Number(board?.generatedAt) || 0;
+    const calibratedAfterInvalidation = !invalidatedAt || !boardGeneratedAt || boardGeneratedAt > invalidatedAt;
+    // Never let a delayed pre-invalidation sync overwrite an already-recorded post-invalidation watermark.
+    if (!calibratedAfterInvalidation && row?.covered_at != null) {
+      continue;
+    }
     const quota = board?.masterSubscriptionQuota;
     const membersList = Array.isArray(board?.members) ? board.members : [];
     const consumed = Math.round((100 - pct) * 10) / 10;
-    const learn = row && 'baseline_json' in row && obsAt > (readBaseline(row)?.invalidatedAt || 0) &&
+    const learn = row && 'baseline_json' in row && obsAt > invalidatedAt &&
       Number.isSafeInteger(resetAt) && resetAt > obsAt && resetAt - obsAt <= 169 * HOUR + RESET_TOLERANCE && consumed >= 5 &&
       usd > 0 && Number.isFinite(usd) && w.memberCount > 0 && w.coveredMembers === w.memberCount &&
       membersList.length > 0 && quota?.planTier && (quota.windowSource?.[w.pool] || quota.source) !== 'manual';

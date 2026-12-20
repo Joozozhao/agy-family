@@ -10,6 +10,7 @@ import { MAX_FAMILY_MEMBERS } from '../schema.mjs';
 import { deviceCoverageSql } from '../usage-coverage.mjs';
 import { sendDedupedAlert } from '../webhooks.mjs';
 import {
+  buildPublicQuotaMultipliersSummary,
   computeBucketCostParts,
   computeBucketUsdServer,
   DAY_MS,
@@ -469,7 +470,14 @@ export async function buildBoardPayload(
       steps: 0,
       isEstimated: !isKnownModelRate(modName, rateLookupOpts),
       rate: parts.rate
-        ? { input: parts.rate.input, output: parts.rate.output, cacheRead: parts.rate.cacheRead, source: parts.rate.source }
+        ? {
+            input: parts.rate.input,
+            output: parts.rate.output,
+            cacheRead: parts.rate.cacheRead,
+            source: parts.rate.source,
+            quotaMultiplier: parts.rate.quotaMultiplier,
+            quotaMultiplierSource: parts.rate.quotaMultiplierSource,
+          }
         : null,
     };
     gm.usd = roundUsd(gm.usd + usd);
@@ -828,6 +836,7 @@ export async function buildBoardPayload(
       pricingSource: settings.pricingCache?.source || 'builtin',
       pricingCount: Object.keys(settings.pricingCache?.rates || {}).length,
       pricingUpdatedAt: settings.pricingCache?.fetchedAt || null,
+      quotaMultipliers: buildPublicQuotaMultipliersSummary(settings),
       maskPublicEmail,
       maskPublicIp,
       cleanModeConfig: normalizeCleanModeConfig(settings.cleanModeConfig),
@@ -1203,7 +1212,14 @@ export async function buildMemberDetailPayload(
       steps: 0,
       isEstimated: !isKnownModelRate(modName, detailRateOpts),
       rate: parts.rate
-        ? { input: parts.rate.input, output: parts.rate.output, cacheRead: parts.rate.cacheRead, source: parts.rate.source }
+        ? {
+            input: parts.rate.input,
+            output: parts.rate.output,
+            cacheRead: parts.rate.cacheRead,
+            source: parts.rate.source,
+            quotaMultiplier: parts.rate.quotaMultiplier,
+            quotaMultiplierSource: parts.rate.quotaMultiplierSource,
+          }
         : null,
     };
     prev.usd = roundUsd(prev.usd + usd);

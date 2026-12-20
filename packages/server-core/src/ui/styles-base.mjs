@@ -1406,10 +1406,15 @@ export const STYLES_BASE = `  :root {
   }
   .pricing-edit-inline {
     display: grid;
-    grid-template-columns: 1fr 1fr 1fr auto;
+    grid-template-columns: 1fr 1fr 1fr 0.85fr auto;
     gap: 5px;
     margin-top: 6px;
     align-items: center;
+  }
+  @media (max-width: 560px) {
+    .pricing-edit-inline {
+      grid-template-columns: 1fr 1fr;
+    }
   }
   .pricing-edit-inline input {
     height: 27px;

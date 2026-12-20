@@ -2,9 +2,10 @@
 // CLI, hooks, core, Node server, and Cloudflare Workers.
 // IMPORTANT: Keep free of `node:*` imports so Cloudflare Workers (without `nodejs_compat`) can bundle it directly.
 
-export const AGY_FAMILY_VERSION = '0.7.21';
+export const AGY_FAMILY_VERSION = '0.7.22';
 
 export const RECENT_CLIENT_VERSIONS = [
+  '0.7.22',
   '0.7.21',
   '0.7.20',
   '0.7.19',

@@ -7,7 +7,7 @@ import { resolveEffectiveMinClientVersion } from '../http-utils.mjs';
 import { compareSemverStr } from '../quota-alerts.mjs';
 import { evaluateSoloRateSamples, SOLO_RATE_WINDOW_DAYS } from '../solo-rate.mjs';
 import { normalizeUnlimitedQuotaPools } from './caps-lock.mjs';
-import { computeBucketUsdServer, DAY_MS, HOUR_MS, roundPct, roundUsd } from './pricing-format.mjs';
+import { computeBucketCostParts, DAY_MS, HOUR_MS, roundPct, roundUsd } from './pricing-format.mjs';
 import { classifyQuotaPoolForModel, memberPinnedQuotaPct, resolveMinUnattributedCycleUsd } from './quota-reconcile.mjs';
 
 export async function buildAdminAuditDiagnostics(
@@ -64,10 +64,14 @@ export async function buildAdminAuditDiagnostics(
   }
   let cycleGeminiUsd = 0;
   let cycleThirdPartyUsd = 0;
+  let cycleGeminiWeightUsd = 0;
+  let cycleThirdPartyWeightUsd = 0;
   for (const r of rows || []) {
     const ms = memberStats.get(r.member_id);
     if (!ms) continue;
-    const usd = computeBucketUsdServer(r, settings);
+    const costParts = computeBucketCostParts(r, settings);
+    const usd = costParts.usd;
+    const poolWeightUsd = costParts.quotaWeightUsd;
     const tok = (Number(r.input_tokens) || 0) + (Number(r.output_tokens) || 0) + (Number(r.cache_read_tokens) || 0);
     const steps = Number(r.steps) || 0;
     const pool = classifyQuotaPoolForModel(normalizeModelName(r.model));
@@ -75,10 +79,12 @@ export async function buildAdminAuditDiagnostics(
       if (r.bucket_hour_ms >= tpCycleStart) {
         ms.thirdPartyUsd += usd;
         cycleThirdPartyUsd += usd;
+        cycleThirdPartyWeightUsd += poolWeightUsd;
       }
     } else if (pool === 'gemini' && r.bucket_hour_ms >= gCycleStart) {
       ms.geminiUsd += usd;
       cycleGeminiUsd += usd;
+      cycleGeminiWeightUsd += poolWeightUsd;
     }
     if (r.bucket_hour_ms >= now - 7 * DAY_MS) {
       ms.totalUsd += usd;
@@ -89,7 +95,7 @@ export async function buildAdminAuditDiagnostics(
 
   const pools = [];
   const unlimitedPools = new Set(normalizeUnlimitedQuotaPools(settings?.unlimitedQuotaPools));
-  const evalPoolCoverage = (key, labelZh, labelEn, fam, reportedUsd) => {
+  const evalPoolCoverage = (key, labelZh, labelEn, fam, reportedUsd, weightedReportedUsd) => {
     if (!fam || fam.weeklyPct === null || fam.weeklyPct === undefined) return;
     const unlimited = unlimitedPools.has(key);
     const remainingPct = roundPct(Number(fam.weeklyPct));
@@ -98,7 +104,7 @@ export async function buildAdminAuditDiagnostics(
       !unlimited && consumedPct >= 15
         ? resolveMinUnattributedCycleUsd(masterSubscriptionQuota?.planTier, key, consumedPct)
         : 0;
-    const gapWarning = Boolean(!unlimited && consumedPct >= 20 && reportedUsd < expectedFloorUsd);
+    const gapWarning = Boolean(!unlimited && consumedPct >= 20 && weightedReportedUsd < expectedFloorUsd);
     pools.push({
       key,
       labelZh,
@@ -107,14 +113,15 @@ export async function buildAdminAuditDiagnostics(
       consumedPct,
       resetAt: fam.weeklyResetAt || null,
       reportedUsd: roundUsd(reportedUsd),
+      weightedReportedUsd: roundUsd(weightedReportedUsd),
       expectedFloorUsd,
       gapWarning,
       ...(unlimited ? { unlimited: true } : {}),
     });
   };
   if (masterSubscriptionQuota?.configured) {
-    evalPoolCoverage('gemini', 'Gemini 周池', 'Gemini Weekly', masterSubscriptionQuota.gemini, cycleGeminiUsd);
-    evalPoolCoverage('thirdParty', 'Claude 周池', 'Claude Weekly', masterSubscriptionQuota.thirdParty, cycleThirdPartyUsd);
+    evalPoolCoverage('gemini', 'Gemini 周池', 'Gemini Weekly', masterSubscriptionQuota.gemini, cycleGeminiUsd, cycleGeminiWeightUsd);
+    evalPoolCoverage('thirdParty', 'Claude 周池', 'Claude Weekly', masterSubscriptionQuota.thirdParty, cycleThirdPartyUsd, cycleThirdPartyWeightUsd);
   }
   const hasAnyPoolDrop = pools.some((p) => !p.unlimited && p.consumedPct >= 10);
   const hasGapWarning = pools.some((p) => p.gapWarning);

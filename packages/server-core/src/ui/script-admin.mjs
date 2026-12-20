@@ -187,6 +187,7 @@ async function loadAdmin() {
   adminMembersCache = data.members || [];
   adminPricingTable = data.pricingTable || [];
   adminCustomPricing = (data.settings.customPricing && typeof data.settings.customPricing === 'object') ? { ...data.settings.customPricing } : {};
+  adminQuotaMultipliers = (data.settings.quotaMultipliers && typeof data.settings.quotaMultipliers === 'object') ? { ...data.settings.quotaMultipliers } : {};
   adminServerVersion = data.serverVersion || '';
   adminClientVersionOptions = Array.isArray(data.clientVersionOptions) ? data.clientVersionOptions : [];
   if (typeof syncMinClientVerUi === 'function') syncMinClientVerUi();
@@ -719,13 +720,34 @@ function renderPricingEditor() {
   }
   listEl.innerHTML = rows.slice(0, 60).map((r) => {
     const badgeCls = r.isCustom ? 'ntag-warn' : r.source === 'builtin' ? 'ntag-gray' : 'ntag-good';
-    const badgeTxt = r.isCustom ? (lang === 'zh' ? '自定义' : 'custom') : r.source;
+    const badgeTxt = r.isCustom ? (lang === 'zh' ? '自定义单价' : 'custom rate') : r.source;
+    const qm = Number(r.quotaMultiplier) > 0 ? Number(r.quotaMultiplier) : 1;
+    const showMultBadge = Math.abs(qm - 1) > 1e-6 || r.isCustomMultiplier;
+    const multSuffix = r.isCustomMultiplier
+      ? (lang === 'zh' ? ' · 自定义' : ' · custom')
+      : r.isInheritedMultiplier && r.quotaMultiplierSource === 'custom'
+        ? (lang === 'zh' ? ' · 继承' : ' · inherited')
+        : '';
+    const multBadgeTxt = (lang === 'zh' ? '额度 ' : 'Quota ') + fmtQuotaMult(qm) + multSuffix;
+    const multBadgeTip = lang === 'zh'
+      ? '订阅池额度扣费倍率（默认 ' + fmtQuotaMult(r.defaultQuotaMultiplier ?? 1) + '，仅影响共享周池分摊权重，不影响参考美元）'
+      : 'Subscription quota weight (default ' + fmtQuotaMult(r.defaultQuotaMultiplier ?? 1) + ', pool share only)';
+    const multBadgeHtml = showMultBadge
+      ? '<span class="ntag ntag-warn" title="' + esc(multBadgeTip) + '">' + esc(multBadgeTxt) + '</span>'
+      : '';
+    const resetPriceBtn = r.isCustom
+      ? '<button type="button" class="btn btn-sm btn-danger" data-pact="reset-price" data-pid="' + esc(r.id) + '">' + esc(r.isCustomMultiplier ? (lang === 'zh' ? '恢复单价' : 'Reset rate') : (lang === 'zh' ? '恢复' : 'Reset')) + '</button>'
+      : '';
+    const resetMultBtn = r.isCustomMultiplier
+      ? '<button type="button" class="btn btn-sm btn-danger" data-pact="reset-mult" data-pid="' + esc(r.id) + '">' + esc(r.isCustom ? (lang === 'zh' ? '恢复倍率' : 'Reset mult') : (lang === 'zh' ? '恢复' : 'Reset')) + '</button>'
+      : '';
     const isEditing = editingPriceId === r.id;
     const editForm = isEditing
       ? '<div class="pricing-edit-inline" data-edit-row="' + esc(r.id) + '">' +
           '<input type="number" step="0.01" min="0.001" data-pf="input" value="' + esc(r.input) + '" placeholder="In $/1M" title="Input $/1M" />' +
           '<input type="number" step="0.01" min="0.001" data-pf="output" value="' + esc(r.output) + '" placeholder="Out $/1M" title="Output $/1M" />' +
           '<input type="number" step="0.001" min="0" data-pf="cacheRead" value="' + esc(r.cacheRead) + '" placeholder="Cache $/1M" title="Cache Read $/1M" />' +
+          '<input type="number" step="0.01" min="0.01" max="100" data-pf="quotaMultiplier" value="' + esc(qm) + '" placeholder="' + esc(lang === 'zh' ? '倍率 ×' : 'Mult ×') + '" title="' + esc(multBadgeTip) + '" />' +
           '<button type="button" class="btn btn-sm btn-primary" data-pact="save" data-pid="' + esc(r.id) + '">' + esc(t('saveMember')) + '</button>' +
         '</div>'
       : '';
@@ -734,11 +756,13 @@ function renderPricingEditor() {
         '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;flex:1 1 200px;line-height:1.35">' +
           '<strong style="font-weight:500;word-break:break-word">' + esc(r.label) + '</strong>' +
           '<span class="ntag ' + badgeCls + '">' + esc(badgeTxt) + '</span>' +
+          multBadgeHtml +
         '</div>' +
         '<div style="display:flex;align-items:center;gap:6px;flex-shrink:0;margin-left:auto">' +
           '<span class="mono" style="color:var(--body)">' + esc(fmtRateShort(r)) + '</span>' +
-          '<button type="button" class="btn btn-sm" data-pact="edit" data-pid="' + esc(r.id) + '">' + esc(isEditing ? t('cancel') : (lang === 'zh' ? '改价' : 'Edit')) + '</button>' +
-          (r.isCustom ? '<button type="button" class="btn btn-sm btn-danger" data-pact="reset" data-pid="' + esc(r.id) + '">' + (lang === 'zh' ? '恢复' : 'Reset') + '</button>' : '') +
+          '<button type="button" class="btn btn-sm" data-pact="edit" data-pid="' + esc(r.id) + '">' + esc(isEditing ? t('cancel') : (lang === 'zh' ? '编辑' : 'Edit')) + '</button>' +
+          resetPriceBtn +
+          resetMultBtn +
         '</div>' +
       '</div>' +
       editForm +
@@ -770,27 +794,78 @@ document.getElementById('pricingEditorList')?.addEventListener('click', async (e
     const inp = Number(row.querySelector('[data-pf="input"]').value);
     const out = Number(row.querySelector('[data-pf="output"]').value);
     const cr = Number(row.querySelector('[data-pf="cacheRead"]').value);
+    const multEl = row.querySelector('[data-pf="quotaMultiplier"]');
+    const mult = multEl ? Number(multEl.value) : 1;
     if (!Number.isFinite(inp) || inp <= 0 || !Number.isFinite(out) || out <= 0 || !Number.isFinite(cr) || cr < 0) {
       showToast(lang === 'zh' ? '请输入有效的正数单价' : 'Invalid rate values', 'err');
       return;
     }
+    if (!Number.isFinite(mult) || mult < 0.01 || mult > 100) {
+      showToast(lang === 'zh' ? '额度倍率须在 0.01 到 100 之间' : 'Quota multiplier must be between 0.01 and 100', 'err');
+      return;
+    }
     const existingEntry = (adminPricingTable || []).find((x) => x.id === pid);
-    const nextCustom = { ...(adminCustomPricing || {}), [pid]: { label: existingEntry?.label || pid, input: inp, output: out, cacheRead: cr, cacheWrite: inp } };
-    await withBtnLoading(btn, async () => {
-      await adminReq('/api/admin/settings', { method: 'PATCH', body: JSON.stringify({ customPricing: nextCustom }) });
+    const priceChanged =
+      !existingEntry ||
+      Math.abs(inp - Number(existingEntry.input)) > 1e-6 ||
+      Math.abs(out - Number(existingEntry.output)) > 1e-6 ||
+      Math.abs(cr - Number(existingEntry.cacheRead)) > 1e-6;
+    const cleanMult = Math.round(mult * 10000) / 10000;
+    const curMult = Number(existingEntry?.quotaMultiplier ?? 1);
+    const multChanged = !existingEntry || Math.abs(cleanMult - curMult) > 1e-6;
+    if (!priceChanged && !multChanged) {
       editingPriceId = '';
-      showToast(lang === 'zh' ? '已保存自定义单价并重算看板' : 'Custom rate saved');
+      renderPricingEditor();
+      return;
+    }
+    const patchPayload = {};
+    if (multChanged) {
+      const fallbackMult = Number(existingEntry?.fallbackQuotaMultiplier ?? existingEntry?.defaultQuotaMultiplier ?? 1);
+      const nextMultipliers = { ...(adminQuotaMultipliers || {}) };
+      if (Math.abs(cleanMult - fallbackMult) > 1e-6) {
+        nextMultipliers[pid] = cleanMult;
+      } else {
+        delete nextMultipliers[pid];
+      }
+      patchPayload.quotaMultipliers = Object.keys(nextMultipliers).length ? nextMultipliers : null;
+    }
+    if (priceChanged) {
+      const nextCustom = {
+        ...(adminCustomPricing || {}),
+        [pid]: { label: existingEntry?.label || pid, input: inp, output: out, cacheRead: cr, cacheWrite: inp },
+      };
+      patchPayload.customPricing = Object.keys(nextCustom).length ? nextCustom : null;
+    }
+    await withBtnLoading(btn, async () => {
+      await adminReq('/api/admin/settings', { method: 'PATCH', body: JSON.stringify(patchPayload) });
+      editingPriceId = '';
+      showToast(lang === 'zh' ? '已保存模型单价 / 额度倍率并重算看板' : 'Saved model rate / quota weight');
       await loadAdmin();
       await fetchBoard({ silent: true });
     });
     return;
   }
-  if (act === 'reset') {
-    const nextCustom = { ...(adminCustomPricing || {}) };
-    delete nextCustom[pid];
+  if (act === 'reset-price' || act === 'reset-mult') {
+    const patchPayload = {};
+    if (act === 'reset-price') {
+      const nextCustom = { ...(adminCustomPricing || {}) };
+      delete nextCustom[pid];
+      patchPayload.customPricing = Object.keys(nextCustom).length ? nextCustom : null;
+    } else {
+      const nextMultipliers = { ...(adminQuotaMultipliers || {}) };
+      delete nextMultipliers[pid];
+      patchPayload.quotaMultipliers = Object.keys(nextMultipliers).length ? nextMultipliers : null;
+    }
     await withBtnLoading(btn, async () => {
-      await adminReq('/api/admin/settings', { method: 'PATCH', body: JSON.stringify({ customPricing: Object.keys(nextCustom).length ? nextCustom : null }) });
-      showToast(lang === 'zh' ? '已恢复为在线缓存单价' : 'Restored default rate');
+      await adminReq('/api/admin/settings', {
+        method: 'PATCH',
+        body: JSON.stringify(patchPayload),
+      });
+      showToast(
+        act === 'reset-price'
+          ? (lang === 'zh' ? '已恢复默认在线单价' : 'Restored default rate')
+          : (lang === 'zh' ? '已恢复默认额度倍率' : 'Restored default quota weight'),
+      );
       await loadAdmin();
       await fetchBoard({ silent: true });
     });

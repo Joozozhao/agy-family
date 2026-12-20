@@ -7066,7 +7066,7 @@ test('Issue #30: pendingCoveragePct isolates unverified offline drops, partial a
   const wmT0 = await db.get("SELECT covered_pct, covered_at, covered_usd FROM quota_pool_changes WHERE pool = 'gemini-weekly'");
   assert.equal(wmT0.covered_pct, 24);
   assert.equal(wmT0.covered_at, now);
-  assert.equal(Math.round(wmT0.covered_usd * 10) / 10, 822.6);
+  assert.equal(Math.round(wmT0.covered_usd * 10) / 10, 2467.8);
   const boardT0 = await (await req('/api/board?period=7d')).json();
   const aT0 = boardT0.members.find((m) => m.id === mA.member.id);
   assert.equal(aT0.subscriptionUsage.gemini.memberPoolPct, 17.6);
@@ -7262,16 +7262,16 @@ test('Issue #30 audit regressions (P1 #1-#5): same-hour watermark isolation, imm
   await sync(mD, 'd_d', []);
   const wmBase = await db.get("SELECT covered_pct, covered_at, covered_usd FROM quota_pool_changes WHERE pool = 'gemini-weekly'");
   assert.equal(wmBase.covered_pct, 90);
-  assert.equal(Math.round(wmBase.covered_usd), 100);
+  assert.equal(Math.round(wmBase.covered_usd), 300);
 
-  // P1 #1: Same-hour spend by B ($350 in h0 at 12:15 without new quota) must NOT overwrite covered_usd=100!
+  // P1 #1: Same-hour spend by B ($350 API / $1050 quota-weighted in h0 at 12:15 without new quota) must NOT overwrite covered_usd=300!
   now += 10 * 60_000; // 12:15, STILL inside h0!
   await sync(mB, 'd_b', [
     { hourMs: h0, source: 'cli', model: 'Gemini 4 Carbon', inputTokens: 87_500_000, outputTokens: 0, cacheReadTokens: 0, steps: 180 },
     { hourMs: h0, source: 'cli', model: 'Claude Opus 4.6', inputTokens: 28_800_000, outputTokens: 0, cacheReadTokens: 0, steps: 100 },
   ], null, { emailHash: bHash });
   const wmAfterSameHour = await db.get("SELECT covered_pct, covered_at, covered_usd FROM quota_pool_changes WHERE pool = 'gemini-weekly'");
-  assert.equal(Math.round(wmAfterSameHour.covered_usd), 100, 'same-hour post-observation spend must NOT poison covered_usd watermark');
+  assert.equal(Math.round(wmAfterSameHour.covered_usd), 300, 'same-hour post-observation spend must NOT poison covered_usd watermark');
 
   // 12:20: Manager syncs Gemini 90% -> 55% while C is offline -> B burned $350, so pendingCoveragePct=0 and B MUST auto-lock!
   now += 5 * 60_000;
@@ -7342,7 +7342,7 @@ test('Issue #30 audit regressions (P1 #1-#5): same-hour watermark isolation, imm
       { member_id: 'x2', device_id: 'dx2', last_seen_at: h0, through_at: h0 }, // x2 offline -> coverage lag
     ],
     changes: [
-      { pool: 'gemini-weekly', remaining_pct: 39, reset_at: resetWk, observed_at: now, previous_pct: 40, previous_at: now - 60_000, covered_pct: 60, covered_at: h0, covered_usd: 400 },
+      { pool: 'gemini-weekly', remaining_pct: 39, reset_at: resetWk, observed_at: now, previous_pct: 40, previous_at: now - 60_000, covered_pct: 60, covered_at: h0, covered_usd: 1200 },
     ],
     dropSnapshots: [
       { id: `unattr:gemini:${h0 + 3_600_000}:${now - 60_000}`, pool: 'gemini', mode: 'unattributed', drop_pct: 20, remaining_pct: 40, reported_usd: 0, detected_at: now - 60_000 },
@@ -7372,7 +7372,7 @@ test('Issue #30 audit regressions (P1 #1-#5): same-hour watermark isolation, imm
       gemini: { weeklyPct: 85, weeklyResetAt: rollingReset },
     },
     buckets: [
-      { member_id: 'x1', device_id: 'dx1', bucket_hour_ms: Math.floor(tDrop / 3_600_000) * 3_600_000, model: 'Gemini 4 Carbon', input_tokens: 250_000, output_tokens: 0, cache_read_tokens: 0, steps: 2, est_usd: 1.0, updated_at: tDrop },
+      { member_id: 'x1', device_id: 'dx1', bucket_hour_ms: Math.floor(tDrop / 3_600_000) * 3_600_000, model: 'Gemini 4 Carbon', input_tokens: 80_000, output_tokens: 0, cache_read_tokens: 0, steps: 2, est_usd: 0.32, updated_at: tDrop },
     ],
     membersRaw: [
       { id: 'x1', name: 'X1', active: 1 },
@@ -8705,4 +8705,508 @@ test('clean mode and standalone privacy tab: dock toggle, module config, hidden 
   assert.equal(board.rules.cleanModeConfig.kpiQuota, false);
   assert.equal(board.rules.cleanModeConfig.chart, true);
   assert.equal(board.rules.cleanModeConfig.ribbon, true);
+});
+
+test('Issue #50: decoupled model quota multipliers prevent Carbon 3x burn from inflating idle Neon teammates, preserve live models.dev pricing sync, and prevent false solo-rate flags', async (t) => {
+  const db = createSqliteAdapter(':memory:');
+  t.after(() => db.close());
+  let clock = Date.UTC(2026, 11, 20, 10, 0, 0);
+  const hour = 3_600_000;
+  const resetWk = clock + 5 * 24 * hour;
+  const resetWkIso = new Date(resetWk).toISOString();
+  const adminKey = 'adm-issue-50';
+  const aliceEmail = 'alice-50@gmail.com';
+  const bobEmail = 'bob-50@gmail.com';
+  const aliceHash = await sha256Hex(aliceEmail);
+  const bobHash = await sha256Hex(bobEmail);
+
+  let mockModelsDevCarbonInput = 4.0;
+  let mockModelsDevCarbonOutput = 20.0;
+  const app = createApp({
+    db,
+    adminKey,
+    publicBaseUrl: 'https://issue50.test',
+    nowFn: () => clock,
+    fetchFn: async (url) => {
+      if (String(url).includes('models.dev')) {
+        return Response.json({
+          google: {
+            models: {
+              'gemini-4-carbon': {
+                name: 'Gemini 4 Carbon',
+                cost: { input: mockModelsDevCarbonInput, output: mockModelsDevCarbonOutput, cache_read: 0.2 },
+              },
+              'gemini-4-neon': {
+                name: 'Gemini 4 Neon',
+                cost: { input: 3.0, output: 15.0, cache_read: 0.15 },
+              },
+              'gemini-4-hydrogen': {
+                name: 'Gemini 4 Hydrogen',
+                cost: { input: 1.5, output: 7.5, cache_read: 0.075 },
+              },
+              'gemini-helium': {
+                name: 'Gemini Helium',
+                cost: { input: 1.5, output: 7.5, cache_read: 0.075 },
+              },
+              'claude-opus-5-5': {
+                name: 'Claude Opus 5.5',
+                cost: { input: 4.0, output: 20.0, cache_read: 0.2 },
+              },
+            },
+          },
+        });
+      }
+      return Response.json({ ok: true });
+    },
+  });
+
+  const req = (path, { method = 'GET', headers = {}, body } = {}) =>
+    app(
+      new Request(`https://issue50.test${path}`, {
+        method,
+        headers: {
+          ...(body ? { 'Content-Type': 'application/json' } : {}),
+          ...headers,
+        },
+        body: body ? JSON.stringify(body) : undefined,
+      }),
+    );
+
+  // Enable auto-lock so we verify idle Neon teammates are never falsely warned/locked when a peer burns Carbon
+  await req('/api/admin/settings', {
+    method: 'PATCH',
+    headers: { 'X-Admin-Key': adminKey },
+    body: { overQuotaAction: 'auto-lock', warnPct: 80 },
+  });
+
+  const alice = await (
+    await req('/api/admin/members', {
+      method: 'POST',
+      headers: { 'X-Admin-Key': adminKey },
+      body: { name: 'Alice', role: 'manager', email: aliceEmail, quotaPct: 50 },
+    })
+  ).json();
+  const bob = await (
+    await req('/api/admin/members', {
+      method: 'POST',
+      headers: { 'X-Admin-Key': adminKey },
+      body: { name: 'Bob', role: 'member', email: bobEmail, quotaPct: 50 },
+    })
+  ).json();
+
+  const syncMember = async (m, devId, emailHash, buckets, weeklyRemFraction = null) => {
+    const res = await req('/api/sync', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${m.token}` },
+      body: {
+        deviceId: devId,
+        client: { kind: 'cli', version: '0.7.21', platform: 'darwin' },
+        syncedAt: clock,
+        usageThroughAt: clock,
+        lookbackDays: 14,
+        account: { status: 'verified', emailHash },
+        odometer: { dbFiles: 2, allTimeSteps: 500, allTimeTokens: 500_000_000 },
+        buckets,
+        ...(weeklyRemFraction !== null
+          ? {
+              subscriptionQuota: {
+                planTier: 'Google AI Pro',
+                observedAt: clock,
+                emailHash,
+                buckets: {
+                  'gemini-weekly': { remainingFraction: weeklyRemFraction, resetTime: resetWkIso },
+                },
+              },
+            }
+          : {}),
+      },
+    });
+    assert.equal(res.status, 200);
+    return res.json();
+  };
+
+  // 1) Validation guards on PATCH /api/admin/settings quotaMultipliers
+  for (const bad of [0, [], 'bad', { 'gemini-4-carbon': 0 }, { 'gemini-4-carbon': -2 }, { 'gemini-4-carbon': 101 }]) {
+    const badRes = await req('/api/admin/settings', {
+      method: 'PATCH',
+      headers: { 'X-Admin-Key': adminKey },
+      body: { quotaMultipliers: bad },
+    });
+    assert.equal(badRes.status, 400);
+  }
+
+  // 2) Step A: Alice uses $30 of Gemini 4 Neon (10M input @ $3/1M, 1x weight = $30), consuming 25% of weekly Pro pool (100% -> 75%).
+  const h0 = Math.floor(clock / hour) * hour;
+  await syncMember(bob, 'dev_bob', bobHash, []);
+  await syncMember(
+    alice,
+    'dev_alice',
+    aliceHash,
+    [{ hourMs: h0, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 10_000_000, outputTokens: 0, cacheReadTokens: 0, steps: 40 }],
+    0.75,
+  );
+
+  const boardStepA = await (await req('/api/board?period=7d')).json();
+  const aliceA = boardStepA.members.find((m) => m.id === alice.member.id);
+  assert.equal(aliceA.usedUsd, 30);
+  assert.equal(aliceA.subscriptionUsage.gemini.memberPoolPct, 25);
+  assert.equal(aliceA.subscriptionUsage.gemini.quotaUsedPct, 50);
+  assert.equal(aliceA.subscriptionUsage.gemini.status, 'ok');
+
+  // 3) Step B: Alice STOPS completely (0 new tokens)! Bob burns $30 API list-price of Gemini 4 Carbon
+  //    (7.5M input @ $4/1M = $30 reference USD, 3x built-in quota weight = $90), draining remaining 75% -> 0%!
+  clock += hour;
+  const h1 = Math.floor(clock / hour) * hour;
+  await syncMember(alice, 'dev_alice', aliceHash, []);
+  await syncMember(
+    bob,
+    'dev_bob',
+    bobHash,
+    [{ hourMs: h1, source: 'cli', model: 'Gemini 4 Carbon', inputTokens: 7_500_000, outputTokens: 0, cacheReadTokens: 0, steps: 35 }],
+    0.0,
+  );
+
+  const boardStepB = await (await req('/api/board?period=7d')).json();
+  const aliceB = boardStepB.members.find((m) => m.id === alice.member.id);
+  const bobB = boardStepB.members.find((m) => m.id === bob.member.id);
+
+  // Reference USD MUST stay strictly 1x API list price ($30 + $30 = $60), unaffected by quotaMultiplier!
+  assert.equal(aliceB.usedUsd, 30);
+  assert.equal(bobB.usedUsd, 30);
+  assert.equal(boardStepB.summary.totalUsd, 60);
+
+  // Subscription weekly pool attribution MUST reflect 3x Carbon weight ($30 : $90 = 25% : 75%):
+  // Idle Alice stays frozen at 25% (50% of her 50% share, ok), while Bob takes 75% (150% of his 50% share, over & auto-locked)!
+  assert.equal(aliceB.subscriptionUsage.gemini.memberPoolPct, 25, 'idle Neon user must NOT be inflated when peer burns Carbon');
+  assert.equal(aliceB.subscriptionUsage.gemini.quotaUsedPct, 50);
+  assert.equal(aliceB.subscriptionUsage.gemini.status, 'ok');
+  assert.equal(bobB.subscriptionUsage.gemini.memberPoolPct, 75);
+  assert.equal(bobB.subscriptionUsage.gemini.quotaUsedPct, 150);
+  assert.equal(bobB.subscriptionUsage.gemini.status, 'over');
+  assert.equal(bobB.lock.locked, true);
+
+  // Public board payload exposes active non-1x quota multipliers on both rules and model cards
+  assert.deepEqual(boardStepB.rules.quotaMultipliers, [
+    { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', multiplier: 3, source: 'builtin' },
+  ]);
+  const carbonCard = boardStepB.modelBreakdown.find((m) => m.model === 'Gemini 4 Carbon');
+  const neonCard = boardStepB.modelBreakdown.find((m) => m.model === 'Gemini 4 Neon');
+  assert.equal(carbonCard.usd, 30);
+  assert.equal(carbonCard.rate.quotaMultiplier, 3);
+  assert.equal(carbonCard.rate.quotaMultiplierSource, 'builtin');
+  assert.equal(neonCard.usd, 30);
+  assert.equal(neonCard.rate.quotaMultiplier, 1);
+
+  const bobDetail = await (await req(`/api/board/member/${bob.member.id}?period=7d`)).json();
+  assert.equal(bobDetail.periodUsd, 30);
+  assert.equal(bobDetail.modelBreakdown[0].rate.quotaMultiplier, 3);
+
+  // 4) Decoupled future price/multiplier updates:
+  //    Admin customizes Carbon multiplier to 2x WITHOUT touching customPricing -> then models.dev cuts Carbon API input price $4 -> $2!
+  const setMult2 = await (
+    await req('/api/admin/settings', {
+      method: 'PATCH',
+      headers: { 'X-Admin-Key': adminKey },
+      body: { quotaMultipliers: { 'gemini-4-carbon': 2 } },
+    })
+  ).json();
+  assert.equal(setMult2.ok, true);
+  assert.equal(setMult2.settings.customPricing, null, 'editing quotaMultipliers must never freeze customPricing');
+  assert.deepEqual(setMult2.settings.quotaMultipliers, { 'gemini-4-carbon': 2 });
+
+  mockModelsDevCarbonInput = 2.0;
+  mockModelsDevCarbonOutput = 10.0;
+  const syncRates = await (
+    await req('/api/admin/pricing-sync', {
+      method: 'POST',
+      headers: { 'X-Admin-Key': adminKey },
+      body: { source: 'models.dev' },
+    })
+  ).json();
+  assert.equal(syncRates.ok, true);
+  assert.equal(syncRates.updated, true);
+
+  // Now Carbon API price auto-updated to $2/1M (7.5M * $2 = $15 reference USD!) AND custom 2x multiplier stayed intact ($15 * 2 = $30 weighted, equal to Alice's $30 Neon = 50% : 50%)!
+  const boardAfterPriceCut = await (await req('/api/board?period=7d')).json();
+  const bobAfterCut = boardAfterPriceCut.members.find((m) => m.id === bob.member.id);
+  const aliceAfterCut = boardAfterPriceCut.members.find((m) => m.id === alice.member.id);
+  assert.equal(bobAfterCut.usedUsd, 15, 'models.dev price cut must flow through to reference USD automatically');
+  assert.equal(aliceAfterCut.subscriptionUsage.gemini.memberPoolPct, 50);
+  assert.equal(bobAfterCut.subscriptionUsage.gemini.memberPoolPct, 50);
+  assert.deepEqual(boardAfterPriceCut.rules.quotaMultipliers, [
+    { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', multiplier: 2, source: 'custom' },
+  ]);
+
+  // Admin can also override Carbon's built-in 3x multiplier all the way down to 1x, and later reset to null (restoring built-in 3x)
+  await req('/api/admin/settings', {
+    method: 'PATCH',
+    headers: { 'X-Admin-Key': adminKey },
+    body: { quotaMultipliers: { 'gemini-4-carbon': 1 } },
+  });
+  const overviewAt1x = await (await req('/api/admin/overview', { headers: { 'X-Admin-Key': adminKey } })).json();
+  const carbonRow1x = overviewAt1x.pricingTable.find((r) => r.id === 'gemini-4-carbon');
+  assert.equal(carbonRow1x.quotaMultiplier, 1);
+  assert.equal(carbonRow1x.defaultQuotaMultiplier, 3);
+  assert.equal(carbonRow1x.isCustomMultiplier, true);
+
+  await req('/api/admin/settings', {
+    method: 'PATCH',
+    headers: { 'X-Admin-Key': adminKey },
+    body: { quotaMultipliers: null },
+  });
+  const overviewReset = await (await req('/api/admin/overview', { headers: { 'X-Admin-Key': adminKey } })).json();
+  const carbonRowReset = overviewReset.pricingTable.find((r) => r.id === 'gemini-4-carbon');
+  assert.equal(carbonRowReset.quotaMultiplier, 3);
+  assert.equal(carbonRowReset.isCustomMultiplier, false);
+
+  // 5) Solo-rate anti-false-positive verification:
+  //    Reset weekly cycle to 100% and restore Carbon API price to $4/$20; run 3 solo Neon -5% drops by Alice ($6 each = $1.20/1%)
+  //    and 4 solo Carbon -5% drops by Bob ($2 API list price each = $0.40/1% raw, $6 weighted = $1.20/1% weighted).
+  //    Bob MUST NOT be falsely flagged for `rate.underreport`!
+  mockModelsDevCarbonInput = 4.0;
+  mockModelsDevCarbonOutput = 20.0;
+  await req('/api/admin/pricing-sync', {
+    method: 'POST',
+    headers: { 'X-Admin-Key': adminKey },
+    body: { source: 'models.dev' },
+  });
+  clock += 6 * 24 * hour;
+  const resetWk2Iso = new Date(clock + 7 * 24 * hour).toISOString();
+  const syncWk2 = async (m, devId, emailHash, buckets, remFrac = null) => {
+    const res = await req('/api/sync', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${m.token}` },
+      body: {
+        deviceId: devId,
+        client: { kind: 'cli', version: '0.7.21', platform: 'darwin' },
+        syncedAt: clock,
+        usageThroughAt: clock,
+        lookbackDays: 14,
+        account: { status: 'verified', emailHash },
+        odometer: { dbFiles: 3, allTimeSteps: 900, allTimeTokens: 900_000_000 },
+        buckets,
+        ...(remFrac !== null
+          ? {
+              subscriptionQuota: {
+                planTier: 'Google AI Pro',
+                observedAt: clock,
+                emailHash,
+                buckets: { 'gemini-weekly': { remainingFraction: remFrac, resetTime: resetWk2Iso } },
+              },
+            }
+          : {}),
+      },
+    });
+    assert.equal(res.status, 200);
+  };
+
+  let rem = 1.0;
+  await syncWk2(bob, 'dev_bob', bobHash, []);
+  await syncWk2(alice, 'dev_alice', aliceHash, [], rem);
+  for (let i = 0; i < 3; i++) {
+    clock += hour;
+    const hb = Math.floor(clock / hour) * hour;
+    rem = Math.round((rem - 0.05) * 100) / 100;
+    await syncWk2(bob, 'dev_bob', bobHash, []);
+    await syncWk2(
+      alice,
+      'dev_alice',
+      aliceHash,
+      [{ hourMs: hb, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 2_000_000, outputTokens: 0, cacheReadTokens: 0, steps: 10 }],
+      rem,
+    );
+  }
+  for (let i = 0; i < 4; i++) {
+    clock += hour;
+    const hb = Math.floor(clock / hour) * hour;
+    rem = Math.round((rem - 0.05) * 100) / 100;
+    await syncWk2(alice, 'dev_alice', aliceHash, []);
+    await syncWk2(
+      bob,
+      'dev_bob',
+      bobHash,
+      [{ hourMs: hb, source: 'cli', model: 'Gemini 4 Carbon', inputTokens: 500_000, outputTokens: 0, cacheReadTokens: 0, steps: 10 }],
+      rem,
+    );
+  }
+  const soloSamples = await db.all("SELECT member_id, usd_per_pct FROM quota_solo_samples WHERE pool = 'gemini'");
+  assert.equal(soloSamples.length, 7);
+  for (const s of soloSamples) {
+    assert.equal(s.usd_per_pct, 1.2, 'both Neon ($6 * 1x / 5%) and Carbon ($2 * 3x / 5%) calibrate to $1.20/1%');
+  }
+  const underreportEvents = await db.all("SELECT * FROM integrity_events WHERE kind = 'rate.underreport'");
+  assert.equal(underreportEvents.length, 0, 'honest Carbon user must never trigger false rate.underreport flags');
+
+  // 6) Mid-cycle multiplier edit clears stale covered_usd & solo samples; no-op PATCH preserves them;
+  //    unlisted custom models (e.g. model-9999) appear in rules.quotaMultipliers and Admin pricingTable;
+  //    and pre-v0.7.22 upgrade calibration resets stale 1x Gemini watermarks/solo rows once.
+  const wmBeforeEdit = await db.get("SELECT covered_pct, covered_usd FROM quota_pool_changes WHERE pool = 'gemini-weekly'");
+  assert.ok(wmBeforeEdit && wmBeforeEdit.covered_usd !== null);
+  // No-op PATCH (`quotaMultipliers: null` when already `null`) MUST NOT wipe covered_usd or solo samples
+  await req('/api/admin/settings', {
+    method: 'PATCH',
+    headers: { 'X-Admin-Key': adminKey },
+    body: { quotaMultipliers: null },
+  });
+  assert.equal(
+    (await db.get("SELECT covered_usd FROM quota_pool_changes WHERE pool = 'gemini-weekly'")).covered_usd,
+    wmBeforeEdit.covered_usd,
+    'no-op settings PATCH must not wipe covered_usd',
+  );
+  assert.equal((await db.all("SELECT id FROM quota_solo_samples WHERE pool = 'gemini'")).length, 7);
+
+  // Real multiplier edit (`gemini-4-carbon: 1` + unlisted `model-9999: 2.5`) clears stale covered_usd & solo samples
+  // and exposes `model-9999` in both public `rules.quotaMultipliers` and Admin `pricingTable`
+  await req('/api/admin/settings', {
+    method: 'PATCH',
+    headers: { 'X-Admin-Key': adminKey },
+    body: { quotaMultipliers: { 'gemini-4-carbon': 1, 'model-9999': 2.5, 'gemini-3-flash': 2 } },
+  });
+  assert.equal(
+    (await db.get("SELECT covered_usd FROM quota_pool_changes WHERE pool = 'gemini-weekly'")).covered_usd,
+    null,
+    'multiplier change must clear obsolete covered_usd watermark',
+  );
+  assert.equal(
+    (await db.all('SELECT id FROM quota_solo_samples')).length,
+    0,
+    'multiplier change must clear prior-basis solo samples so old/new weights never cross-compare',
+  );
+  const boardCustomUnlisted = await (await req('/api/board?period=7d')).json();
+  assert.ok(boardCustomUnlisted.rules.quotaMultipliers.some((x) => x.id === 'model-9999' && x.multiplier === 2.5));
+  const ovInherited = await (await req('/api/admin/overview', { headers: { 'X-Admin-Key': adminKey } })).json();
+  const unlistedRow = ovInherited.pricingTable.find((r) => r.id === 'model-9999');
+  assert.ok(unlistedRow && unlistedRow.isCustomMultiplier && unlistedRow.quotaMultiplier === 2.5);
+  const flashBaseRow = ovInherited.pricingTable.find((r) => r.id === 'gemini-3-flash');
+  const flashPrevRow = ovInherited.pricingTable.find((r) => r.id === 'gemini-3-flash-preview');
+  assert.equal(flashBaseRow.isCustomMultiplier, true);
+  assert.equal(flashPrevRow.quotaMultiplier, 2);
+  assert.equal(flashPrevRow.isCustomMultiplier, false, 'inherited -preview row must not pretend to have a direct custom key');
+  assert.equal(flashPrevRow.fallbackQuotaMultiplier, 2);
+
+  // Verify pre-v0.7.22 database upgrade calibration (`quota_multipliers_calibrated_v1` absent) resets 1x Gemini rows while preserving 3p
+  await db.run("DELETE FROM settings WHERE key IN ('schema_version', 'quota_multipliers_calibrated_v1')");
+  await db.run(
+    "INSERT OR REPLACE INTO quota_pool_changes (pool, remaining_pct, reset_at, observed_at, covered_pct, covered_at, covered_usd, baseline_json) VALUES ('gemini-weekly', 80, ?, ?, 80, ?, 40, ?)",
+    [resetWk, clock, clock, JSON.stringify({ usdPerPct: 2.0 })],
+  );
+  await db.run(
+    "INSERT OR REPLACE INTO quota_pool_changes (pool, remaining_pct, reset_at, observed_at, covered_pct, covered_at, covered_usd, baseline_json) VALUES ('3p-weekly', 80, ?, ?, 80, ?, 25, ?)",
+    [resetWk, clock, clock, JSON.stringify({ usdPerPct: 1.25 })],
+  );
+  await ensureSchema(db);
+  const gemAfterMig = await db.get(
+    "SELECT covered_pct, covered_usd, baseline_json, json_type(baseline_json, '$.invalidatedAt') AS inv_type FROM quota_pool_changes WHERE pool = 'gemini-weekly'",
+  );
+  const tpAfterMig = await db.get("SELECT covered_pct, covered_usd, baseline_json FROM quota_pool_changes WHERE pool = '3p-weekly'");
+  assert.equal(gemAfterMig.covered_pct, null);
+  assert.equal(gemAfterMig.covered_usd, null);
+  assert.ok(JSON.parse(gemAfterMig.baseline_json).invalidatedAt > 0);
+  assert.equal(gemAfterMig.inv_type, 'integer', 'R2-P1-2: invalidatedAt in SQLite must have json_type=integer, never real');
+  assert.equal(tpAfterMig.covered_usd, 25, '3p-weekly watermark must remain untouched during Gemini Carbon 3x calibration');
+
+  // 7) R2-P1-1 regression: post-edit re-calibrated watermark (at older `obsAt <= invalidatedAt`) MUST remain active
+  //    during subsequent offline-peer coverage lag so online members are never falsely auto-locked!
+  const charlieEmail = 'charlie-50@gmail.com';
+  const charlieHash = await sha256Hex(charlieEmail);
+  await req(`/api/admin/members/${alice.member.id}`, {
+    method: 'PATCH',
+    headers: { 'X-Admin-Key': adminKey },
+    body: { quotaPct: 30 },
+  });
+  const charlie = await (
+    await req('/api/admin/members', {
+      method: 'POST',
+      headers: { 'X-Admin-Key': adminKey },
+      body: { name: 'Charlie', role: 'member', email: charlieEmail, quotaPct: 20 },
+    })
+  ).json();
+  assert.equal(charlie.ok, true);
+  // Start fresh cycle at 12:00: Bob burns 10M Carbon ($40 API), pool drops 100% -> 80%, all 3 members synced
+  clock += 8 * 24 * hour;
+  const resetWk3Iso = new Date(clock + 7 * 24 * hour).toISOString();
+  const syncWk3 = async (m, devId, emailHash, buckets, remFrac = null) => {
+    const res = await req('/api/sync', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${m.token}` },
+      body: {
+        deviceId: devId,
+        client: { kind: 'cli', version: '0.7.21', platform: 'darwin' },
+        syncedAt: clock,
+        usageThroughAt: clock,
+        lookbackDays: 14,
+        account: { status: 'verified', emailHash },
+        odometer: { dbFiles: 4, allTimeSteps: 1200, allTimeTokens: 1_200_000_000 },
+        buckets,
+        ...(remFrac !== null
+          ? {
+              subscriptionQuota: {
+                planTier: 'Google AI Pro',
+                observedAt: clock,
+                emailHash,
+                buckets: { 'gemini-weekly': { remainingFraction: remFrac, resetTime: resetWk3Iso } },
+              },
+            }
+          : {}),
+      },
+    });
+    assert.equal(res.status, 200);
+  };
+  // 12:02: Alice observes 80% shared pool first (`observedAt = 12:02`); Charlie syncs at 12:02;
+  // 12:03 (+1m, R3-P0-1 regression): Bob catches up in the same hour (`updated_at = 12:03 > observedAt = 12:02`)!
+  const h3_0 = Math.floor(clock / hour) * hour;
+  clock += 2 * 60_000;
+  await syncWk3(alice, 'dev_alice', aliceHash, [], 0.80);
+  await syncWk3(charlie, 'dev_charlie', charlieHash, []);
+  clock += 60_000;
+  await syncWk3(
+    bob,
+    'dev_bob',
+    bobHash,
+    [{ hourMs: h3_0, source: 'cli', model: 'Gemini 4 Carbon', inputTokens: 10_000_000, outputTokens: 0, cacheReadTokens: 0, steps: 25 }],
+    0.80,
+  );
+  const initialCatchupWm = await db.get("SELECT covered_pct, covered_usd FROM quota_pool_changes WHERE pool = 'gemini-weekly'");
+  assert.equal(initialCatchupWm.covered_pct, 80);
+  assert.equal(Math.round(initialCatchupWm.covered_usd), 40, 'R3-P0-1: spender catch-up sync after quota observer must record full covered_usd');
+  // 12:10: Admin edits Carbon multiplier to 2x (`invalidatedAt = 12:10 > obsAt = 12:00`)
+  clock += 10 * 60_000;
+  await req('/api/admin/settings', {
+    method: 'PATCH',
+    headers: { 'X-Admin-Key': adminKey },
+    body: { quotaMultipliers: { 'gemini-4-carbon': 2 } },
+  });
+  // 12:15: All 3 members sync while pool is still at 80% (`obsAt = 12:00 <= invalidatedAt = 12:10`) -> re-calibrates covered_usd = 80
+  clock += 5 * 60_000;
+  await syncWk3(alice, 'dev_alice', aliceHash, []);
+  await syncWk3(charlie, 'dev_charlie', charlieHash, []);
+  await syncWk3(bob, 'dev_bob', bobHash, []);
+  const recalWm = await db.get("SELECT covered_pct, covered_usd FROM quota_pool_changes WHERE pool = 'gemini-weekly'");
+  assert.equal(recalWm.covered_pct, 80);
+  assert.equal(Math.round(recalWm.covered_usd), 80);
+  // 13:05: Charlie goes offline and burns 31% (80% -> 49%) unsynced; Bob sends 1 tiny $3 Neon prompt (1M input, 1 step)
+  clock += 50 * 60_000;
+  const h3_1 = Math.floor(clock / hour) * hour;
+  await syncWk3(alice, 'dev_alice', aliceHash, [], 0.49);
+  await syncWk3(
+    bob,
+    'dev_bob',
+    bobHash,
+    [{ hourMs: h3_1, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 1_000_000, outputTokens: 0, cacheReadTokens: 0, steps: 1 }],
+  );
+  const boardAfterOffline = await (await req('/api/board?period=7d')).json();
+  const bobAfterOffline = boardAfterOffline.members.find((m) => m.id === bob.member.id);
+  assert.ok(
+    boardAfterOffline.summary.subscriptionPools.gemini.pendingCoveragePct >= 28,
+    `re-calibrated post-edit watermark must isolate offline peer drop (got pendingCoveragePct=${boardAfterOffline.summary.subscriptionPools.gemini.pendingCoveragePct})`,
+  );
+  assert.equal(bobAfterOffline.subscriptionUsage.gemini.status, 'ok', 'Bob must stay ok (~21% < 50% share), never falsely auto-locked');
+  assert.equal(bobAfterOffline.lock.locked, false);
+
+  // UI assertions: step="0.01", reset-price / reset-mult actions, and pricingUnitCaption i18n hook
+  const uiHtml = await (await req('/')).text();
+  assert.match(uiHtml, /step="0\.01" min="0\.01" max="100" data-pf="quotaMultiplier"/);
+  assert.match(uiHtml, /data-pact="reset-price"/);
+  assert.match(uiHtml, /data-pact="reset-mult"/);
+  assert.match(uiHtml, /id="pricingUnitCaption"/);
 });

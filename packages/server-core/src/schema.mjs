@@ -21,14 +21,17 @@ export const MAX_FAMILY_MEMBERS = 6;
 // 2026-12-16.1 = one-time correction of duplicated native forks, including interrupted batches.
 // 2026-12-17.1 = weekly pool baseline for provisional allocation.
 // 2026-12-18.1 = member_devices.downgraded_at & retired_at, one-time device backfill, and composite query indexes.
-export const SCHEMA_VERSION = '2026-12-18.1';
+// 2026-12-20.1 = one-time Gemini pool watermark/solo calibration for built-in Carbon 3x quotaMultiplier (#50).
+export const SCHEMA_VERSION = '2026-12-20.1';
 export const SCHEMA_VERSION_SETTING_KEY = 'schema_version';
 export const QUOTA_REFRESH_KEY = 'master_quota_refresh';
 export const DEVICES_BACKFILLED_KEY = 'devices_backfilled_v1';
+export const QUOTA_MULTIPLIERS_CALIBRATED_KEY = 'quota_multipliers_calibrated_v1';
 export const INTERNAL_SETTING_KEYS = new Set([
   SCHEMA_VERSION_SETTING_KEY,
   QUOTA_REFRESH_KEY,
   DEVICES_BACKFILLED_KEY,
+  QUOTA_MULTIPLIERS_CALIBRATED_KEY,
 ]);
 
 export const SCHEMA_STATEMENTS = Object.freeze([
@@ -257,6 +260,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   monthlyPlanCost: 0,
   monthlyPlanCurrency: 'USD',
   customPricing: null,
+  quotaMultipliers: null,
   pricingCache: null,
   webhookUrl: '',
   webhookType: 'auto',
@@ -387,6 +391,7 @@ export async function ensureSchema(db) {
   // errors so transient D1/SQLite errors abort before stamping schema_version.
   const batchedMissing = [];
   const sequentialFallback = [];
+  let addedQuotaBaselineCol = false;
   for (const [table, cols] of LEGACY_COLUMN_MIGRATIONS) {
     let existing = null;
     if (typeof db.all === 'function') {
@@ -401,6 +406,7 @@ export async function ensureSchema(db) {
     }
     for (const [name, colSql] of cols) {
       if (existing && existing.has(name)) continue;
+      if (table === 'quota_pool_changes' && name === 'baseline_json') addedQuotaBaselineCol = true;
       if (existing) batchedMissing.push({ sql: colSql, params: [] });
       else sequentialFallback.push(colSql);
     }
@@ -472,6 +478,44 @@ export async function ensureSchema(db) {
     ];
     if (typeof db.batch === 'function') await db.batch(backfillStmts);
     else for (const s of backfillStmts) await db.run(s.sql, s.params);
+  }
+
+  // One-time Gemini pool watermark & solo-sample re-calibration (#50): pre-v0.7.22 databases
+  // persisted `covered_usd`, `baseline_json`, `quota_solo_baselines`, and `quota_solo_samples`
+  // with Gemini 4 Carbon weighted at 1x instead of 3x. Reset non-100% Gemini watermarks/solo rows
+  // once so the upgraded server never mixes 1x historical watermarks/samples with 3x live buckets.
+  const multCalibrated = await db.get('SELECT value FROM settings WHERE key = ?', [QUOTA_MULTIPLIERS_CALIBRATED_KEY]);
+  if (!multCalibrated) {
+    const calNow = Date.now();
+    const prevInvExpr = `CASE
+      WHEN NOT json_valid(baseline_json) THEN 0
+      WHEN json_type(baseline_json, '$.invalidatedAt') = 'integer'
+        AND json_extract(baseline_json, '$.invalidatedAt') BETWEEN 1 AND 8640000000000000
+      THEN json_extract(baseline_json, '$.invalidatedAt')
+      ELSE 0 END`;
+    const baselineResetExpr = addedQuotaBaselineCol
+      ? `CASE WHEN baseline_json IS NOT NULL THEN json_object('invalidatedAt', max(CAST(? AS INTEGER), ${prevInvExpr})) ELSE NULL END`
+      : `json_object('invalidatedAt', max(CAST(? AS INTEGER), ${prevInvExpr}))`;
+    const calStmts = [
+      {
+        sql: `UPDATE quota_pool_changes
+              SET covered_pct = CASE WHEN covered_pct >= 99.5 THEN covered_pct ELSE NULL END,
+                  covered_at = CASE WHEN covered_pct >= 99.5 THEN covered_at ELSE NULL END,
+                  covered_usd = CASE WHEN covered_pct >= 99.5 THEN 0 ELSE NULL END,
+                  baseline_json = ${baselineResetExpr}
+              WHERE pool = 'gemini-weekly'`,
+        params: [calNow],
+      },
+      { sql: "DELETE FROM quota_solo_baselines WHERE pool = 'gemini'", params: [] },
+      { sql: "DELETE FROM quota_solo_samples WHERE pool = 'gemini'", params: [] },
+      {
+        sql: `INSERT INTO settings (key, value, updated_at) VALUES (?, '1', ?)
+              ON CONFLICT (key) DO UPDATE SET value = '1', updated_at = excluded.updated_at`,
+        params: [QUOTA_MULTIPLIERS_CALIBRATED_KEY, calNow],
+      },
+    ];
+    if (typeof db.batch === 'function') await db.batch(calStmts);
+    else for (const s of calStmts) await db.run(s.sql, s.params);
   }
 }
 

@@ -8,6 +8,11 @@ export const SCRIPT_BOARD = `function fmtRateShort(r) {
   };
   return '$' + fmtN(r.input) + '/$' + fmtN(r.output) + '/$' + fmtN(r.cacheRead);
 }
+function fmtQuotaMult(m) {
+  const v = Number(m);
+  if (!Number.isFinite(v) || v <= 0) return '1×';
+  return (Math.round(v * 100) / 100) + '×';
+}
 
 const seenHostedSources = new Set();
 function syncHostedFilterButtons(tb) {
@@ -700,12 +705,23 @@ async function loadMemberDetail(memberId, opts) {
     const modList = d.modelBreakdown || [];
     const modRows = modList.length
       ? '<div class="detail-model-list">' + modList.slice(0, 4).map((m, i) => {
-          const rTip = m.rate ? (lang === 'zh' ? '单价 (每 1M In/Out/Cache)：' : 'Rate/1M: ') + fmtRateShort(m.rate) : '';
+          const qm = m.rate && Number(m.rate.quotaMultiplier) > 0 ? Number(m.rate.quotaMultiplier) : 1;
+          const hasMult = Boolean(isSubMode && Math.abs(qm - 1) > 1e-6);
+          const multTip = lang === 'zh'
+            ? '订阅池额度扣费倍率：按 ' + fmtQuotaMult(qm) + ' API 表价计入共享周池分摊权重，不影响参考美元'
+            : 'Subscription pool quota weight: ' + fmtQuotaMult(qm) + ' API list price for pool % share (reference USD unchanged)';
+          const multTag = hasMult
+            ? ' <span class="ntag ntag-warn" title="' + esc(multTip) + '">' + esc((lang === 'zh' ? '额度 ' : 'Quota ') + fmtQuotaMult(qm)) + '</span>'
+            : '';
+          const rTip = m.rate
+            ? (lang === 'zh' ? '单价 (每 1M In/Out/Cache)：' : 'Rate/1M: ') + fmtRateShort(m.rate) +
+              (hasMult ? (lang === 'zh' ? ' · 订阅额度倍率：' : ' · Quota weight: ') + fmtQuotaMult(qm) : '')
+            : '';
           const c = CURSOR_TIMELINE_COLORS[i % CURSOR_TIMELINE_COLORS.length];
           const w = Math.max(3, Math.min(100, Number(m.sharePct) || 0));
           return '<div class="detail-model-item" title="' + esc(rTip) + '">' +
             '<div class="detail-model-head">' +
-              '<span class="model-name"><span class="dot" style="width:6px;height:6px;background:' + c + '"></span><span class="model-name-text">' + esc(m.model) + (m.isEstimated ? ' <span class="ntag ntag-gray" title="' + esc(estTip) + '">est</span>' : '') + '</span></span>' +
+              '<span class="model-name"><span class="dot" style="width:6px;height:6px;background:' + c + '"></span><span class="model-name-text">' + esc(m.model) + (m.isEstimated ? ' <span class="ntag ntag-gray" title="' + esc(estTip) + '">est</span>' : '') + multTag + '</span></span>' +
               '<span class="mono" style="white-space:nowrap;flex-shrink:0"><strong style="color:var(--ink)">' + fmtPct(m.sharePct, m.usd) + '</strong> <span style="color:var(--muted)">(' + fmtUsd(m.usd) + ')</span></span>' +
             '</div>' +
             '<div class="detail-model-track"><div class="detail-model-fill" style="width:' + w + '%;background:' + c + '"></div></div>' +
@@ -2237,12 +2253,28 @@ function renderModelBreakdown(d) {
   const models = focus ? (focus.modelBreakdown || []) : (d.modelBreakdown || []);
   const tb = focus ? (focus.tokensBreakdown || {}) : (d.tokensBreakdown || {});
 
+  const isSubMode = d.summary?.quotaMode === 'subscription' || d.rules?.quotaMode === 'subscription';
   const subCap = document.getElementById('modelSubCaption');
   if (subCap) {
     const pSrc = d.rules?.pricingSource || 'builtin';
+    const qmList = isSubMode && Array.isArray(d.rules?.quotaMultipliers) ? d.rules.quotaMultipliers : [];
+    let multBrief = '';
+    if (qmList.length === 1) {
+      const shortLbl = String(qmList[0].label || qmList[0].id || '').replace(/^Gemini\s+4\s+/i, '').replace(/^Claude\s+/i, '').trim();
+      multBrief = shortLbl + (lang === 'zh' ? ' 额度 ' : ' ') + fmtQuotaMult(qmList[0].multiplier);
+    } else if (qmList.length > 1) {
+      multBrief = lang === 'zh' ? (qmList.length + ' 项额度倍率') : (qmList.length + ' quota weights');
+    }
+    subCap.title = qmList.length
+      ? (lang === 'zh'
+          ? '订阅池额度扣费倍率（仅影响共享周池分摊权重，不影响参考美元）：' + qmList.map((x) => x.label + ' ' + fmtQuotaMult(x.multiplier) + (x.source === 'custom' ? ' (自定义)' : '')).join(' · ')
+          : 'Subscription quota weights (pool share only, reference USD unchanged): ' + qmList.map((x) => x.label + ' ' + fmtQuotaMult(x.multiplier) + (x.source === 'custom' ? ' (custom)' : '')).join(' · '))
+      : '';
     subCap.textContent = focus
-      ? (lang === 'zh' ? focus.name + ' · 三级定价 (' + pSrc + ')' : focus.name + ' · ' + pSrc)
-      : (lang === 'zh' ? '三级定价 (' + pSrc + ') · $/1M In/Out/Cache' : '3-tier (' + pSrc + ') · $/1M');
+      ? (lang === 'zh' ? focus.name + ' · 三级定价 (' + pSrc + ')' + (multBrief ? ' · ' + multBrief : '') : focus.name + ' · ' + pSrc + (multBrief ? ' · ' + multBrief : ''))
+      : (lang === 'zh'
+          ? '三级定价 (' + pSrc + ') · ' + (multBrief || '$/1M In/Out/Cache')
+          : '3-tier (' + pSrc + ') · ' + (multBrief || '$/1M'));
   }
   const ml = document.getElementById('modelList');
   const estTip = lang === 'zh' ? '未知新模型枚举，按保守参考单价估算' : 'Fallback model pricing';
@@ -2253,11 +2285,22 @@ function renderModelBreakdown(d) {
       const c = CURSOR_TIMELINE_COLORS[i % CURSOR_TIMELINE_COLORS.length];
       const barPct = m.usd > 0 ? Math.max(2, Math.min(100, m.sharePct)) : 0;
       const rateStr = m.rate ? fmtRateShort(m.rate) : '';
+      const qm = m.rate && Number(m.rate.quotaMultiplier) > 0 ? Number(m.rate.quotaMultiplier) : 1;
+      const hasMult = Boolean(isSubMode && Math.abs(qm - 1) > 1e-6);
+      const multTip = lang === 'zh'
+        ? '订阅池额度扣费倍率：按 ' + fmtQuotaMult(qm) + ' API 表价计入共享周池分摊权重，不影响参考美元'
+        : 'Subscription pool quota weight: ' + fmtQuotaMult(qm) + ' API list price for pool % share (reference USD unchanged)';
+      const multTag = hasMult
+        ? ' <span class="ntag ntag-warn" title="' + esc(multTip) + '">' + esc((lang === 'zh' ? '额度 ' : 'Quota ') + fmtQuotaMult(qm)) + '</span>'
+        : '';
       const metaLeft = (m.tokens > 0 ? fmtTok(m.tokens) : '') + (m.steps > 0 ? (m.tokens > 0 ? ' · ' : '') + m.steps + (lang === 'zh' ? ' 轮' : ' steps') : '');
-      const rowTitle = rateStr ? (lang === 'zh' ? '生效单价 (每 1M In/Out/Cache)：' : 'Rate per 1M: ') + rateStr : '';
+      const rowTitle = rateStr
+        ? (lang === 'zh' ? '生效单价 (每 1M In/Out/Cache)：' : 'Rate per 1M: ') + rateStr +
+          (hasMult ? (lang === 'zh' ? ' · 订阅额度倍率：' : ' · Quota weight: ') + fmtQuotaMult(qm) : '')
+        : '';
       return '<div title="' + esc(rowTitle) + '">' +
         '<div class="model-row">' +
-          '<span class="model-name"><span class="dot" style="background:' + c + '"></span><span class="model-name-text">' + esc(m.model) + (m.isEstimated ? ' <span class="ntag ntag-gray" title="' + esc(estTip) + '">est</span>' : '') + '</span></span>' +
+          '<span class="model-name"><span class="dot" style="background:' + c + '"></span><span class="model-name-text">' + esc(m.model) + (m.isEstimated ? ' <span class="ntag ntag-gray" title="' + esc(estTip) + '">est</span>' : '') + multTag + '</span></span>' +
           '<span class="mono" style="font-size:11.5px;white-space:nowrap;flex-shrink:0"><strong style="color:var(--ink);font-weight:500">' + fmtPct(m.sharePct, m.usd) + '</strong> <span style="color:var(--muted)">(' + fmtUsd(m.usd) + ')</span></span>' +
         '</div>' +
         '<div class="meter-track"><div class="meter-fill" style="width:' + barPct + '%;background:' + c + '"></div></div>' +

@@ -1159,10 +1159,7 @@ export function computeSubscriptionQuotaAllocation({
   const unlimitedPools = new Set(normalizeUnlimitedQuotaPools(settings.unlimitedQuotaPools));
   const poolKeyByWindow = { 'gemini-weekly': 'gemini', '3p-weekly': 'thirdParty' };
   const classifyModel = (model) => classifyQuotaPoolForModel(normalizeModelName(model));
-  const costOf = (b) => {
-    const parts = computeBucketCostParts(b, settings);
-    return parts.inputUsd + parts.outputUsd + parts.cacheReadUsd;
-  };
+  const costOf = (b) => computeBucketCostParts(b, settings).rawQuotaWeightUsd;
   const planTier = masterSubscriptionQuota?.planTier || '';
   const isUltraTier = /\bultra\b/i.test(String(planTier));
   const windows = assessQuotaWindows({ quota: masterSubscriptionQuota, changes, devices, members, buckets, now, quotasByPool: poolQuotas,

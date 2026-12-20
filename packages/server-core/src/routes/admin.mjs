@@ -2,6 +2,7 @@
 
 import { deviceVersionReports } from '../version-reports.mjs';
 import { encodeInviteUri } from '../../../core/src/invite.mjs';
+import { sanitizeQuotaMultipliersMap } from '../../../core/src/pricing.mjs';
 import { clampSyncIntervalSeconds } from '../../../core/src/sync-interval-policy.mjs';
 import { safeVersion } from '../../../core/src/version-recovery.mjs';
 import { randomId, randomToken, sha256Hex } from '../crypto.mjs';
@@ -1064,6 +1065,39 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     if (body?.autoLockRequireFullSync !== undefined && typeof body.autoLockRequireFullSync !== 'boolean') {
       return adminJsonRes({ error: 'Invalid autoLockRequireFullSync (expected a boolean).' }, 400);
     }
+    if (body && body.quotaMultipliers !== undefined) {
+      const checkMult = sanitizeQuotaMultipliersMap(body.quotaMultipliers);
+      if (!checkMult.ok) {
+        return adminJsonRes({ error: checkMult.error }, 400);
+      }
+      body.quotaMultipliers = checkMult.value;
+    }
+    const wantsCustomPricing = body && body.customPricing !== undefined;
+    const wantsQuotaMultipliers = body && body.quotaMultipliers !== undefined;
+    let pricingWeightsChanged = false;
+    if (wantsCustomPricing || wantsQuotaMultipliers) {
+      const prevSettings = await loadSettings(db, envDefaults);
+      const stableJson = (obj) => {
+        if (!obj || typeof obj !== 'object') return 'null';
+        const sortedKeys = Object.keys(obj).sort();
+        if (!sortedKeys.length) return 'null';
+        const out = {};
+        for (const k of sortedKeys) out[k] = obj[k];
+        return JSON.stringify(out);
+      };
+      if (
+        wantsCustomPricing &&
+        stableJson(prevSettings.customPricing) !== stableJson(body.customPricing)
+      ) {
+        pricingWeightsChanged = true;
+      }
+      if (
+        wantsQuotaMultipliers &&
+        stableJson(prevSettings.quotaMultipliers) !== stableJson(body.quotaMultipliers)
+      ) {
+        pricingWeightsChanged = true;
+      }
+    }
     const stmts = [];
     for (const [k, v] of Object.entries(body || {})) {
       if (!ALLOWED_SETTINGS_KEYS.has(k)) continue;
@@ -1073,10 +1107,28 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         params: [k, JSON.stringify(v), now],
       });
     }
-    if (body?.customPricing !== undefined) {
+    if (pricingWeightsChanged) {
       await invalidateWeeklyBaselines(db, stmts, now);
     }
     await runBatchedWrites(db, stmts);
+    if (pricingWeightsChanged) {
+      try {
+        await db.run(
+          `UPDATE quota_pool_changes
+           SET covered_pct = CASE WHEN covered_pct >= 99.5 THEN covered_pct ELSE NULL END,
+               covered_at = CASE WHEN covered_pct >= 99.5 THEN covered_at ELSE NULL END,
+               covered_usd = CASE WHEN covered_pct >= 99.5 THEN 0 ELSE NULL END`,
+        );
+      } catch {
+        // Optional covered_* columns on pre-0018 schemas.
+      }
+      try {
+        await db.run('DELETE FROM quota_solo_baselines');
+        await db.run('DELETE FROM quota_solo_samples');
+      } catch {
+        // Optional tables on older schemas.
+      }
+    }
     const updated = await loadSettings(db, envDefaults);
     return adminJsonRes({
       ok: true,

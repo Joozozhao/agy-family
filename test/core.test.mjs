@@ -3274,3 +3274,90 @@ test('#44: WSL2 / Linux unified token files (`jetski-standalone-oauth-token-unif
   });
   assert.equal(cloudCred, null, 'cloud-quota.mjs must never send downscoped -unified token to Cloud Code API');
 });
+
+test('Issue #50: lookupQuotaMultiplier, lookupDefaultQuotaMultiplier, variant boundary isolation, and sanitizeQuotaMultipliersMap', async () => {
+  const {
+    estimateUsageUsd,
+    lookupDefaultQuotaMultiplier,
+    lookupQuotaMultiplier,
+    sanitizeQuotaMultipliersMap,
+  } = await import('../packages/core/src/index.mjs');
+
+  // 1. Built-in default: Carbon variants resolve to 3x, other models resolve to 1x
+  for (const carbonName of ['Gemini 4 Carbon', 'Gemini Carbon', 'gemini-4-carbon-high', 'Gemini 4 Carbon (Thinking)']) {
+    const res = lookupQuotaMultiplier(carbonName);
+    assert.equal(res.multiplier, 3);
+    assert.equal(res.source, 'builtin');
+    assert.equal(res.isCustom, false);
+  }
+  for (const baselineName of ['Gemini 4 Neon', 'Gemini 4 Hydrogen', 'Gemini Helium', 'Gemini 4 Argon', 'Claude Opus 5.5']) {
+    const res = lookupQuotaMultiplier(baselineName);
+    assert.equal(res.multiplier, 1);
+    assert.equal(res.source, 'default');
+  }
+
+  // 2. Reference USD stays strictly 1x API list price regardless of built-in 3x Carbon quota multiplier
+  assert.equal(
+    estimateUsageUsd({ model: 'Gemini 4 Carbon', input: 1_000_000, output: 1_000_000, cacheRead: 0, useLocalSources: false }),
+    24,
+  );
+
+  // 3. Custom overrides & strict one-way variant boundary isolation (Flash -> Flash Preview, never Preview -> Flash or Lite -> Flash)
+  const customMap = {
+    'gemini-4-carbon': 1,
+    'gemini-3-5-flash': 2.5,
+    'gemini-3-5-flash-lite': 0.5,
+    'claude-opus-5-5': 1.8,
+  };
+  for (const carbonVariant of [
+    'Gemini 4 Carbon',
+    'Gemini Carbon',
+    'Gemini Carbon Preview',
+    'gemini-4-carbon-thinking',
+    'google/gemini-4-carbon',
+    'gemini-4-carbon-20261201',
+    'Gemini 4 Carbon (Extra)',
+    'Custom Carbon Wrapper',
+  ]) {
+    const ov = lookupQuotaMultiplier(carbonVariant, { quotaMultipliers: customMap });
+    assert.equal(ov.multiplier, 1, `custom gemini-4-carbon=1 must override ${carbonVariant}`);
+    assert.equal(ov.source, 'custom');
+  }
+  assert.equal(lookupDefaultQuotaMultiplier('Gemini 4 Carbon').multiplier, 3);
+  assert.equal(lookupQuotaMultiplier('Gemini 3.5 Flash', { quotaMultipliers: customMap }).multiplier, 2.5);
+  assert.equal(lookupQuotaMultiplier('Gemini 3.5 Flash', { quotaMultipliers: customMap }).inherited, false);
+  assert.equal(lookupQuotaMultiplier('Gemini 3.5 Flash Preview', { quotaMultipliers: customMap }).multiplier, 2.5);
+  assert.equal(lookupQuotaMultiplier('Gemini 3.5 Flash Preview', { quotaMultipliers: customMap }).inherited, true);
+  assert.equal(
+    lookupQuotaMultiplier('Gemini 3.5 Flash', { quotaMultipliers: { 'gemini-3-5-flash-preview': 2.5 } }).multiplier,
+    1,
+    'preview-only override must NEVER bleed backwards onto stable base model',
+  );
+  assert.equal(lookupQuotaMultiplier('Gemini 3.5 Flash Lite', { quotaMultipliers: customMap }).multiplier, 0.5);
+  assert.equal(
+    lookupQuotaMultiplier('Gemini 3.5 Flash', { quotaMultipliers: { 'gemini-3-5-flash-lite': 0.5 } }).multiplier,
+    1,
+    'narrower -lite override must never bleed into base Flash model',
+  );
+  assert.equal(
+    lookupQuotaMultiplier('Claude Opus 5', { quotaMultipliers: { 'claude-opus-5-5': 1.8 } }).multiplier,
+    1,
+    'claude-opus-5-5 override must never bleed into claude-opus-5',
+  );
+  for (const multiSegPreview of ['gemini-2.5-pro-preview-05-06', 'gemini-2.5-pro-exp-03-25', 'gemini-2.5-pro-preview-09-2025']) {
+    const res = lookupQuotaMultiplier(multiSegPreview, { quotaMultipliers: { 'gemini-2-5-pro': 2.2 } });
+    assert.equal(res.multiplier, 2.2, `multi-segment preview/exp suffix must inherit base multiplier: ${multiSegPreview}`);
+    assert.equal(res.inherited, true);
+  }
+
+  // 4. sanitizeQuotaMultipliersMap validation
+  assert.deepEqual(sanitizeQuotaMultipliersMap(null), { ok: true, value: null });
+  assert.deepEqual(sanitizeQuotaMultipliersMap({}), { ok: true, value: null });
+  assert.deepEqual(sanitizeQuotaMultipliersMap({ 'Gemini Carbon': 1, 'gemini-4-neon': 1.25 }), {
+    ok: true,
+    value: { 'gemini-4-carbon': 1, 'gemini-4-neon': 1.25 },
+  });
+  for (const invalid of [undefined, [], 'str', 42, { 'gemini-4-carbon': 0 }, { 'gemini-4-carbon': -1 }, { 'gemini-4-carbon': 100.1 }, { 'gemini-4-carbon': true }, { '---': 2 }]) {
+    assert.equal(sanitizeQuotaMultipliersMap(invalid).ok, false);
+  }
+});

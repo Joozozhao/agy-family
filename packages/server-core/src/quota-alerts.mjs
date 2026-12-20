@@ -17,7 +17,7 @@ import {
 } from './solo-rate.mjs';
 import {
   classifyQuotaPoolForModel,
-  computeBucketUsdServer,
+  computeBucketQuotaWeightUsdServer,
   getPeriodWindow,
   memberPinnedQuotaPct,
   normalizeUnlimitedQuotaPools,
@@ -393,7 +393,7 @@ export async function maybeRecordSoloQuotaSamples({
     for (const r of cycleRows) {
       if (!activeIdSet.has(r.member_id)) continue;
       if (classifyQuotaPoolForModel(normalizeModelName(r.model)) !== p.key) continue;
-      const usd = computeBucketUsdServer(r, settings);
+      const usd = computeBucketQuotaWeightUsdServer(r, settings);
       const tok =
         Math.max(0, Number(r.input_tokens) || 0) +
         Math.max(0, Number(r.output_tokens) || 0) +
@@ -781,7 +781,7 @@ export async function maybeDetectUnattributedQuotaDrop({
         for (const r of recentRows) {
           if (!activeIdSet.has(r.member_id)) continue;
           if (classifyQuotaPoolForModel(normalizeModelName(r.model)) !== p.key) continue;
-          const usd = computeBucketUsdServer(r, settings);
+          const usd = computeBucketQuotaWeightUsdServer(r, settings);
           poolWindowUsd += usd;
           reportedByMember.set(r.member_id, (reportedByMember.get(r.member_id) || 0) + usd);
         }
@@ -880,7 +880,7 @@ export async function maybeDetectUnattributedQuotaDrop({
         for (const r of cycleRows) {
           if (!activeIdSet.has(r.member_id)) continue;
           if (classifyQuotaPoolForModel(normalizeModelName(r.model)) !== p.key) continue;
-          const usd = computeBucketUsdServer(r, settings);
+          const usd = computeBucketQuotaWeightUsdServer(r, settings);
           cyclePoolUsd += usd;
           reportedByMember.set(r.member_id, (reportedByMember.get(r.member_id) || 0) + usd);
         }

@@ -1,6 +1,6 @@
 {
   "name": "@agy-family/server-core",
-  "version": "0.7.21",
+  "version": "0.7.22",
   "type": "module",
   "description": "Shared framework-free Fetch API server and transparent family dashboard UI for Cloudflare Workers (D1) and Docker (Node SQLite).",
   "main": "src/index.mjs",

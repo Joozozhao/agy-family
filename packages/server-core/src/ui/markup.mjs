@@ -538,11 +538,11 @@ export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER
             <div class="settings-group settings-group-list">
               <div class="setting-row setting-row-pricing">
                 <div class="setting-row-copy">
-                  <div class="setting-row-title" data-i18n="pricingTierLbl">模型参考单价（自定义 / models.dev / 内置）</div>
+                  <div class="setting-row-title" data-i18n="pricingTierLbl">模型参考单价与额度倍率（自定义 / models.dev / 内置）</div>
                   <div id="pricingCacheStatus" class="setting-row-desc mono">—</div>
                 </div>
                 <div class="setting-row-actions">
-                  <button type="button" class="btn btn-sm" id="togglePricingEditorBtn">查看 / 自定义单价</button>
+                  <button type="button" class="btn btn-sm" id="togglePricingEditorBtn">查看 / 自定义单价与倍率</button>
                   <button type="button" class="btn btn-sm" id="syncPricingBtn" data-i18n="syncPricingBtn">同步最新定价</button>
                 </div>
               </div>
@@ -550,7 +550,7 @@ export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER
               <div id="pricingEditorBox" class="pricing-editor pricing-editor-embedded">
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
                   <input id="pricingSearchInput" placeholder="搜索模型（如 gemini-4 / opus / flash）" style="flex:1;min-width:160px;height:30px;padding:0 9px;font-size:12px;border-radius:6px;border:1px solid var(--hairline-strong);background:var(--surface-card);color:var(--ink)" />
-                  <span class="mono" style="font-size:11px;color:var(--muted)">$/1M · In / Out / Cache</span>
+                  <span id="pricingUnitCaption" class="mono" style="font-size:11px;color:var(--muted)">$/1M In / Out / Cache · 额度倍率 ×</span>
                 </div>
                 <div id="pricingEditorList" class="pricing-list"></div>
               </div>

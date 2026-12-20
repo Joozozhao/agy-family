@@ -50,6 +50,7 @@ export const ALLOWED_SETTINGS_KEYS = new Set([
   'monthlyPlanCost',
   'monthlyPlanCurrency',
   'customPricing',
+  'quotaMultipliers',
   'webhookUrl',
   'webhookType',
   'boardAccessMode',

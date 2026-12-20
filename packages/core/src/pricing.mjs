@@ -91,6 +91,69 @@ export const FALLBACK_UNKNOWN_RATE = Object.freeze({
   isFallback: true,
 });
 
+// Built-in subscription quota burn multipliers relative to API list price (#50).
+// Decoupled from `BUILTIN_RATES_MAP` / `models.dev` / `customPricing` so 24h remote API price updates
+// never overwrite quota multipliers, and quota multipliers never alter reference USD estimates or USD caps.
+export const BUILTIN_QUOTA_MULTIPLIERS = Object.freeze({
+  'gemini-4-carbon': 3.0,
+});
+
+export const BUILTIN_QUOTA_MULTIPLIER_PATTERNS = Object.freeze([
+  Object.freeze({ id: 'gemini-4-carbon', pattern: /carbon/i, multiplier: 3.0 }),
+]);
+
+const GEMINI_SHORT_FAMILY_PREFIX_RE = /^gemini-(neon|carbon|argon|hydrogen)(?=-|$)/;
+const PROVIDER_PREFIX_RE = /^(?:google|anthropic|openai|vertex_ai|gemini)\//i;
+const TRAILING_EFFORT_OR_DATE_TOKEN_RE = /-(?:thinking|low|medium|high|xhigh|extra|max|latest|orchestrator|20\d{6})$/;
+
+export function canonicalizeModelMultiplierKey(rawName) {
+  const strippedProvider = String(rawName || '').trim().replace(PROVIDER_PREFIX_RE, '');
+  let key = normalizeModelKey(strippedProvider);
+  while (TRAILING_EFFORT_OR_DATE_TOKEN_RE.test(key)) {
+    key = key.replace(TRAILING_EFFORT_OR_DATE_TOKEN_RE, '');
+  }
+  key = key.replace(GEMINI_SHORT_FAMILY_PREFIX_RE, 'gemini-4-$1');
+  return key;
+}
+
+export function normalizeQuotaMultiplierValue(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
+  const raw = typeof value === 'object' ? value?.multiplier : value;
+  if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0.01 || n > 100) return null;
+  return roundRate(n);
+}
+
+export function isValidQuotaMultiplier(value) {
+  return normalizeQuotaMultiplierValue(value) !== null;
+}
+
+export function sanitizeQuotaMultipliersMap(raw, { maxEntries = 200 } = {}) {
+  if (raw === null) return { ok: true, value: null };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: '额度倍率配置格式无效（需为对象映射或 null）。' };
+  }
+  const entries = Object.entries(raw);
+  if (entries.length > maxEntries) {
+    return { ok: false, error: `额度倍率配置条目过多（最多 ${maxEntries} 项）。` };
+  }
+  const out = {};
+  for (const [rawKey, rawVal] of entries) {
+    const normKey = canonicalizeModelMultiplierKey(rawKey);
+    if (!normKey) {
+      return { ok: false, error: `模型标识无效：${String(rawKey || '(empty)').slice(0, 64)}` };
+    }
+    if (rawVal === null || rawVal === undefined || rawVal === '') continue;
+    const mult = normalizeQuotaMultiplierValue(rawVal);
+    if (mult === null) {
+      return { ok: false, error: `模型 ${normKey} 的额度倍率必须为 0.01 到 100 之间的有效数字。` };
+    }
+    out[normKey] = mult;
+  }
+  return { ok: true, value: Object.keys(out).length > 0 ? out : null };
+}
+
 const SKIP_MODEL_RE = /(?:audio|tts|embedding|live-translate|live-preview|computer-use|vision-only|customtools|20\d{6})/i;
 const KEEP_MODEL_RE = /(?:gemini|claude|gpt-oss)/i;
 
@@ -458,4 +521,120 @@ export function estimateCacheSavedUsd({
   if (!rates) return 0;
   const delta = Math.max(0, Number(rates.input || 0) - Number(rates.cacheRead || 0));
   return Math.round(((cached * delta) / 1_000_000) * 10_000) / 10_000;
+}
+
+const compiledMultiplierMaps = new WeakMap();
+const NO_MULT_SENTINEL = Object.freeze({});
+const multiplierMemo = new WeakMap();
+const DEFAULT_QUOTA_MULTIPLIER_RESULT = Object.freeze({
+  id: 'default',
+  multiplier: 1,
+  source: 'default',
+  isCustom: false,
+  inherited: false,
+});
+
+function compileMultipliersMap(multMap) {
+  let compiled = compiledMultiplierMaps.get(multMap);
+  if (compiled) return compiled;
+  const exact = new Map();
+  for (const [k, rawVal] of Object.entries(multMap)) {
+    const mult = normalizeQuotaMultiplierValue(rawVal);
+    if (mult === null) continue;
+    const nk = canonicalizeModelMultiplierKey(k);
+    if (!nk) continue;
+    exact.set(nk, mult);
+  }
+  compiled = { exact };
+  compiledMultiplierMaps.set(multMap, compiled);
+  return compiled;
+}
+
+function stripModelVariantSuffix(canonicalKey) {
+  let key = String(canonicalKey || '').replace(/-(?:preview|exp|experimental)(?:-\d+)*$/, '');
+  while (TRAILING_EFFORT_OR_DATE_TOKEN_RE.test(key)) {
+    key = key.replace(TRAILING_EFFORT_OR_DATE_TOKEN_RE, '');
+  }
+  return key.replace(GEMINI_SHORT_FAMILY_PREFIX_RE, 'gemini-4-$1');
+}
+
+// Strictly one-way resolution: exact canonical key wins (`inherited: false`), otherwise a `-preview` / `-exp`
+// child inherits from its canonical base model (`inherited: true`). A `-preview` override NEVER bleeds back onto stable base models.
+function matchMultiplierFromMap(canonicalKey, multMap, sourceLabel) {
+  if (!multMap || typeof multMap !== 'object' || !canonicalKey) return null;
+  const { exact } = compileMultipliersMap(multMap);
+  if (exact.has(canonicalKey)) {
+    return Object.freeze({
+      id: canonicalKey,
+      multiplier: exact.get(canonicalKey),
+      source: sourceLabel,
+      isCustom: sourceLabel === 'custom',
+      inherited: false,
+    });
+  }
+  const baseKey = stripModelVariantSuffix(canonicalKey);
+  if (baseKey && baseKey !== canonicalKey && exact.has(baseKey)) {
+    return Object.freeze({
+      id: baseKey,
+      multiplier: exact.get(baseKey),
+      source: sourceLabel,
+      isCustom: sourceLabel === 'custom',
+      inherited: true,
+    });
+  }
+  return null;
+}
+
+export function lookupDefaultQuotaMultiplier(modelName) {
+  const raw = String(modelName || '').trim();
+  if (!raw) return DEFAULT_QUOTA_MULTIPLIER_RESULT;
+  const canonicalKey = canonicalizeModelMultiplierKey(raw);
+  const exactOrBase = matchMultiplierFromMap(canonicalKey, BUILTIN_QUOTA_MULTIPLIERS, 'builtin');
+  if (exactOrBase) return exactOrBase;
+  for (const item of BUILTIN_QUOTA_MULTIPLIER_PATTERNS) {
+    if (item.pattern.test(raw)) {
+      return Object.freeze({
+        id: item.id,
+        multiplier: item.multiplier,
+        source: 'builtin',
+        isCustom: false,
+        inherited: canonicalKey !== item.id,
+      });
+    }
+  }
+  return DEFAULT_QUOTA_MULTIPLIER_RESULT;
+}
+
+export function lookupQuotaMultiplier(modelName, { quotaMultipliers = null } = {}) {
+  const raw = String(modelName || '').trim();
+  if (!raw) return DEFAULT_QUOTA_MULTIPLIER_RESULT;
+  const mKey = quotaMultipliers && typeof quotaMultipliers === 'object' ? quotaMultipliers : NO_MULT_SENTINEL;
+  let slot = multiplierMemo.get(mKey);
+  if (!slot) {
+    slot = new Map();
+    multiplierMemo.set(mKey, slot);
+  }
+  if (slot.has(raw)) return slot.get(raw);
+
+  const canonicalKey = canonicalizeModelMultiplierKey(raw);
+  let resolved = null;
+  if (mKey !== NO_MULT_SENTINEL) {
+    resolved = matchMultiplierFromMap(canonicalKey, quotaMultipliers, 'custom');
+  }
+  if (!resolved) {
+    const defaultRes = lookupDefaultQuotaMultiplier(raw);
+    if (mKey !== NO_MULT_SENTINEL && defaultRes.id && defaultRes.id !== 'default') {
+      const byDefaultFamily = matchMultiplierFromMap(defaultRes.id, quotaMultipliers, 'custom');
+      if (byDefaultFamily) {
+        resolved = Object.freeze({
+          ...byDefaultFamily,
+          inherited: canonicalKey !== byDefaultFamily.id,
+        });
+      }
+    }
+    if (!resolved) resolved = defaultRes;
+  }
+  if (slot.size >= MAX_MEMO_MODELS_PER_PAIR) slot.clear();
+  slot.set(raw, resolved);
+  return resolved;
 }

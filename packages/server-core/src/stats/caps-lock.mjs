@@ -203,7 +203,7 @@ export async function loadSettings(db, envDefaults = {}, { includePricing = true
   const rows = await db.all(
     includePricing
       ? 'SELECT key, value FROM settings'
-      : "SELECT key, value FROM settings WHERE key NOT IN ('pricingCache', 'customPricing')",
+      : "SELECT key, value FROM settings WHERE key NOT IN ('pricingCache', 'customPricing', 'quotaMultipliers')",
   );
   const merged = { ...DEFAULT_SETTINGS, ...envDefaults };
   for (const row of rows || []) {

@@ -1,6 +1,6 @@
 {
   "name": "@agy-family/core",
-  "version": "0.7.21",
+  "version": "0.7.22",
   "type": "module",
   "description": "Zero-dependency read-only Antigravity Desktop & CLI usage parser, privacy-safe hourly bucket aggregator, and invite URI helpers.",
   "main": "src/index.mjs",
