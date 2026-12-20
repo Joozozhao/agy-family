@@ -1731,14 +1731,13 @@ export const STYLES_BASE = `  :root {
   html[data-clean-mode="on"][data-cm-footer="hide"] [data-cm="footer"] { display: none; }
 
   /* Hide small helper descriptions / captions & secondary table details in Clean Mode
-     while preserving online status (.member-sub), inline master account (#kpiMasterAcct), and over-quota alerts (#myStatusBanner, #reconcileBanner) */
+     while preserving online status (.member-sub), inline master account (#kpiMasterAcct), reported share cost (td.col-share .sub-cell), and over-quota alerts (#myStatusBanner, #reconcileBanner) */
   html[data-clean-mode="on"] .kpi-sub,
   html[data-clean-mode="on"] .panel-caption,
   html[data-clean-mode="on"] .ribbon-head-note,
   html[data-clean-mode="on"] .member-dev-row,
   html[data-clean-mode="on"] th.col-tok,
   html[data-clean-mode="on"] td.col-tok,
-  html[data-clean-mode="on"] td.col-share .sub-cell,
   html[data-clean-mode="on"] .model-meta,
   html[data-clean-mode="on"] .foot > span:first-child {
     display: none !important;

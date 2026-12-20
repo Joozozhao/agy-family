@@ -8658,10 +8658,11 @@ test('clean mode and standalone privacy tab: dock toggle, module config, hidden 
   assert.doesNotMatch(privacyPane, /id="setCmKpiTotal"[^>]*checked/, 'kpiTotal should default to hidden in clean mode');
   assert.doesNotMatch(privacyPane, /id="setCmKpiQuota"[^>]*checked/, 'kpiQuota should default to hidden in clean mode');
 
-  // 3) Clean mode CSS hides small helper descriptions, Tokens/steps column, share ref cost, and device row
-  //    while keeping online status (.member-sub), inline master account (#kpiMasterAcct), and over-quota alerts (#myStatusBanner, #reconcileBanner) visible
+  // 3) Clean mode CSS hides small helper descriptions, Tokens/steps column, and device row
+  //    while keeping online status (.member-sub), inline master account (#kpiMasterAcct), reported share cost (td.col-share .sub-cell), and over-quota alerts (#myStatusBanner, #reconcileBanner) visible
   assert.match(html, /id="kpiMasterTitle"[\s\S]*id="kpiMasterAcct"/, 'master account should render inline after #kpiMasterTitle');
-  assert.match(html, /html\[data-clean-mode="on"\]\s+\.kpi-sub[\s\S]*\.panel-caption[\s\S]*\.member-dev-row[\s\S]*th\.col-tok[\s\S]*td\.col-tok[\s\S]*td\.col-share\s+\.sub-cell[\s\S]*display:\s*none\s*!important;/);
+  assert.match(html, /html\[data-clean-mode="on"\]\s+\.kpi-sub[\s\S]*\.panel-caption[\s\S]*\.member-dev-row[\s\S]*th\.col-tok[\s\S]*td\.col-tok[\s\S]*display:\s*none\s*!important;/);
+  assert.doesNotMatch(html, /html\[data-clean-mode="on"\]\s+td\.col-share\s+\.sub-cell/, 'clean mode should keep reported share cost visible');
   assert.doesNotMatch(html, /html\[data-clean-mode="on"\]\s+\.member-sub/, 'clean mode should keep .member-sub (online status + account email) visible');
   assert.doesNotMatch(html, /data-cm-banners="hide"\]\s+#myStatusBanner/, 'clean mode should keep #myStatusBanner (personal over-quota alert) visible');
   assert.doesNotMatch(html, /data-cm-banners="hide"\]\s+#reconcileBanner/, 'clean mode should keep #reconcileBanner (master quota alert) visible');
