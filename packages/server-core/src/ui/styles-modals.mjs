@@ -887,12 +887,18 @@ export const STYLES_MODALS = `  /* Expanded Row 3-Col Sub-Pane */
     word-break: break-all;
   }
 
-  /* Right Column: Stacked Activity Chart + Model Mix */
+  /* Right Column: KPI Pair + Compact Activity Chart + Model Mix */
   .telemetry-col {
     display: grid;
-    grid-template-rows: 0.95fr 1.05fr;
+    grid-template-rows: auto auto minmax(0, 1fr);
     gap: 10px;
     min-height: 0;
+  }
+  .telemetry-kpi-row {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    min-width: 0;
   }
   .panel-body {
     flex: 1;
@@ -903,8 +909,8 @@ export const STYLES_MODALS = `  /* Expanded Row 3-Col Sub-Pane */
     justify-content: space-between;
     overflow: auto;
   }
-  .svg-wrap { position: relative; width: 100%; flex: 1; display: flex; align-items: center; justify-content: center; min-height: 120px; }
-  .svg-chart { width: 100%; height: auto; max-height: 175px; aspect-ratio: 560 / 150; display: block; overflow: visible; }
+  .svg-wrap { position: relative; width: 100%; flex: 1; display: flex; align-items: center; justify-content: center; min-height: 92px; }
+  .svg-chart { width: 100%; height: auto; max-height: 122px; aspect-ratio: 560 / 150; display: block; overflow: visible; }
   .h-bar-rect { transition: fill-opacity 0.12s ease; }
   .h-bar-g:hover .h-bar-rect { fill-opacity: 1; }
   .chart-tip {
@@ -2545,12 +2551,12 @@ export const STYLES_MODALS = `  /* Expanded Row 3-Col Sub-Pane */
     .shell { flex: none; height: auto; min-height: auto; overflow: visible; padding: 12px 14px 20px; }
     .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .workspace-grid { flex: none; grid-template-columns: minmax(0, 1fr); min-height: auto; }
-    .telemetry-col { grid-template-rows: auto auto; min-height: auto; }
+    .telemetry-col { grid-template-rows: auto auto auto; min-height: auto; }
     .panel-card { min-height: auto; max-width: 100%; overflow: hidden; }
     .panel-body { overflow: visible; min-height: auto; }
     .table-wrap { flex: none; overflow-x: auto; -webkit-overflow-scrolling: touch; max-width: 100%; }
-    .svg-wrap { min-height: 150px; }
-    .svg-chart { max-height: 200px; }
+    .svg-wrap { min-height: 112px; }
+    .svg-chart { max-height: 150px; }
     .detail-grid { grid-template-columns: minmax(0, 1fr); }
     .settings-modal { flex-direction: column; height: 90vh; height: 90dvh; max-height: 90dvh; }
     .settings-modal.is-locked { height: auto; max-height: 90vh; max-height: 90dvh; }

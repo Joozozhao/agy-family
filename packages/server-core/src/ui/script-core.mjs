@@ -426,8 +426,8 @@ function applyCleanMode() {
   root.dataset.cmModels = cfg.models ? 'show' : 'hide';
   root.dataset.cmBanners = cfg.banners ? 'show' : 'hide';
   root.dataset.cmFooter = cfg.footer ? 'show' : 'hide';
-  const anyKpi = cfg.kpiMaster || cfg.kpiTotal || cfg.kpiQuota || cfg.kpiCache;
-  const anyTelemetry = cfg.chart || cfg.models;
+  const anyKpi = cfg.kpiMaster || cfg.kpiTotal;
+  const anyTelemetry = cfg.kpiQuota || cfg.kpiCache || cfg.chart || cfg.models;
   root.dataset.cmAnyKpi = anyKpi ? 'show' : 'hide';
   root.dataset.cmAnyTelemetry = anyTelemetry ? 'show' : 'hide';
   const btn = document.getElementById('cleanModeBtn');

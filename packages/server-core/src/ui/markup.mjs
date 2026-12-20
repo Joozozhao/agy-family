@@ -94,7 +94,7 @@ export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER
   <div class="callout" role="status" id="coverageBanner"></div>
   <div class="callout" role="status" id="myStatusBanner"></div>
 
-  <!-- Row 1: 4 Crisp Cursor Metric Cards -->
+  <!-- Row 1: Aligned 2-Column Top Strip (Master Quota matches Left Panel · Family Usage matches Right Column) -->
   <section class="kpi-grid">
     <button type="button" class="kpi-card clickable" id="masterQuotaBtn" data-cm="kpiMaster">
       <div class="kpi-head">
@@ -120,26 +120,6 @@ export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER
         <span class="delta-badge mono" id="heroDeltaBadge" style="display:none"></span>
       </div>
       <div class="kpi-sub mono" id="heroCapContext"></div>
-    </div>
-
-    <div class="kpi-card" data-cm="kpiQuota">
-      <div class="kpi-head">
-        <span data-i18n="kpiQuota">配额状态</span>
-        <span class="mono" id="kpiSeatsBadge">0 / 6</span>
-      </div>
-      <div class="kpi-val-row" id="kpiQuotaMain"></div>
-      <div class="kpi-sub" id="kpiQuotaSub"></div>
-    </div>
-
-    <div class="kpi-card" data-cm="kpiCache">
-      <div class="kpi-head">
-        <span data-i18n="kpiCache">缓存命中与端侧</span>
-        <span class="mono" id="kpiClientSplit"></span>
-      </div>
-      <div class="kpi-val-row">
-        <div class="kpi-val" id="kpiCacheVal">—</div>
-      </div>
-      <div class="kpi-sub mono" id="kpiCacheSub"></div>
     </div>
   </section>
 
@@ -175,6 +155,28 @@ export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER
     </div>
 
     <div class="telemetry-col">
+      <div class="telemetry-kpi-row">
+        <div class="kpi-card" data-cm="kpiQuota">
+          <div class="kpi-head">
+            <span data-i18n="kpiQuota">配额状态</span>
+            <span class="mono" id="kpiSeatsBadge">0 / 6</span>
+          </div>
+          <div class="kpi-val-row" id="kpiQuotaMain"></div>
+          <div class="kpi-sub" id="kpiQuotaSub"></div>
+        </div>
+
+        <div class="kpi-card" data-cm="kpiCache">
+          <div class="kpi-head">
+            <span data-i18n="kpiCache">缓存命中与端侧</span>
+            <span class="mono" id="kpiClientSplit"></span>
+          </div>
+          <div class="kpi-val-row">
+            <div class="kpi-val" id="kpiCacheVal">—</div>
+          </div>
+          <div class="kpi-sub mono" id="kpiCacheSub"></div>
+        </div>
+      </div>
+
       <div class="panel-card" data-cm="chart">
         <div class="panel-load-line" aria-hidden="true"></div>
         <div class="panel-head">

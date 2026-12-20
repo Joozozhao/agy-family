@@ -1719,9 +1719,20 @@ export const STYLES_BASE = `  :root {
   html[data-clean-mode="on"][data-cm-ribbon="hide"] #ribbonStrip { display: none; }
   html[data-clean-mode="on"][data-cm-chart="hide"] [data-cm="chart"] { display: none; }
   html[data-clean-mode="on"][data-cm-models="hide"] [data-cm="models"] { display: none; }
+  html[data-clean-mode="on"][data-cm-kpi-quota="hide"][data-cm-kpi-cache="hide"] .telemetry-kpi-row { display: none; }
+  html[data-clean-mode="on"][data-cm-kpi-quota="hide"] .telemetry-kpi-row,
+  html[data-clean-mode="on"][data-cm-kpi-cache="hide"] .telemetry-kpi-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
   html[data-clean-mode="on"][data-cm-chart="hide"][data-cm-models="show"] .telemetry-col,
   html[data-clean-mode="on"][data-cm-chart="show"][data-cm-models="hide"] .telemetry-col {
     grid-template-rows: minmax(0, 1fr);
+  }
+  html[data-clean-mode="on"][data-cm-chart="hide"][data-cm-models="show"][data-cm-kpi-quota="show"] .telemetry-col,
+  html[data-clean-mode="on"][data-cm-chart="hide"][data-cm-models="show"][data-cm-kpi-cache="show"] .telemetry-col,
+  html[data-clean-mode="on"][data-cm-chart="show"][data-cm-models="hide"][data-cm-kpi-quota="show"] .telemetry-col,
+  html[data-clean-mode="on"][data-cm-chart="show"][data-cm-models="hide"][data-cm-kpi-cache="show"] .telemetry-col {
+    grid-template-rows: auto minmax(0, 1fr);
   }
   html[data-clean-mode="on"][data-cm-any-telemetry="hide"] .telemetry-col { display: none; }
   html[data-clean-mode="on"][data-cm-any-telemetry="hide"] .workspace-grid {
@@ -1822,10 +1833,10 @@ export const STYLES_BASE = `  :root {
     margin-left: auto;
   }
 
-  /* Row 1: 4 Crisp Cursor KPI Cards */
+  /* Row 1: Aligned 2-Column Top Strip matching .workspace-grid column ratio */
   .kpi-grid {
     display: grid;
-    grid-template-columns: 1.18fr 1.28fr 0.92fr 0.92fr;
+    grid-template-columns: minmax(0, 1.94fr) minmax(304px, 1fr);
     gap: 10px;
     flex-shrink: 0;
   }
