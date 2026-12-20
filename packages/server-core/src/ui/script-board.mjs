@@ -1882,7 +1882,12 @@ function renderBoard(d, opts) {
     const syncAge = fmtAgo(mq.observedAt || mq.updatedAt);
     if (k4Meta) {
       k4Meta.style.color = mq.stale ? 'var(--warn)' : 'var(--muted)';
-      k4Meta.innerHTML = '<span class="mq-tier-pill">' + esc(shortTier) + '</span> ' + esc(syncAge);
+      k4Meta.textContent = syncAge;
+    }
+    const k4Tier = document.getElementById('kpiMasterTier');
+    if (k4Tier) {
+      k4Tier.textContent = shortTier;
+      k4Tier.hidden = false;
     }
     const renderSlot = (key, winLbl, pct, resetMs, resetAt, weeklyExhausted = false) => {
       const info = quotaWindowInfo(mq, key);
@@ -2002,6 +2007,11 @@ function renderBoard(d, opts) {
     if (k4Acct) {
       k4Acct.textContent = '';
       k4Acct.hidden = true;
+    }
+    const k4Tier = document.getElementById('kpiMasterTier');
+    if (k4Tier) {
+      k4Tier.textContent = '';
+      k4Tier.hidden = true;
     }
     if (k4Meta) {
       k4Meta.style.color = 'var(--primary)';

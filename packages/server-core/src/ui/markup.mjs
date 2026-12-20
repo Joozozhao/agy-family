@@ -101,6 +101,7 @@ export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER
         <span class="kpi-head-main">
           <span id="kpiMasterTitle" data-i18n="kpiMaster">主号订阅额度</span>
           <span id="kpiMasterAcct" class="kpi-head-acct mono" hidden></span>
+          <span id="kpiMasterTier" class="mq-tier-pill" hidden></span>
         </span>
         <span id="kpiMasterMeta" class="mono" style="font-size:11px;color:var(--primary)" data-i18n="bindMasterLink">立即同步</span>
       </div>
