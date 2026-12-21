@@ -571,7 +571,16 @@ function reconcileQuotaBucket(candidates, { now, maxAgeMs, poolKey = '' }) {
       }
     }
 
-    return { pct: windowWinner.effPct, resetAt: windowWinner.rawReset, winner: windowWinner, outliers };
+    // Preserve monotonic low-water pct against rollback while letting a fresh
+    // verified same-window observation within minor backend jitter (<= 2%) refresh staleness.
+    const effectiveWinner =
+      newest.observedAt > windowWinner.observedAt &&
+      newest.verified &&
+      newest.effPct - windowWinner.effPct <= 2
+        ? { ...windowWinner, observedAt: newest.observedAt }
+        : windowWinner;
+
+    return { pct: windowWinner.effPct, resetAt: windowWinner.rawReset, winner: effectiveWinner, outliers };
   }
 
   const { kept: filtered, outliers } = filterOutlierCandidates(currentOrHistory(annotated), { now, poolKey });
