@@ -20,13 +20,16 @@ import { handleSyncRoute } from './routes/sync.mjs';
 import { checkLatestRelease } from './release-check.mjs';
 import { ensureSchemaVersioned, pruneStaleRecords } from './schema.mjs';
 import {
+  buildAdminQuotaHistory,
   buildBoardCsv,
   buildBoardPayload,
   buildMemberDetailPayload,
   checkOfflineMembersAndAlert,
+  computeInverseQuotaAllocation,
   evaluateQuotaProgress,
   getPeriodWindow,
   loadSettings,
+  recordWeeklyPoolSnapshots,
   resolveFamilyQuotas,
   syncServerPricingCache,
 } from './stats.mjs';
@@ -349,10 +352,13 @@ export function createApp({
 }
 
 export {
+  buildAdminQuotaHistory,
   checkOfflineMembersAndAlert,
+  computeInverseQuotaAllocation,
   evaluateQuotaProgress,
   getPeriodWindow,
   pruneStaleRecords,
+  recordWeeklyPoolSnapshots,
   resolveFamilyQuotas,
   syncServerPricingCache,
 };

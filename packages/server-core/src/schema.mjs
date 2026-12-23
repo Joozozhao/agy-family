@@ -22,7 +22,8 @@ export const MAX_FAMILY_MEMBERS = 6;
 // 2026-12-17.1 = weekly pool baseline for provisional allocation.
 // 2026-12-18.1 = member_devices.downgraded_at & retired_at, one-time device backfill, and composite query indexes.
 // 2026-12-20.1 = one-time Gemini pool watermark/solo calibration for built-in Carbon 3x quotaMultiplier (#50).
-export const SCHEMA_VERSION = '2026-12-20.1';
+// 2026-12-21.1 = weekly_pool_snapshots table for pre-reset per-pool usage snapshots & inverse rebalancing.
+export const SCHEMA_VERSION = '2026-12-21.1';
 export const SCHEMA_VERSION_SETTING_KEY = 'schema_version';
 export const QUOTA_REFRESH_KEY = 'master_quota_refresh';
 export const DEVICES_BACKFILLED_KEY = 'devices_backfilled_v1';
@@ -198,6 +199,25 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     covered_usd REAL,
     baseline_json TEXT
   )`,
+  `CREATE TABLE IF NOT EXISTS weekly_pool_snapshots (
+    pool TEXT NOT NULL,
+    cycle_reset_at INTEGER NOT NULL,
+    cycle_start_ms INTEGER NOT NULL,
+    plan_tier TEXT NOT NULL DEFAULT '',
+    remaining_pct REAL NOT NULL,
+    consumed_pct REAL NOT NULL,
+    attributed_consumed_pct REAL NOT NULL,
+    unattributed_pct REAL NOT NULL DEFAULT 0,
+    total_usd REAL NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    total_steps INTEGER NOT NULL DEFAULT 0,
+    member_shares_json TEXT NOT NULL,
+    observed_at INTEGER NOT NULL,
+    sealed_at INTEGER,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (pool, cycle_reset_at)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_weekly_pool_snapshots_pool_reset ON weekly_pool_snapshots (pool, cycle_reset_at DESC)`,
   `CREATE TABLE IF NOT EXISTS subscription_quotas (
     scope TEXT PRIMARY KEY,
     member_id TEXT,
@@ -530,6 +550,7 @@ export async function pruneStaleRecords(
     quotaSnapshotsTtlMs = 30 * DAY_MS,
     integrityEventsTtlMs = 90 * DAY_MS,
     usageBucketsTtlMs = 732 * DAY_MS,
+    weeklySnapshotsTtlMs = 180 * DAY_MS,
   } = {},
 ) {
   const stmts = [
@@ -541,6 +562,11 @@ export async function pruneStaleRecords(
     { sql: 'DELETE FROM quota_solo_samples WHERE detected_at < ?', params: [now - quotaSnapshotsTtlMs] },
     { sql: 'DELETE FROM integrity_events WHERE detected_at < ?', params: [now - integrityEventsTtlMs] },
     { sql: 'DELETE FROM usage_buckets WHERE bucket_hour_ms < ?', params: [now - usageBucketsTtlMs] },
+    {
+      sql: 'UPDATE weekly_pool_snapshots SET sealed_at = cycle_reset_at, updated_at = ? WHERE sealed_at IS NULL AND cycle_reset_at <= ?',
+      params: [now, now],
+    },
+    { sql: 'DELETE FROM weekly_pool_snapshots WHERE cycle_reset_at < ?', params: [now - weeklySnapshotsTtlMs] },
   ];
   if (typeof db.batch === 'function') {
     await db.batch(stmts);

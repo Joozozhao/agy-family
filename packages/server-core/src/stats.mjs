@@ -6,3 +6,4 @@ export * from './stats/quota-reconcile.mjs';
 export * from './stats/caps-lock.mjs';
 export * from './stats/board.mjs';
 export * from './stats/audit-diagnostics.mjs';
+export * from './weekly-snapshots.mjs';

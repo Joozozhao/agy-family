@@ -1364,6 +1364,9 @@ document.getElementById('langBtn').addEventListener('click', () => {
   localStorage.setItem('agf_lang', lang);
   applyI18n();
   fetchBoard();
+  if (typeof renderWeeklySnapshotsPanel === 'function' && hasAdminAuth()) {
+    renderWeeklySnapshotsPanel();
+  }
 });
 document.getElementById('themeBtn').addEventListener('click', () => {
   theme = theme === 'dark' ? 'light' : 'dark';

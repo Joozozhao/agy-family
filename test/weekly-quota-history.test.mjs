@@ -1,0 +1,642 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import vm from 'node:vm';
+import { createSqliteAdapter } from '../packages/server-node/src/db-sqlite.mjs';
+import {
+  computeInverseQuotaAllocation,
+  createApp,
+  pruneStaleRecords,
+} from '../packages/server-core/src/index.mjs';
+import { renderDashboardHtml, renderDashboardJs } from '../packages/server-core/src/ui.mjs';
+
+const HOUR_MS = 3_600_000;
+const DAY_MS = 24 * HOUR_MS;
+const WEEK_MS = 7 * DAY_MS;
+
+function sumValues(obj) {
+  return Math.round(Object.values(obj).reduce((s, v) => s + Number(v || 0), 0) * 10) / 10;
+}
+
+test('computeInverseQuotaAllocation: mean-reversion carryover with 5% floor, 0% preservation, and exact 100.0% sum', () => {
+  // 1. Standard 3-member pool: exact two-week parity (used + next = 60% for everyone)
+  const r1 = computeInverseQuotaAllocation([
+    { id: 'a', usedPct: 50 },
+    { id: 'b', usedPct: 20 },
+    { id: 'c', usedPct: 10 },
+  ]);
+  assert.deepEqual(r1, { a: 10, b: 40, c: 50 });
+  assert.equal(sumValues(r1), 100);
+
+  // 2. 5-member group with one heavy user hitting the 5% floor
+  const r2 = computeInverseQuotaAllocation([
+    { id: 'joozo', usedPct: 36 },
+    { id: 'sakura', usedPct: 4 },
+    { id: 'yao', usedPct: 20 },
+    { id: 'fang', usedPct: 15 },
+    { id: 'claire', usedPct: 5 },
+  ]);
+  assert.equal(r2.joozo, 5);
+  assert.equal(sumValues(r2), 100);
+  assert.ok(r2.joozo < r2.yao && r2.yao < r2.fang && r2.fang < r2.claire && r2.claire < r2.sakura);
+  assert.deepEqual(r2, { joozo: 5, sakura: 30.8, yao: 14.7, fang: 19.7, claire: 29.8 });
+
+  // 3. Extreme heavy user hitting 5% floor preserves exact parity for remaining members (15+40 = 0+55 = 55)
+  const r3 = computeInverseQuotaAllocation([
+    { id: 'a', usedPct: 75 },
+    { id: 'b', usedPct: 15 },
+    { id: 'c', usedPct: 0 },
+  ]);
+  assert.deepEqual(r3, { a: 5, b: 40, c: 55 });
+  assert.equal(sumValues(r3), 100);
+
+  // 4. Multiple heavy users hitting 5% floor simultaneously
+  const r4 = computeInverseQuotaAllocation([
+    { id: 'a', usedPct: 50 },
+    { id: 'b', usedPct: 45 },
+    { id: 'c', usedPct: 0 },
+    { id: 'd', usedPct: 0 },
+  ]);
+  assert.deepEqual(r4, { a: 5, b: 5, c: 45, d: 45 });
+  assert.equal(sumValues(r4), 100);
+
+  // 5. Light week (pool only used 6% total) makes only a gentle 4% adjustment
+  const r5 = computeInverseQuotaAllocation([
+    { id: 'a', usedPct: 6 },
+    { id: 'b', usedPct: 0 },
+    { id: 'c', usedPct: 0 },
+  ]);
+  assert.equal(sumValues(r5), 100);
+  assert.equal(r5.a, 29.3);
+  assert.ok(r5.b >= 35.3 && r5.c >= 35.3);
+
+  // 6. Explicitly 0% web-only members stay 0% and do not receive redistributed share
+  const r6 = computeInverseQuotaAllocation([
+    { id: 'a', usedPct: 60, excludedZero: false },
+    { id: 'b', usedPct: 20, excludedZero: false },
+    { id: 'web', usedPct: 0, excludedZero: true },
+  ]);
+  assert.deepEqual(r6, { a: 30, b: 70, web: 0 });
+  assert.equal(sumValues(r6), 100);
+
+  // 7. Single participating member + web-only 0% member -> 100% / 0%
+  const r7 = computeInverseQuotaAllocation([
+    { id: 'solo', usedPct: 40, excludedZero: false },
+    { id: 'web', usedPct: 0, excludedZero: true },
+  ]);
+  assert.deepEqual(r7, { solo: 100, web: 0 });
+
+  // 8. All-zero usage produces exact equal split
+  const r8 = computeInverseQuotaAllocation([
+    { id: 'a', usedPct: 0 },
+    { id: 'b', usedPct: 0 },
+    { id: 'c', usedPct: 0 },
+  ]);
+  assert.deepEqual(r8, { a: 33.4, b: 33.3, c: 33.3 });
+  assert.equal(sumValues(r8), 100);
+});
+
+test('weekly_pool_snapshots: records pre-reset dual-pool usage, seals on reset/jitter, reconciles late Sunday backfill, and saves via batch quotas API', async (t) => {
+  const db = createSqliteAdapter(':memory:');
+  t.after(() => db.close());
+
+  const reset1 = Date.UTC(2026, 11, 21, 0, 0, 0); // Monday 00:00 UTC
+  let now = reset1 - 6 * HOUR_MS; // Sunday 18:00 UTC (6 hours before reset)
+  const base = 'https://weekly-hist.example.test';
+  const app = createApp({
+    db,
+    adminKey: 'hist-admin',
+    publicBaseUrl: base,
+    nowFn: () => now,
+    fetchFn: async () => {
+      throw new Error('Unexpected network request');
+    },
+  });
+
+  const api = async (path, { method = 'GET', body, token, expectStatus = 200 } = {}) => {
+    const res = await app(
+      new Request(`${base}${path}`, {
+        method,
+        headers: {
+          ...(token ? { Authorization: `Bearer ${token}` } : { 'X-Admin-Key': 'hist-admin' }),
+          ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      }),
+    );
+    const data = await res.json();
+    assert.equal(res.status, expectStatus, `${method} ${path}: ${JSON.stringify(data)}`);
+    return data;
+  };
+
+  // Create 4 active members: Alice (manager), Bob, Carol, and WebOnly (0%)
+  const alice = await api('/api/admin/members', {
+    method: 'POST',
+    body: { name: 'Alice', role: 'manager', quotaPct: 33.4 },
+    expectStatus: 201,
+  });
+  const bob = await api('/api/admin/members', {
+    method: 'POST',
+    body: { name: 'Bob', quotaPct: 33.3 },
+    expectStatus: 201,
+  });
+  const carol = await api('/api/admin/members', {
+    method: 'POST',
+    body: { name: 'Carol', quotaPct: 33.3 },
+    expectStatus: 201,
+  });
+  const webOnly = await api('/api/admin/members', {
+    method: 'POST',
+    body: { name: 'WebOnly', quotaPct: 0 },
+    expectStatus: 201,
+  });
+
+  const syncMember = (member, buckets, subQuota = null, syncedAt = now) =>
+    api('/api/sync', {
+      method: 'POST',
+      token: member.token,
+      body: {
+        deviceId: `dev_${member.member.id}`,
+        client: { kind: 'cli', version: '0.7.22', platform: 'darwin' },
+        syncedAt,
+        usageThroughAt: syncedAt,
+        lookbackDays: 14,
+        odometer: { dbFiles: 5, allTimeSteps: 100, allTimeTokens: 50_000_000 },
+        buckets,
+        ...(subQuota ? { subscriptionQuota: subQuota } : {}),
+      },
+    });
+
+  const sunHour = Math.floor(now / HOUR_MS) * HOUR_MS;
+  // Week 1 usage:
+  // - Gemini: Alice heavy (600k), Bob light (100k), Carol will backfill Sunday 300k AFTER reset!
+  // - Claude: Alice light (100k), Bob heavy (700k), Carol medium (200k)
+  await syncMember(alice, [
+    { hourMs: sunHour, source: 'cli', model: 'Gemini 4 Hydrogen', inputTokens: 600_000, outputTokens: 0, steps: 20 },
+    { hourMs: sunHour, source: 'cli', model: 'Claude Sonnet 4.6', inputTokens: 100_000, outputTokens: 0, steps: 5 },
+  ], {
+    planTier: 'Google AI Ultra',
+    observedAt: now,
+    geminiWeeklyPct: 20, // 80% consumed
+    geminiWeeklyResetAt: reset1,
+    thirdPartyWeeklyPct: 30, // 70% consumed
+    thirdPartyWeeklyResetAt: reset1,
+  });
+  await syncMember(bob, [
+    { hourMs: sunHour, source: 'cli', model: 'Gemini 4 Hydrogen', inputTokens: 100_000, outputTokens: 0, steps: 5 },
+    { hourMs: sunHour, source: 'cli', model: 'Claude Sonnet 4.6', inputTokens: 700_000, outputTokens: 0, steps: 25 },
+  ]);
+  await syncMember(carol, [
+    { hourMs: sunHour, source: 'cli', model: 'Claude Sonnet 4.6', inputTokens: 200_000, outputTokens: 0, steps: 8 },
+  ]);
+
+  // Verify pre-reset snapshots were recorded (unsealed) for both pools
+  const preSnaps = await db.all('SELECT * FROM weekly_pool_snapshots ORDER BY pool ASC');
+  assert.equal(preSnaps.length, 2);
+  assert.equal(preSnaps[0].pool, 'gemini');
+  assert.equal(preSnaps[0].sealed_at, null);
+  assert.equal(preSnaps[0].consumed_pct, 80);
+  assert.equal(preSnaps[1].pool, 'thirdParty');
+  assert.equal(preSnaps[1].sealed_at, null);
+  assert.equal(preSnaps[1].consumed_pct, 70);
+
+  // Upstream resetAt jitter (+4 min) within the same week updates in place without creating duplicate rows
+  now += 5 * 60_000;
+  await syncMember(alice, [], {
+    planTier: 'Google AI Ultra',
+    observedAt: now,
+    geminiWeeklyPct: 20,
+    geminiWeeklyResetAt: reset1 + 4 * 60_000,
+    thirdPartyWeeklyPct: 30,
+    thirdPartyWeeklyResetAt: reset1 + 4 * 60_000,
+  });
+  const snapsAfterJitter = await db.all('SELECT * FROM weekly_pool_snapshots ORDER BY pool ASC');
+  assert.equal(snapsAfterJitter.length, 2, 'resetAt jitter within +/-10m must not create duplicate snapshot rows');
+
+  // Advance clock into Week 2 (Monday 09:00 UTC, 9 hours AFTER reset1)
+  now = reset1 + 9 * HOUR_MS;
+  const monHour = Math.floor(now / HOUR_MS) * HOUR_MS;
+  // Master reports Week 2 reset (100% remaining, next reset = reset1 + WEEK_MS)
+  await syncMember(alice, [], {
+    planTier: 'Google AI Ultra',
+    observedAt: now,
+    geminiWeeklyPct: 100,
+    geminiWeeklyResetAt: reset1 + WEEK_MS,
+    thirdPartyWeeklyPct: 100,
+    thirdPartyWeeklyResetAt: reset1 + WEEK_MS,
+  });
+
+  // Verify Week 1 snapshots are sealed with Week 1's pre-reset consumed_pct intact!
+  const sealedSnaps = await db.all(
+    'SELECT * FROM weekly_pool_snapshots WHERE cycle_reset_at = ? ORDER BY pool ASC',
+    [reset1],
+  );
+  assert.equal(sealedSnaps.length, 2);
+  assert.ok(sealedSnaps[0].sealed_at != null, 'Week 1 gemini snapshot must be sealed after reset');
+  assert.equal(sealedSnaps[0].consumed_pct, 80, 'Week 1 gemini consumed_pct must remain 80% after Week 2 reset');
+  assert.ok(sealedSnaps[1].sealed_at != null, 'Week 1 thirdParty snapshot must be sealed after reset');
+  assert.equal(sealedSnaps[1].consumed_pct, 70, 'Week 1 thirdParty consumed_pct must remain 70% after Week 2 reset');
+
+  // Carol opens her laptop on Monday 09:00 and backfills her pre-reset Sunday Gemini usage (300k)
+  // PLUS new post-reset Monday Gemini usage (500k) — Monday usage must NOT leak into Week 1!
+  await syncMember(carol, [
+    { hourMs: sunHour, source: 'cli', model: 'Gemini 4 Hydrogen', inputTokens: 300_000, outputTokens: 0, steps: 12 },
+    { hourMs: monHour, source: 'cli', model: 'Gemini 4 Hydrogen', inputTokens: 500_000, outputTokens: 0, steps: 15 },
+  ]);
+
+  // Fetch GET /api/admin/overview and inspect quotaHistory
+  const overview = await api('/api/admin/overview');
+  const qh = overview.quotaHistory;
+  assert.ok(qh, 'overview must include quotaHistory');
+  assert.equal(qh.defaultPeriod, 'previous');
+  assert.equal(qh.periods.previous.available, true);
+  assert.equal(qh.periods.previous.kind, 'snapshot');
+
+  // Check Gemini pool Week 1 reconciliation: Alice 600k (60%), Bob 100k (10%), Carol 300k (30%) of 80% consumed
+  // -> poolUsedPct: Alice 48%, Bob 8%, Carol 24% (Carol's 500k Monday bucket excluded!)
+  const prevGem = qh.periods.previous.pools.gemini;
+  assert.equal(prevGem.available, true);
+  assert.equal(prevGem.kind, 'snapshot');
+  assert.equal(prevGem.byMember[alice.member.id].poolUsedPct, 48);
+  assert.equal(prevGem.byMember[bob.member.id].poolUsedPct, 8);
+  assert.equal(prevGem.byMember[carol.member.id].poolUsedPct, 24);
+  assert.equal(prevGem.byMember[webOnly.member.id].poolUsedPct, 0);
+
+  // Suggested inverse quotas for Gemini: avg = 80/3 = 26.67%
+  // Alice: 33.33 + (26.67 - 48) = 12.0%, Bob: 33.33 + (26.67 - 8) = 52.0%, Carol: 33.33 + (26.67 - 24) = 36.0%, WebOnly: 0%
+  assert.equal(prevGem.suggestedQuotas[alice.member.id], 12);
+  assert.equal(prevGem.suggestedQuotas[bob.member.id], 52);
+  assert.equal(prevGem.suggestedQuotas[carol.member.id], 36);
+  assert.equal(prevGem.suggestedQuotas[webOnly.member.id], 0);
+  assert.equal(sumValues(prevGem.suggestedQuotas), 100);
+
+  // Check Claude pool Week 1: Alice 100k (10% -> 7%), Bob 700k (70% -> 49%), Carol 200k (20% -> 14%) of 70% consumed
+  // -> avg = 23.33%; Alice: 33.33 + 16.33 = 49.7%, Bob: 33.33 - 25.67 = 7.7%, Carol: 33.33 + 9.33 = 42.7%
+  const prev3p = qh.periods.previous.pools.thirdParty;
+  assert.equal(prev3p.available, true);
+  assert.equal(prev3p.byMember[alice.member.id].poolUsedPct, 7);
+  assert.equal(prev3p.byMember[bob.member.id].poolUsedPct, 49);
+  assert.equal(prev3p.byMember[carol.member.id].poolUsedPct, 14);
+  assert.equal(prev3p.suggestedQuotas[webOnly.member.id], 0);
+  assert.equal(sumValues(prev3p.suggestedQuotas), 100);
+  assert.ok(prev3p.suggestedQuotas[bob.member.id] < prev3p.suggestedQuotas[carol.member.id]);
+  assert.ok(prev3p.suggestedQuotas[carol.member.id] < prev3p.suggestedQuotas[alice.member.id]);
+
+  // Combined total suggested quotas also sum to exact 100% and keep WebOnly at 0%
+  const prevTot = qh.periods.previous.total;
+  assert.equal(prevTot.available, true);
+  assert.equal(prevTot.suggestedQuotas[webOnly.member.id], 0);
+  assert.equal(sumValues(prevTot.suggestedQuotas), 100);
+
+  // Apply all 3 scopes simultaneously via PUT /api/admin/members/quotas (simulating one-click Save All)
+  const activeMembers = [alice.member, bob.member, carol.member, webOnly.member];
+  const saveRes = await api('/api/admin/members/quotas', {
+    method: 'PUT',
+    body: {
+      items: activeMembers.map((m) => ({
+        id: m.id,
+        quotaPct: prevTot.suggestedQuotas[m.id],
+        quotaPctGemini: prevGem.suggestedQuotas[m.id],
+        quotaPct3p: prev3p.suggestedQuotas[m.id],
+      })),
+    },
+  });
+  assert.equal(saveRes.ok, true);
+  assert.deepEqual(saveRes.pinnedSums, { total: 100, gemini: 100, thirdParty: 100 });
+
+  // Prune seals expired unsealed rows and cleans >180d ancient rows while preserving recent sealed rows
+  await db.run(
+    `INSERT INTO weekly_pool_snapshots (
+       pool, cycle_reset_at, cycle_start_ms, plan_tier, remaining_pct, consumed_pct,
+       attributed_consumed_pct, unattributed_pct, total_usd, total_tokens, total_steps,
+       member_shares_json, observed_at, sealed_at, updated_at
+     ) VALUES ('gemini', ?, ?, '', 50, 50, 50, 0, 10, 1000, 1, '[]', ?, NULL, ?)`,
+    [now - 200 * DAY_MS, now - 207 * DAY_MS, now - 200 * DAY_MS, now - 200 * DAY_MS],
+  );
+  await pruneStaleRecords(db, { now });
+  const remainingSnaps = await db.all('SELECT cycle_reset_at FROM weekly_pool_snapshots');
+  assert.ok(remainingSnaps.every((r) => r.cycle_reset_at > now - 180 * DAY_MS));
+  assert.ok(remainingSnaps.some((r) => r.cycle_reset_at === reset1));
+});
+
+test('weekly_pool_snapshots: Day-1 upgrade fallback derives previous week shares from historical usage_buckets when no snapshot exists yet', async (t) => {
+  const db = createSqliteAdapter(':memory:');
+  t.after(() => db.close());
+
+  const monNow = Date.UTC(2026, 11, 21, 10, 0, 0); // Monday 10:00 UTC
+  const app = createApp({
+    db,
+    adminKey: 'day1-key',
+    publicBaseUrl: 'https://day1.example.test',
+    nowFn: () => monNow,
+  });
+  const api = async (path, { method = 'GET', body, token, expectStatus = 200 } = {}) => {
+    const res = await app(
+      new Request(`https://day1.example.test${path}`, {
+        method,
+        headers: {
+          ...(token ? { Authorization: `Bearer ${token}` } : { 'X-Admin-Key': 'day1-key' }),
+          ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      }),
+    );
+    const data = await res.json();
+    assert.equal(res.status, expectStatus, `${method} ${path}: ${JSON.stringify(data)}`);
+    return data;
+  };
+
+  const a = await api('/api/admin/members', { method: 'POST', body: { name: 'A', role: 'manager' }, expectStatus: 201 });
+  const b = await api('/api/admin/members', { method: 'POST', body: { name: 'B' }, expectStatus: 201 });
+
+  // Insert last week's usage buckets (4 days ago, strictly before local Monday 00:00)
+  const lastThuHour = Math.floor((monNow - 4 * DAY_MS) / HOUR_MS) * HOUR_MS;
+  await api('/api/sync', {
+    method: 'POST',
+    token: a.token,
+    body: {
+      deviceId: 'dev_a',
+      buckets: [{ hourMs: lastThuHour, source: 'cli', model: 'Gemini 4 Hydrogen', inputTokens: 800_000, steps: 10 }],
+    },
+  });
+  await api('/api/sync', {
+    method: 'POST',
+    token: b.token,
+    body: {
+      deviceId: 'dev_b',
+      buckets: [{ hourMs: lastThuHour, source: 'cli', model: 'Gemini 4 Hydrogen', inputTokens: 200_000, steps: 5 }],
+    },
+  });
+
+  const ov = await api('/api/admin/overview');
+  assert.equal(ov.quotaHistory.defaultPeriod, 'previous');
+  assert.equal(ov.quotaHistory.periods.previous.available, true);
+  assert.equal(ov.quotaHistory.periods.previous.kind, 'buckets_7d');
+  const sug = ov.quotaHistory.periods.previous.pools.gemini.suggestedQuotas;
+  assert.equal(sumValues(sug), 100);
+  assert.equal(sug[a.member.id], 20);
+  assert.equal(sug[b.member.id], 80);
+});
+
+test('dashboard HTML/JS bundle includes historyBatchQuotaBtn, compiles cleanly, and runs serialized computeInverseQuotaAllocation identically', () => {
+  const html = renderDashboardHtml({ boardTitle: 'Weekly History UI Test' });
+  const js = renderDashboardJs();
+
+  assert.ok(html.includes('historyBatchQuotaBtn'));
+  assert.ok(html.includes('根据历史使用分配比例'));
+  assert.ok(html.includes('equalBatchQuotaBtn'));
+  assert.ok(html.includes('data-hist-period'));
+  assert.ok(html.includes('quota-batch-hist-tag'));
+  assert.ok(html.includes('data-tab="snapshots"'));
+  assert.ok(html.includes('id="pane-snapshots"'));
+  assert.ok(html.includes('历史用量快照'));
+  assert.ok(html.includes('renderWeeklySnapshotsPanel'));
+  assert.ok(html.includes('data-snap-apply'));
+  assert.ok(html.includes('jumpSnapshotsTabBtn'));
+  assert.ok(html.includes('ver-cur-from'));
+  assert.ok(html.includes('ver-up-arr'));
+  assert.match(html, /@media\s*\(max-width:\s*640px\)[\s\S]*?\.brand-cluster\s*\{[^}]*flex-wrap:\s*wrap/);
+  assert.match(html, /@media\s*\(max-width:\s*640px\)[\s\S]*?\.range-trigger\s*\{[^}]*justify-content:\s*flex-start/);
+  assert.match(html, /@media\s*\(max-width:\s*640px\)[\s\S]*?\.mq-row\s*\{\s*grid-template-columns:\s*64px\s+minmax\(0,\s*1fr\)\s+minmax\(0,\s*1fr\)/);
+
+  for (const m of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) {
+    new vm.Script(m[1]);
+  }
+  new vm.Script(js);
+
+  // Extract and execute the serialized computeInverseQuotaAllocation directly from the browser bundle
+  const fnMatch = js.match(/const computeInverseQuotaAllocation = (function computeInverseQuotaAllocation[\s\S]*?\n\});/);
+  assert.ok(fnMatch, 'Serialized computeInverseQuotaAllocation must be present in dashboard JS bundle');
+  const browserFn = vm.runInNewContext(`(${fnMatch[1]})`);
+  const sample = [
+    { id: 'u1', usedPct: 55, excludedZero: false },
+    { id: 'u2', usedPct: 15, excludedZero: false },
+    { id: 'u3', usedPct: 10, excludedZero: false },
+    { id: 'u4', usedPct: 0, excludedZero: true },
+  ];
+  assert.deepEqual({ ...browserFn(sample, 5) }, computeInverseQuotaAllocation(sample, 5));
+});
+
+test('weekly_pool_snapshots: early full reset (100% with null resetAt) seals active pre-reset snapshot', async (t) => {
+  const db = createSqliteAdapter(':memory:');
+  t.after(() => db.close());
+
+  const reset1 = Date.UTC(2026, 11, 21, 0, 0, 0);
+  let now = reset1 - 12 * HOUR_MS;
+  const app = createApp({
+    db,
+    adminKey: 'early-key',
+    publicBaseUrl: 'https://early.example.test',
+    nowFn: () => now,
+  });
+  const api = async (path, { method = 'GET', body, token, expectStatus = 200 } = {}) => {
+    const res = await app(
+      new Request(`https://early.example.test${path}`, {
+        method,
+        headers: {
+          ...(token ? { Authorization: `Bearer ${token}` } : { 'X-Admin-Key': 'early-key' }),
+          ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      }),
+    );
+    const data = await res.json();
+    assert.equal(res.status, expectStatus, `${method} ${path}: ${JSON.stringify(data)}`);
+    return data;
+  };
+
+  const a = await api('/api/admin/members', { method: 'POST', body: { name: 'A', role: 'manager' }, expectStatus: 201 });
+  const b = await api('/api/admin/members', { method: 'POST', body: { name: 'B' }, expectStatus: 201 });
+  const h = Math.floor(now / HOUR_MS) * HOUR_MS;
+
+  await api('/api/sync', {
+    method: 'POST',
+    token: a.token,
+    body: {
+      deviceId: 'dev_a',
+      syncedAt: now,
+      usageThroughAt: now,
+      lookbackDays: 14,
+      odometer: { dbFiles: 1, allTimeSteps: 10, allTimeTokens: 1_000_000 },
+      buckets: [{ hourMs: h, source: 'cli', model: 'Gemini 4 Hydrogen', inputTokens: 700_000, steps: 10 }],
+      subscriptionQuota: {
+        planTier: 'Google AI Pro',
+        observedAt: now,
+        geminiWeeklyPct: 40,
+        geminiWeeklyResetAt: reset1,
+      },
+    },
+  });
+  await api('/api/sync', {
+    method: 'POST',
+    token: b.token,
+    body: {
+      deviceId: 'dev_b',
+      syncedAt: now,
+      usageThroughAt: now,
+      lookbackDays: 14,
+      odometer: { dbFiles: 1, allTimeSteps: 10, allTimeTokens: 500_000 },
+      buckets: [{ hourMs: h, source: 'cli', model: 'Gemini 4 Hydrogen', inputTokens: 300_000, steps: 5 }],
+    },
+  });
+
+  // Google resets early to 100% with resetAt: null (10 minutes later, still before scheduled reset1)
+  now += 10 * 60_000;
+  await api('/api/sync', {
+    method: 'POST',
+    token: a.token,
+    body: {
+      deviceId: 'dev_a',
+      syncedAt: now,
+      usageThroughAt: now,
+      lookbackDays: 14,
+      odometer: { dbFiles: 1, allTimeSteps: 10, allTimeTokens: 1_000_000 },
+      buckets: [],
+      subscriptionQuota: {
+        planTier: 'Google AI Pro',
+        observedAt: now,
+        geminiWeeklyPct: 100,
+        geminiWeeklyResetAt: null,
+      },
+    },
+  });
+
+  const snap = await db.get("SELECT * FROM weekly_pool_snapshots WHERE pool = 'gemini' AND cycle_reset_at = ?", [reset1]);
+  assert.ok(snap, 'Pre-reset snapshot must exist');
+  assert.ok(snap.sealed_at != null, 'Early full reset must seal the outgoing pre-reset snapshot');
+  assert.equal(snap.consumed_pct, 60, 'Sealed snapshot must preserve pre-reset 60% consumed');
+});
+
+test('quotaHistory.episodes: returns live current week, multi-week sealed snapshots, and older pre-snapshot 7d bucket weeks without overlap', async (t) => {
+  const db = createSqliteAdapter(':memory:');
+  t.after(() => db.close());
+
+  const resetW1 = Date.UTC(2026, 11, 14, 0, 0, 0); // Week 1 reset
+  const resetW2 = resetW1 + WEEK_MS;               // Week 2 reset (Dec 21 00:00)
+  const resetW3 = resetW2 + WEEK_MS;               // Week 3 reset (Dec 28 00:00)
+  let now = resetW2 + 10 * HOUR_MS;                // Week 3 in progress (Dec 21 10:00)
+
+  const app = createApp({
+    db,
+    adminKey: 'ep-admin',
+    publicBaseUrl: 'https://ep.example.test',
+    nowFn: () => now,
+  });
+  const api = async (path, { method = 'GET', body, token, expectStatus = 200 } = {}) => {
+    const res = await app(
+      new Request(`https://ep.example.test${path}`, {
+        method,
+        headers: {
+          ...(token ? { Authorization: `Bearer ${token}` } : { 'X-Admin-Key': 'ep-admin' }),
+          ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      }),
+    );
+    const data = await res.json();
+    assert.equal(res.status, expectStatus, `${method} ${path}: ${JSON.stringify(data)}`);
+    return data;
+  };
+
+  const a = await api('/api/admin/members', { method: 'POST', body: { name: 'Alpha', role: 'manager', color: '#f54e00' }, expectStatus: 201 });
+  const b = await api('/api/admin/members', { method: 'POST', body: { name: 'Beta', color: '#1f8a65' }, expectStatus: 201 });
+
+  // Seed sealed Week 2 (gemini + thirdParty within 2h -> paired into 1 episode) and sealed Week 1 (gemini only)
+  const w2GemShares = JSON.stringify([
+    { id: a.member.id, name: 'Alpha', quotaPct: 50, isAutoQuota: true, poolUsedPct: 54, usageSharePct: 75, usd: 18, tokens: 600_000, steps: 20 },
+    { id: b.member.id, name: 'Beta', quotaPct: 50, isAutoQuota: true, poolUsedPct: 18, usageSharePct: 25, usd: 6, tokens: 200_000, steps: 8 },
+  ]);
+  const w2TpShares = JSON.stringify([
+    { id: a.member.id, name: 'Alpha', quotaPct: 50, isAutoQuota: true, poolUsedPct: 12, usageSharePct: 20, usd: 4, tokens: 100_000, steps: 4 },
+    { id: b.member.id, name: 'Beta', quotaPct: 50, isAutoQuota: true, poolUsedPct: 48, usageSharePct: 80, usd: 16, tokens: 400_000, steps: 16 },
+  ]);
+  const w1GemShares = JSON.stringify([
+    { id: a.member.id, name: 'Alpha', quotaPct: 50, isAutoQuota: true, poolUsedPct: 20, usageSharePct: 40, usd: 8, tokens: 200_000, steps: 6 },
+    { id: b.member.id, name: 'Beta', quotaPct: 50, isAutoQuota: true, poolUsedPct: 30, usageSharePct: 60, usd: 12, tokens: 300_000, steps: 10 },
+  ]);
+  await db.run(
+    `INSERT INTO weekly_pool_snapshots (pool, cycle_reset_at, cycle_start_ms, plan_tier, remaining_pct, consumed_pct, attributed_consumed_pct, unattributed_pct, total_usd, total_tokens, total_steps, member_shares_json, observed_at, sealed_at, updated_at)
+     VALUES ('gemini', ?, ?, 'Google AI Ultra', 28, 72, 72, 0, 24, 800000, 28, ?, ?, ?, ?)`,
+    [resetW2, resetW1, w2GemShares, resetW2 - HOUR_MS, resetW2, resetW2],
+  );
+  await db.run(
+    `INSERT INTO weekly_pool_snapshots (pool, cycle_reset_at, cycle_start_ms, plan_tier, remaining_pct, consumed_pct, attributed_consumed_pct, unattributed_pct, total_usd, total_tokens, total_steps, member_shares_json, observed_at, sealed_at, updated_at)
+     VALUES ('thirdParty', ?, ?, 'Google AI Ultra', 40, 60, 60, 0, 20, 500000, 20, ?, ?, ?, ?)`,
+    [resetW2 + 2 * HOUR_MS, resetW1 + 2 * HOUR_MS, w2TpShares, resetW2, resetW2 + 2 * HOUR_MS, resetW2 + 2 * HOUR_MS],
+  );
+  await db.run(
+    `INSERT INTO weekly_pool_snapshots (pool, cycle_reset_at, cycle_start_ms, plan_tier, remaining_pct, consumed_pct, attributed_consumed_pct, unattributed_pct, total_usd, total_tokens, total_steps, member_shares_json, observed_at, sealed_at, updated_at)
+     VALUES ('gemini', ?, ?, 'Google AI Ultra', 50, 50, 50, 0, 20, 500000, 16, ?, ?, ?, ?)`,
+    [resetW1, resetW1 - WEEK_MS, w1GemShares, resetW1 - HOUR_MS, resetW1, resetW1],
+  );
+
+  // Seed pre-snapshot Week 0 usage_buckets (3 weeks before resetW2) + Week 2 overlapping bucket (must NOT create duplicate bk episode!)
+  const w0Hour = resetW1 - WEEK_MS - 2 * DAY_MS;
+  await db.run(
+    `INSERT INTO usage_buckets (member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at)
+     VALUES (?, 'dev_a', ?, 'cli', 'Gemini 4 Hydrogen', 400000, 0, 0, 0, 10, 1.0, ?)`,
+    [a.member.id, w0Hour, w0Hour],
+  );
+  await db.run(
+    `INSERT INTO usage_buckets (member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at)
+     VALUES (?, 'dev_b', ?, 'cli', 'Gemini 4 Hydrogen', 100000, 0, 0, 0, 3, 0.25, ?)`,
+    [b.member.id, w0Hour, w0Hour],
+  );
+
+  // Sync live Week 3 usage so 'current' episode also appears
+  const curHour = Math.floor(now / HOUR_MS) * HOUR_MS;
+  await api('/api/sync', {
+    method: 'POST',
+    token: a.token,
+    body: {
+      deviceId: 'dev_a',
+      syncedAt: now,
+      usageThroughAt: now,
+      lookbackDays: 14,
+      odometer: { dbFiles: 2, allTimeSteps: 30, allTimeTokens: 2_000_000 },
+      buckets: [{ hourMs: curHour, source: 'cli', model: 'Gemini 4 Hydrogen', inputTokens: 300_000, steps: 9 }],
+      subscriptionQuota: {
+        planTier: 'Google AI Ultra',
+        observedAt: now,
+        geminiWeeklyPct: 85,
+        geminiWeeklyResetAt: resetW3,
+      },
+    },
+  });
+
+  const ov = await api('/api/admin/overview');
+  const eps = ov.quotaHistory?.episodes;
+  assert.ok(Array.isArray(eps), 'quotaHistory.episodes must be an array');
+  assert.equal(eps.length, 4, `Expected 4 episodes (current + W2 + W1 + W0), got ${eps.map((e) => e.id).join(', ')}`);
+
+  // Episode 0: live current cycle
+  assert.equal(eps[0].id, 'current');
+  assert.equal(eps[0].isCurrent, true);
+  assert.equal(eps[0].pools.gemini.available, true);
+  assert.equal(eps[0].pools.gemini.members[0].id, a.member.id);
+  assert.equal(eps[0].pools.gemini.members[0].color, '#f54e00');
+
+  // Episode 1: sealed Week 2 with paired Gemini + Claude pools
+  assert.equal(eps[1].kind, 'snapshot');
+  assert.equal(eps[1].pools.gemini.available, true);
+  assert.equal(eps[1].pools.thirdParty.available, true);
+  assert.equal(eps[1].pools.gemini.members[0].id, a.member.id);
+  assert.equal(eps[1].pools.gemini.members[0].poolUsedPct, 54);
+  assert.equal(eps[1].pools.thirdParty.members[0].id, b.member.id);
+  assert.equal(eps[1].pools.thirdParty.members[0].poolUsedPct, 48);
+  assert.equal(sumValues(eps[1].pools.gemini.suggestedQuotas), 100);
+  assert.equal(sumValues(eps[1].pools.thirdParty.suggestedQuotas), 100);
+
+  // Episode 2: sealed Week 1 (Gemini only)
+  assert.equal(eps[2].kind, 'snapshot');
+  assert.equal(eps[2].pools.gemini.available, true);
+  assert.equal(eps[2].pools.thirdParty.available, false);
+  assert.equal(eps[2].pools.gemini.members[0].id, b.member.id);
+  assert.equal(eps[2].pools.gemini.members[0].poolUsedPct, 30);
+
+  // Episode 3: older Week 0 backfilled from usage_buckets without duplicating Week 1 or Week 2
+  assert.equal(eps[3].kind, 'buckets_7d');
+  assert.equal(eps[3].pools.gemini.available, true);
+  assert.equal(eps[3].pools.gemini.members[0].id, a.member.id);
+  assert.equal(eps[3].pools.gemini.members[0].usageSharePct, 80);
+  assert.equal(sumValues(eps[3].pools.gemini.suggestedQuotas), 100);
+});

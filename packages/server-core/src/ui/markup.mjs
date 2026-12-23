@@ -300,6 +300,7 @@ export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER
         <nav class="sidebar-nav" id="adminTabs">
           <button data-tab="members" class="active"><span data-i18n="tabMembers">家庭成员</span></button>
           <button data-tab="master"><span data-i18n="tabMaster">主号订阅</span></button>
+          <button data-tab="snapshots"><span data-i18n="tabSnapshots">历史用量快照</span></button>
           <button data-tab="rules"><span data-i18n="tabRules">配额与规则</span></button>
           <button data-tab="notify"><span data-i18n="tabNotify">通知设置</span></button>
           <button data-tab="privacy"><span data-i18n="tabPrivacy">访问与隐私</span></button>
@@ -422,6 +423,21 @@ export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER
               <button type="button" class="btn" id="copyMasterCmdBtn" style="flex-shrink:0" data-i18n="copyCmd">复制</button>
             </div>
           </div>
+        </div>
+
+        <!-- Tab 2b: Weekly Usage Snapshots -->
+        <div class="tab-pane" id="pane-snapshots">
+          <div class="wk-snap-top">
+            <div class="wk-snap-top-left">
+              <div class="sec-h" data-i18n="snapshotsHead" style="margin:0">每周池用量快照</div>
+              <span class="ntag ntag-gray mono" id="adminSnapshotsCount" style="display:none"></span>
+            </div>
+            <div id="adminSnapshotsPoolTabs"></div>
+          </div>
+          <div class="wk-snap-intro" data-i18n="snapshotsIntro">
+            系统在每次周额度重置前自动封存 Gemini 与 Claude 各池成员消耗比例；可回看每周明细，或任选一周一键反向生成配额。
+          </div>
+          <div id="adminSnapshotsList" class="wk-snap-list"></div>
         </div>
 
         <!-- Tab 3: Rules & Notifications -->

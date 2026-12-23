@@ -4,6 +4,7 @@ import { SERVER_VERSION } from '../http-utils.mjs';
 import { renderVersionReports } from './version-recovery.mjs';
 import { safeVersion } from '../../../core/src/version-recovery.mjs';
 import { formatPendingWindow } from '../../../core/src/quota-display.mjs';
+import { computeInverseQuotaAllocation } from '../weekly-snapshots.mjs';
 
 export function renderScriptCore({ serverVersion = SERVER_VERSION } = {}) {
   return `const __name = (target) => target;
@@ -21,6 +22,7 @@ document.addEventListener('click', async (event) => {
   }
 });
 const formatPendingWindow = ${formatPendingWindow.toString()};
+const computeInverseQuotaAllocation = ${computeInverseQuotaAllocation.toString()};
 const I18N = {
   zh: {
     today: '今日', week: '近 7 天', cycle: '本周期', days30: '30 天',
@@ -38,7 +40,9 @@ const I18N = {
     ok: '份额内', warn: '略超份额', over: '超出份额', online: '在线', idle: '闲置', offline: '离线', never: '尚未同步',
     adminPanel: '家庭组管理', unlockHead: '解锁家庭组管理控制台',
     adminKeyLbl: '输入部署时生成的管理员密钥 (AGY_FAMILY_ADMIN_KEY)', unlock: '解锁控制台',
-    tabMembers: '家庭成员', tabMaster: '主号订阅', tabRules: '配额与规则', tabNotify: '通知设置', tabPrivacy: '访问与隐私', tabAudit: '防篡改审计',
+    tabMembers: '家庭成员', tabMaster: '主号订阅', tabSnapshots: '历史用量快照', tabRules: '配额与规则', tabNotify: '通知设置', tabPrivacy: '访问与隐私', tabAudit: '防篡改审计',
+    snapshotsHead: '每周池用量快照',
+    snapshotsIntro: '系统在每次周额度重置前自动封存 Gemini 与 Claude 各池成员消耗比例；可回看每周明细，或任选一周一键反向生成配额。',
     addMember: '添加家庭成员', name: '成员姓名 / 昵称', roleLbl: '家庭组角色', roleMember: '家庭成员', roleManager: '主号（家庭组管理员）',
     roleManagerShort: '主号', color: '标识色',
     quotaPctLbl: '配额比例 (%)',
@@ -123,7 +127,9 @@ const I18N = {
     ok: 'Balanced', warn: 'Above share', over: 'Over share', online: 'Online', idle: 'Idle', offline: 'Offline', never: 'No sync yet',
     adminPanel: 'Family manager', unlockHead: 'Unlock Family Group Console',
     adminKeyLbl: 'Enter your manager secret (AGY_FAMILY_ADMIN_KEY)', unlock: 'Unlock console',
-    tabMembers: 'Members', tabMaster: 'Master quota', tabRules: 'Quotas & rules', tabNotify: 'Notifications', tabPrivacy: 'Access & privacy', tabAudit: 'Integrity audit',
+    tabMembers: 'Members', tabMaster: 'Master quota', tabSnapshots: 'Usage snapshots', tabRules: 'Quotas & rules', tabNotify: 'Notifications', tabPrivacy: 'Access & privacy', tabAudit: 'Integrity audit',
+    snapshotsHead: 'Weekly pool usage snapshots',
+    snapshotsIntro: 'Automatically snapshots per-member Gemini & Claude pool shares before each weekly reset. Review past cycles or rebalance quotas from any week in one click.',
     addMember: 'Add family member', name: 'Name', roleLbl: 'Role', roleMember: 'Family member', roleManager: 'Master (Family Manager)',
     roleManagerShort: 'Master', color: 'Color',
     quotaPctLbl: 'Quota share (%)',
@@ -235,6 +241,8 @@ let focusedMemberDetail = null;
 let pinnedD7ByMember = {};
 let latestInviteUri = '';
 let adminMembersCache = [];
+let adminQuotaHistory = null;
+let adminSnapshotPoolFilter = 'all';
 let adminPricingTable = [];
 let adminCustomPricing = {};
 let adminQuotaMultipliers = {};
@@ -525,7 +533,7 @@ async function copyText(str) {
 }
 
 function updateAdminHeaderTitle() {
-  const map = { members: 'tabMembers', master: 'tabMaster', rules: 'tabRules', notify: 'tabNotify', privacy: 'tabPrivacy', audit: 'tabAudit' };
+  const map = { members: 'tabMembers', master: 'tabMaster', snapshots: 'tabSnapshots', rules: 'tabRules', notify: 'tabNotify', privacy: 'tabPrivacy', audit: 'tabAudit' };
   const el = document.getElementById('adminActiveTitle');
   if (el) el.textContent = hasAdminAuth() ? t(map[currentAdminTab] || 'adminPanel') : t('adminPanel');
 }
@@ -730,7 +738,9 @@ function syncDisplayedVersion(ver) {
   if (badge) {
     badge.classList.toggle('has-update', hasUpdate);
     if (hasUpdate) {
-      badge.innerHTML = '<span class="ver-update-dot" aria-hidden="true"></span><span>v' + esc(clean) + ' → v' + esc(latest) + '</span>';
+      badge.innerHTML =
+        '<span class="ver-update-dot" aria-hidden="true"></span>' +
+        '<span><span class="ver-cur-from">v' + esc(clean) + ' → </span><span class="ver-up-arr">↑</span>v' + esc(latest) + '</span>';
       badge.title = lang === 'zh'
         ? '发现新版本 v' + latest + ' · 点击查看并更新部署'
         : 'Update available: v' + latest + ' · Click to upgrade';

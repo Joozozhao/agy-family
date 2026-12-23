@@ -185,6 +185,7 @@ async function loadAdmin() {
   }
 
   adminMembersCache = data.members || [];
+  adminQuotaHistory = data.quotaHistory || null;
   adminPricingTable = data.pricingTable || [];
   adminCustomPricing = (data.settings.customPricing && typeof data.settings.customPricing === 'object') ? { ...data.settings.customPricing } : {};
   adminQuotaMultipliers = (data.settings.quotaMultipliers && typeof data.settings.quotaMultipliers === 'object') ? { ...data.settings.quotaMultipliers } : {};
@@ -448,6 +449,7 @@ async function loadAdmin() {
   adminMembersCache.forEach((m) => syncEditMemberQuotaHint(m.id, false));
 
   renderMasterQuotaPanel(data);
+  renderWeeklySnapshotsPanel();
   showQuotaRefresh(data.quotaRefresh);
   syncCustomSelects(document.getElementById('adminOverlay') || document);
 
@@ -1186,7 +1188,9 @@ function evaluateQuotaDraft(rawStr, excludeId, poolDraft = null) {
 let batchQuotaOpen = false;
 let batchQuotaScope = 'total';
 let batchClearPoolOverrides = false;
-let batchQuotaDraft = {};
+let batchQuotaDraftByScope = { total: {}, gemini: {}, thirdParty: {} };
+let batchHistoryPeriod = 'previous';
+let batchQuotaNotice = '';
 let batchRangeDragSnap = null;
 let batchBarDragState = null;
 
@@ -1200,18 +1204,46 @@ function getSavedScopeRaw(m, scopeKey = batchQuotaScope) {
   return v !== null && v !== undefined ? String(v) : '';
 }
 
-function getBatchRawVal(m) {
-  return Object.prototype.hasOwnProperty.call(batchQuotaDraft, m.id)
-    ? batchQuotaDraft[m.id]
-    : getSavedScopeRaw(m, batchQuotaScope);
+function resolveDefaultBatchHistoryPeriod() {
+  if (adminQuotaHistory?.periods?.previous?.available) return 'previous';
+  if (adminQuotaHistory?.periods?.current?.available) return 'current';
+  return 'previous';
 }
 
-function getBatchNumericVal(m) {
-  const raw = getBatchRawVal(m);
+function getActiveBatchHistoryContext() {
+  const periods = adminQuotaHistory?.periods || null;
+  if (!periods) return { key: null, data: null };
+  if (periods[batchHistoryPeriod]?.available) {
+    return { key: batchHistoryPeriod, data: periods[batchHistoryPeriod] };
+  }
+  const defKey = adminQuotaHistory?.defaultPeriod;
+  if (defKey && periods[defKey]?.available) {
+    return { key: defKey, data: periods[defKey] };
+  }
+  if (periods.previous?.available) return { key: 'previous', data: periods.previous };
+  if (periods.current?.available) return { key: 'current', data: periods.current };
+  return { key: null, data: null };
+}
+
+function getBatchRawVal(m, scopeKey = batchQuotaScope) {
+  const bucket = batchQuotaDraftByScope[scopeKey];
+  if (bucket && Object.prototype.hasOwnProperty.call(bucket, m.id)) {
+    return bucket[m.id];
+  }
+  return getSavedScopeRaw(m, scopeKey);
+}
+
+function setBatchRawVal(mid, val, scopeKey = batchQuotaScope) {
+  if (!batchQuotaDraftByScope[scopeKey]) batchQuotaDraftByScope[scopeKey] = {};
+  batchQuotaDraftByScope[scopeKey][mid] = String(val ?? '');
+}
+
+function getBatchNumericVal(m, scopeKey = batchQuotaScope) {
+  const raw = getBatchRawVal(m, scopeKey);
   const tStr = String(raw ?? '').trim();
   if (tStr === '') {
-    if (batchQuotaScope !== 'total') {
-      const inh = parseQuotaValOrNull(m?.quota_pct);
+    if (scopeKey !== 'total') {
+      const inh = parseQuotaValOrNull(getBatchRawVal(m, 'total'));
       return inh !== null ? inh : 0;
     }
     return 0;
@@ -1220,13 +1252,25 @@ function getBatchNumericVal(m) {
   return Number.isFinite(n) ? Math.max(0, Math.min(100, roundQuota1(n))) : 0;
 }
 
-function loadBatchDraftForScope(scopeKey) {
-  batchQuotaScope = scopeKey;
-  batchQuotaDraft = {};
+function initAllBatchDrafts() {
+  batchQuotaDraftByScope = { total: {}, gemini: {}, thirdParty: {} };
   batchRangeDragSnap = null;
+  batchQuotaNotice = '';
+  batchHistoryPeriod = resolveDefaultBatchHistoryPeriod();
   for (const m of getBatchActiveMembers()) {
-    batchQuotaDraft[m.id] = getSavedScopeRaw(m, scopeKey);
+    batchQuotaDraftByScope.total[m.id] = getSavedScopeRaw(m, 'total');
+    batchQuotaDraftByScope.gemini[m.id] = getSavedScopeRaw(m, 'gemini');
+    batchQuotaDraftByScope.thirdParty[m.id] = getSavedScopeRaw(m, 'thirdParty');
   }
+}
+
+function anyDraftHasPoolOverride(activeMembers) {
+  if (batchClearPoolOverrides) return false;
+  return (activeMembers || []).some(
+    (m) =>
+      parseQuotaValOrNull(getBatchRawVal(m, 'gemini')) !== null ||
+      parseQuotaValOrNull(getBatchRawVal(m, 'thirdParty')) !== null,
+  );
 }
 
 function distributeQuotaBudget(targets, baseById, budgetPct) {
@@ -1259,10 +1303,10 @@ function syncBatchDomInputs(active) {
   const box = document.getElementById('adminQuotaSummaryBar');
   if (!box) return;
   for (const m of active) {
-    const raw = getBatchRawVal(m);
+    const raw = getBatchRawVal(m, batchQuotaScope);
     const inp = box.querySelector('input[data-batch-qid="' + m.id + '"]');
     if (inp && document.activeElement !== inp) inp.value = String(raw ?? '');
-    const numVal = getBatchNumericVal(m);
+    const numVal = getBatchNumericVal(m, batchQuotaScope);
     const rng = box.querySelector('input[data-batch-range="' + m.id + '"]');
     if (rng) {
       if (document.activeElement !== rng) rng.value = String(numVal);
@@ -1277,20 +1321,36 @@ function evaluateBatchQuotaDraft(activeMembers) {
   let pinnedTotal = 0;
   let autoCount = 0;
   let hasInvalid = false;
+  let invalidScope = null;
   const segs = [];
   const items = [];
   const simulated = [];
   for (const m of activeMembers) {
-    const raw = getBatchRawVal(m);
-    const tStr = String(raw ?? '').trim();
-    const nextRow = { ...m };
-    if (batchQuotaScope === 'total' && batchClearPoolOverrides) {
-      nextRow.quota_pct_gemini = null;
-      nextRow.quota_pct_3p = null;
+    const tField = parseDraftNumberField(getBatchRawVal(m, 'total'));
+    const gField = batchClearPoolOverrides
+      ? { valid: true, isBlank: true, val: null }
+      : parseDraftNumberField(getBatchRawVal(m, 'gemini'));
+    const cField = batchClearPoolOverrides
+      ? { valid: true, isBlank: true, val: null }
+      : parseDraftNumberField(getBatchRawVal(m, 'thirdParty'));
+    const scopeFieldMap = { total: tField, gemini: gField, thirdParty: cField };
+    if (!tField.valid) { hasInvalid = true; if (!invalidScope) invalidScope = 'total'; }
+    if (!gField.valid) { hasInvalid = true; if (!invalidScope) invalidScope = 'gemini'; }
+    if (!cField.valid) { hasInvalid = true; if (!invalidScope) invalidScope = 'thirdParty'; }
+
+    const nextRow = {
+      ...m,
+      quota_pct: tField.valid ? tField.val : m.quota_pct,
+      quota_pct_gemini: batchClearPoolOverrides ? null : (gField.valid ? gField.val : m.quota_pct_gemini),
+      quota_pct_3p: batchClearPoolOverrides ? null : (cField.valid ? cField.val : m.quota_pct_3p),
+    };
+    const curField = scopeFieldMap[batchQuotaScope] || tField;
+    if (!curField.valid) {
+      items.push({ id: m.id, val: null, effectiveVal: 0, valid: false });
+      simulated.push(nextRow);
+      continue;
     }
-    const col = getScopeMeta(batchQuotaScope).col;
-    if (tStr === '') {
-      nextRow[col] = null;
+    if (curField.isBlank) {
       const effVal = memberEffectiveScopePin(nextRow, batchQuotaScope);
       if (effVal !== null) {
         pinnedTotal = roundQuota1(pinnedTotal + effVal);
@@ -1302,15 +1362,7 @@ function evaluateBatchQuotaDraft(activeMembers) {
       simulated.push(nextRow);
       continue;
     }
-    const n = Number(tStr);
-    if (!Number.isFinite(n) || n < 0 || n > 100) {
-      hasInvalid = true;
-      items.push({ id: m.id, val: null, effectiveVal: 0, valid: false });
-      simulated.push(nextRow);
-      continue;
-    }
-    const val = n === 0 ? 0 : roundQuota1(n);
-    nextRow[col] = val;
+    const val = curField.val;
     pinnedTotal = roundQuota1(pinnedTotal + val);
     if (val > 0) segs.push({ id: m.id, name: m.name, color: m.color || 'var(--primary)', pct: val });
     items.push({ id: m.id, val, effectiveVal: val, valid: true });
@@ -1333,17 +1385,19 @@ function evaluateBatchQuotaDraft(activeMembers) {
     batchQuotaScope === 'total' &&
     !batchClearPoolOverrides &&
     activeMembers.length > 0 &&
-    activeMembers.every((m) => parseQuotaValOrNull(m.quota_pct_gemini) !== null && parseQuotaValOrNull(m.quota_pct_3p) !== null);
+    simulated.every((r) => parseQuotaValOrNull(r.quota_pct_gemini) !== null && parseQuotaValOrNull(r.quota_pct_3p) !== null);
   return {
     pinnedTotal,
     autoCount,
     hasInvalid,
+    invalidScope,
     isOver: pinnedTotal > 100 || crossOverScope !== null,
     crossOverScope,
     crossOverTotal,
     allShadowedInTotal,
     segs,
     items,
+    simulated,
   };
 }
 
@@ -1419,27 +1473,43 @@ function updateBatchQuotaVisuals() {
   }
   const errEl = box.querySelector('[data-batch-err]');
   if (errEl) {
-    errEl.style.color = st.hasInvalid || st.isOver ? 'var(--danger)' : 'var(--warn)';
     if (st.hasInvalid) {
-      errEl.textContent = lang === 'zh' ? '配额须为 0–100 之间的数字' : 'Quotas must be 0–100';
+      errEl.style.color = 'var(--danger)';
+      const invMeta = st.invalidScope && st.invalidScope !== batchQuotaScope ? getScopeMeta(st.invalidScope) : null;
+      errEl.textContent = invMeta
+        ? (lang === 'zh' ? invMeta.fullZh + '存在无效数值（须为 0–100）' : invMeta.fullEn + ' has an invalid number (0–100)')
+        : (lang === 'zh' ? '配额须为 0–100 之间的数字' : 'Quotas must be 0–100');
     } else if (st.pinnedTotal > 100) {
+      errEl.style.color = 'var(--danger)';
       const scMeta = getScopeMeta(batchQuotaScope);
       errEl.textContent = lang === 'zh'
         ? scMeta.fullZh + '超出 100%（多出 ' + overBy + '%），请调低后再保存'
         : scMeta.fullEn + ' exceeds 100% by ' + overBy + '%';
     } else if (st.crossOverScope) {
+      errEl.style.color = 'var(--danger)';
       const cm = getScopeMeta(st.crossOverScope);
       const cOver = roundQuota1(st.crossOverTotal - 100);
       errEl.textContent = lang === 'zh'
         ? cm.fullZh + '总计 ' + st.crossOverTotal + '%（超出 +' + cOver + '%），请勾选「清空独立池覆盖」或切到 ' + cm.zh + ' 标签调整'
         : cm.fullEn + ' reaches ' + st.crossOverTotal + '% (+' + cOver + '%): clear pool overrides or switch to ' + cm.en;
+    } else if (batchQuotaNotice) {
+      errEl.style.color = 'var(--good)';
+      errEl.textContent = batchQuotaNotice;
     } else if (st.allShadowedInTotal) {
+      errEl.style.color = 'var(--warn)';
       errEl.textContent = lang === 'zh'
         ? '提示：所有成员均设置了双池独立份额，仅改默认份额不影响订阅双池（可切到 Gemini/Claude 调整或勾选清空覆盖）'
         : 'Note: all members have per-pool overrides; edit Gemini/Claude tabs or check clear overrides';
     } else {
+      errEl.style.color = 'var(--muted)';
       errEl.textContent = '';
     }
+    errEl.style.display = errEl.textContent ? 'block' : 'none';
+  }
+  const footEl = box.querySelector('[data-batch-foot]');
+  if (footEl) {
+    const hasChk = Boolean(footEl.querySelector('#batchClearOverridesChk'));
+    footEl.style.display = (errEl?.textContent || hasChk) ? 'flex' : 'none';
   }
   for (const it of st.items) {
     const inp = box.querySelector('input[data-batch-qid="' + it.id + '"]');
@@ -1477,6 +1547,15 @@ function renderAdminQuotaSummaryBar(previewId, previewRaw) {
   box.classList.toggle('is-batch', batchQuotaOpen);
 
   if (batchQuotaOpen) {
+    const histCtx = getActiveBatchHistoryContext();
+    const scopeHist = histCtx.data
+      ? (batchQuotaScope === 'total' ? histCtx.data.total : (histCtx.data.pools?.[batchQuotaScope] || null))
+      : null;
+    const hasPrevPeriod = Boolean(adminQuotaHistory?.periods?.previous?.available);
+    const hasCurPeriod = Boolean(adminQuotaHistory?.periods?.current?.available);
+    const hasBothPeriods = hasPrevPeriod && hasCurPeriod;
+    const hasDraftPoolOv = hasPoolOv || anyDraftHasPoolOverride(active);
+
     const segsHtml = active.map((m) =>
       '<div class="quota-budget-seg" data-qbar-seg="' + esc(m.id) + '" style="width:0%;background:' + esc(m.color || 'var(--primary)') + '"></div>',
     ).join('');
@@ -1484,38 +1563,71 @@ function renderAdminQuotaSummaryBar(previewId, previewRaw) {
       '<button type="button" class="quota-bar-handle" data-qbar-handle="' + idx + '" aria-label="' + esc(m.name) + '"><span class="quota-bar-tip mono"></span><span class="quota-bar-handle-grip"></span></button>',
     ).join('');
     const rowsHtml = active.map((m) => {
-      const val = getBatchRawVal(m);
-      const numVal = getBatchNumericVal(m);
+      const val = getBatchRawVal(m, batchQuotaScope);
+      const numVal = getBatchNumericVal(m, batchQuotaScope);
       const col = m.color || 'var(--primary)';
       let ovBadge = '';
-      if (batchQuotaScope === 'total' && memberHasPoolOverride(m)) {
-        const gV = parseQuotaValOrNull(m.quota_pct_gemini);
-        const cV = parseQuotaValOrNull(m.quota_pct_3p);
+      if (batchQuotaScope === 'total' && !batchClearPoolOverrides) {
+        const gV = parseQuotaValOrNull(getBatchRawVal(m, 'gemini'));
+        const cV = parseQuotaValOrNull(getBatchRawVal(m, 'thirdParty'));
         const parts = [];
         if (gV !== null) parts.push('G ' + gV + '%');
         if (cV !== null) parts.push('C ' + cV + '%');
-        ovBadge = '<span class="quota-batch-override-tag mono">' + esc(parts.join(' · ')) + '</span>';
+        if (parts.length) {
+          ovBadge = '<span class="quota-batch-override-tag mono">' + esc(parts.join(' · ')) + '</span>';
+        }
+      }
+      let histBadge = '';
+      if (scopeHist && scopeHist.available && scopeHist.byMember && scopeHist.byMember[m.id]) {
+        const mh = scopeHist.byMember[m.id];
+        const usedVal = roundQuota1(Number(mh.poolUsedPct) || 0);
+        const shareVal = roundQuota1(Number(mh.usageSharePct) || 0);
+        const pPrefix = histCtx.key === 'previous'
+          ? (lang === 'zh' ? '上周用 ' : 'Last ')
+          : (lang === 'zh' ? '本周用 ' : 'Now ');
+        const histTip = lang === 'zh'
+          ? (histCtx.key === 'previous' ? '上周期' : '本周期') + '消耗共享池 ' + usedVal + '%（组内占比 ' + shareVal + '% · 参考 $' + Number(mh.usd || 0).toFixed(2) + '）'
+          : (histCtx.key === 'previous' ? 'Last cycle' : 'Current cycle') + ' pool used ' + usedVal + '% (' + shareVal + '% share · $' + Number(mh.usd || 0).toFixed(2) + ')';
+        histBadge = '<span class="quota-batch-hist-tag mono" title="' + esc(histTip) + '">' + esc(pPrefix + usedVal + '%') + '</span>';
       }
       const ph = batchQuotaScope === 'total'
         ? (lang === 'zh' ? '均分' : 'auto')
-        : (parseQuotaValOrNull(m.quota_pct) !== null
+        : (parseQuotaValOrNull(getBatchRawVal(m, 'total')) !== null
             ? (lang === 'zh' ? '同默认' : 'inherit')
             : (lang === 'zh' ? '均分' : 'auto'));
       return '<div class="quota-batch-row">' +
-        '<span class="quota-batch-name"><span class="dot" style="width:7px;height:7px;background:' + esc(col) + '"></span><span>' + esc(m.name) + '</span>' + ovBadge + '</span>' +
+        '<span class="quota-batch-name">' +
+          '<span class="quota-batch-name-top"><span class="dot" style="width:7px;height:7px;background:' + esc(col) + '"></span><span class="quota-batch-mname">' + esc(m.name) + '</span>' + histBadge + '</span>' +
+          (ovBadge ? '<span class="quota-batch-name-sub">' + ovBadge + '</span>' : '') +
+        '</span>' +
         '<input class="quota-batch-range" type="range" min="0" max="100" step="1" data-batch-range="' + esc(m.id) + '" value="' + numVal + '" style="--q-color:' + esc(col) + ';--q-pct:' + numVal + '%" aria-label="' + esc(m.name) + '" />' +
         '<span class="quota-batch-inp-wrap"><input class="mono" type="number" min="0" max="100" step="0.5" data-batch-qid="' + esc(m.id) + '" placeholder="' + esc(ph) + '" value="' + esc(String(val ?? '')) + '" /><span class="quota-batch-unit mono">%</span></span>' +
       '</div>';
     }).join('');
     const eqSvg = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 5.5H13.5M2.5 10.5H13.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
-    const clearOvHtml = batchQuotaScope === 'total' && hasPoolOv
+    const histSvg = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3 5.2H11.8M9.3 2.7L11.8 5.2L9.3 7.7M13 10.8H4.2M6.7 8.3L4.2 10.8L6.7 13.3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    const histBtnTip = histCtx.data
+      ? (lang === 'zh'
+          ? '按' + (histCtx.key === 'previous' ? (histCtx.data.kind === 'snapshot' ? '上周期重置前快照' : '上周历史用量') : '本周当前用量') + '多退少补反向分配（单人保底 5%，0% 成员保持 0%）'
+          : 'Rebalance inversely from ' + (histCtx.key === 'previous' ? 'last cycle' : 'current cycle') + ' usage (5% floor, 0% members kept at 0%)')
+      : (lang === 'zh' ? '暂无历史周用量，点击将按均分基准填入' : 'No weekly usage history yet — fills equal baseline');
+    const histPeriodToggleHtml = hasBothPeriods
+      ? '<span class="quota-scope-tabs quota-hist-tabs" role="tablist" aria-label="' + esc(lang === 'zh' ? '历史参考周期' : 'History reference cycle') + '">' +
+          '<button type="button" class="quota-scope-tab' + (histCtx.key === 'previous' ? ' is-active' : '') + '" data-hist-period="previous">' + esc(lang === 'zh' ? '上周期' : 'Last') + '</button>' +
+          '<button type="button" class="quota-scope-tab' + (histCtx.key === 'current' ? ' is-active' : '') + '" data-hist-period="current">' + esc(lang === 'zh' ? '本周' : 'Now') + '</button>' +
+        '</span>'
+      : '';
+    const clearOvHtml = batchQuotaScope === 'total' && hasDraftPoolOv
       ? '<label class="quota-batch-clear-chk"><input type="checkbox" id="batchClearOverridesChk"' + (batchClearPoolOverrides ? ' checked' : '') + ' /><span>' + esc(lang === 'zh' ? '同时清空独立池覆盖' : 'Clear pool overrides') + '</span></label>'
+      : '';
+    const jumpSnapBtnHtml = Array.isArray(adminQuotaHistory?.episodes) && adminQuotaHistory.episodes.length > 0
+      ? '<button type="button" class="quota-fill-btn" id="jumpSnapshotsTabBtn">' + esc(lang === 'zh' ? '查看周快照' : 'View snapshots') + '</button>'
       : '';
     box.style.display = 'flex';
     box.innerHTML =
       '<div class="quota-budget-head">' +
         '<span class="quota-budget-title-wrap"><span class="quota-budget-title">' + esc(lang === 'zh' ? '批量调整配额' : 'Batch edit quotas') + '</span>' + renderScopeTabsHtml(batchQuotaScope, 'data-batch-scope') + '</span>' +
-        '<span class="quota-budget-head-right"><span class="quota-budget-pill mono" data-qbar-stat></span></span>' +
+        '<span class="quota-budget-head-right">' + jumpSnapBtnHtml + '<span class="quota-budget-pill mono" data-qbar-stat></span></span>' +
       '</div>' +
       '<div class="quota-bar-wrap" data-qbar-wrap>' +
         '<div class="quota-budget-track is-interactive" data-qbar-track>' + segsHtml + '</div>' +
@@ -1526,13 +1638,17 @@ function renderAdminQuotaSummaryBar(previewId, previewRaw) {
         '<div class="quota-batch-actions">' +
           '<div class="quota-batch-actions-left">' +
             '<button type="button" class="btn btn-sm quota-equal-btn" id="equalBatchQuotaBtn">' + eqSvg + '<span>' + esc(lang === 'zh' ? '一键均分' : 'Split evenly') + '</span></button>' +
-            clearOvHtml +
-            '<span data-batch-err style="font-size:11px;color:var(--danger)"></span>' +
+            '<button type="button" class="btn btn-sm quota-history-btn" id="historyBatchQuotaBtn" title="' + esc(histBtnTip) + '">' + histSvg + '<span>' + esc(lang === 'zh' ? '根据历史使用分配比例' : 'Allocate by usage history') + '</span></button>' +
+            histPeriodToggleHtml +
           '</div>' +
           '<div class="quota-batch-actions-right">' +
             '<button type="button" class="btn btn-sm" id="cancelBatchQuotaBtn">' + esc(t('cancel')) + '</button>' +
             '<button type="button" class="btn btn-sm btn-primary" id="saveBatchQuotaBtn">' + esc(lang === 'zh' ? '保存全部' : 'Save all') + '</button>' +
           '</div>' +
+        '</div>' +
+        '<div class="quota-batch-foot" data-batch-foot style="display:none">' +
+          '<div class="quota-batch-notice" data-batch-err style="display:none"></div>' +
+          clearOvHtml +
         '</div>' +
       '</div>';
     updateBatchQuotaVisuals();
@@ -1635,10 +1751,11 @@ function applyBatchRangeValue(mid, nextVal) {
   const baseById = batchRangeDragSnap.baseById;
   const rawById = batchRangeDragSnap.rawById;
   const otherBaseSum = roundQuota1(others.reduce((acc, m) => acc + (baseById[m.id] || 0), 0));
-  batchQuotaDraft[mid] = String(v);
+  batchQuotaNotice = '';
+  setBatchRawVal(mid, String(v), batchQuotaScope);
   if (v + otherBaseSum <= 100) {
     for (const m of others) {
-      batchQuotaDraft[m.id] = String(rawById[m.id] ?? '');
+      setBatchRawVal(m.id, String(rawById[m.id] ?? ''), batchQuotaScope);
     }
   } else {
     const budget = roundQuota1(Math.max(0, 100 - v));
@@ -1648,8 +1765,8 @@ function applyBatchRangeValue(mid, nextVal) {
       const keepBlank =
         String(rawById[m.id] ?? '').trim() === '' &&
         rVal === 0 &&
-        (batchQuotaScope === 'total' || (parseQuotaValOrNull(m.quota_pct) ?? 0) === 0);
-      batchQuotaDraft[m.id] = keepBlank ? '' : String(rVal);
+        (batchQuotaScope === 'total' || (parseQuotaValOrNull(getBatchRawVal(m, 'total')) ?? 0) === 0);
+      setBatchRawVal(m.id, keepBlank ? '' : String(rVal), batchQuotaScope);
     }
   }
   syncBatchDomInputs(active);
@@ -1668,10 +1785,11 @@ function applyBatchBarPosition(handleIdx, targetPct, baseCum) {
   for (let j = handleIdx + 1; j < cum.length; j++) {
     if (cum[j] < p) cum[j] = p;
   }
+  batchQuotaNotice = '';
   let prev = 0;
   for (let i = 0; i < active.length; i++) {
     const val = roundQuota1(Math.max(0, cum[i] - prev));
-    batchQuotaDraft[active[i].id] = String(val);
+    setBatchRawVal(active[i].id, String(val), batchQuotaScope);
     prev = cum[i];
   }
   syncBatchDomInputs(active);
@@ -1763,7 +1881,8 @@ adminQuotaBarEl?.addEventListener('input', (e) => {
   const mid = inp.getAttribute('data-batch-qid');
   if (!mid) return;
   batchRangeDragSnap = null;
-  batchQuotaDraft[mid] = inp.value;
+  batchQuotaNotice = '';
+  setBatchRawVal(mid, inp.value, batchQuotaScope);
   updateBatchQuotaVisuals();
 });
 
@@ -1775,30 +1894,44 @@ adminQuotaBarEl?.addEventListener('change', (e) => {
   const clearChk = e.target.closest('#batchClearOverridesChk');
   if (clearChk) {
     batchClearPoolOverrides = Boolean(clearChk.checked);
-    updateBatchQuotaVisuals();
+    batchQuotaNotice = '';
+    renderAdminQuotaSummaryBar();
   }
 });
 
 adminQuotaBarEl?.addEventListener('click', async (e) => {
+  if (e.target.closest('#jumpSnapshotsTabBtn')) {
+    activateAdminTab('snapshots');
+    return;
+  }
   const viewTab = e.target.closest('button[data-view-scope]');
   if (viewTab) {
     batchQuotaScope = viewTab.getAttribute('data-view-scope') || 'total';
     renderAdminQuotaSummaryBar();
     return;
   }
+  const histTab = e.target.closest('button[data-hist-period]');
+  if (histTab) {
+    const nextHist = histTab.getAttribute('data-hist-period') || 'previous';
+    if (nextHist !== batchHistoryPeriod) {
+      batchHistoryPeriod = nextHist;
+      renderAdminQuotaSummaryBar();
+    }
+    return;
+  }
   const batchTab = e.target.closest('button[data-batch-scope]');
   if (batchTab) {
     const nextScope = batchTab.getAttribute('data-batch-scope') || 'total';
     if (nextScope !== batchQuotaScope) {
-      batchClearPoolOverrides = false;
-      loadBatchDraftForScope(nextScope);
+      batchQuotaScope = nextScope;
+      batchRangeDragSnap = null;
       renderAdminQuotaSummaryBar();
     }
     return;
   }
   if (e.target.closest('#openBatchQuotaBtn')) {
     batchClearPoolOverrides = false;
-    loadBatchDraftForScope(batchQuotaScope || 'total');
+    initAllBatchDrafts();
     batchQuotaOpen = true;
     renderAdminQuotaSummaryBar();
     return;
@@ -1806,7 +1939,8 @@ adminQuotaBarEl?.addEventListener('click', async (e) => {
   if (e.target.closest('#cancelBatchQuotaBtn')) {
     batchQuotaOpen = false;
     batchClearPoolOverrides = false;
-    batchQuotaDraft = {};
+    batchQuotaDraftByScope = { total: {}, gemini: {}, thirdParty: {} };
+    batchQuotaNotice = '';
     batchRangeDragSnap = null;
     renderAdminQuotaSummaryBar();
     return;
@@ -1820,18 +1954,88 @@ adminQuotaBarEl?.addEventListener('click', async (e) => {
     for (const m of active) {
       const units = baseUnits + (remUnits > 0 ? 1 : 0);
       if (remUnits > 0) remUnits -= 1;
-      batchQuotaDraft[m.id] = String(roundQuota1(units / 10));
+      setBatchRawVal(m.id, String(roundQuota1(units / 10)), batchQuotaScope);
     }
-    // When splitting default shares evenly while per-pool overrides exist, auto-tick clear overrides
-    // if keeping them would push any pool over 100% or shadow every member's default share.
-    if (batchQuotaScope === 'total' && anyActiveHasPoolOverride(active)) {
-      const checkSt = evaluateBatchQuotaDraft(active);
-      if (checkSt.crossOverScope || checkSt.allShadowedInTotal) {
-        batchClearPoolOverrides = true;
+    if (batchQuotaScope === 'total') {
+      for (const m of active) {
+        setBatchRawVal(m.id, '', 'gemini');
+        setBatchRawVal(m.id, '', 'thirdParty');
       }
+      batchClearPoolOverrides = anyActiveHasPoolOverride(active);
+      batchQuotaNotice = lang === 'zh'
+        ? '已一键平均录入全部成员（保存后各池均分）'
+        : 'Split evenly across all members (clears pool overrides on save)';
+    } else {
+      const scMeta = getScopeMeta(batchQuotaScope);
+      batchQuotaNotice = lang === 'zh'
+        ? '已将 ' + scMeta.fullZh + '一键均分'
+        : 'Split ' + scMeta.fullEn + ' evenly';
     }
-    syncBatchDomInputs(active);
-    updateBatchQuotaVisuals();
+    renderAdminQuotaSummaryBar();
+    return;
+  }
+  if (e.target.closest('#historyBatchQuotaBtn')) {
+    const active = getBatchActiveMembers();
+    if (!active.length) return;
+    batchRangeDragSnap = null;
+    const histCtx = getActiveBatchHistoryContext();
+    const fillScopeFromHistory = (scKey, scopeHistObj) => {
+      const entries = active.map((m) => ({
+        id: m.id,
+        excludedZero: memberEffectiveScopePin(m, scKey) === 0,
+        usedPct: Number(scopeHistObj?.byMember?.[m.id]?.poolUsedPct ?? 0),
+      }));
+      const alloc = computeInverseQuotaAllocation(entries, 5);
+      for (const m of active) {
+        setBatchRawVal(m.id, String(alloc[m.id] ?? 0), scKey);
+      }
+    };
+    if (!histCtx.data || !histCtx.data.available) {
+      fillScopeFromHistory(batchQuotaScope, null);
+      if (batchQuotaScope === 'total') {
+        for (const m of active) {
+          setBatchRawVal(m.id, '', 'gemini');
+          setBatchRawVal(m.id, '', 'thirdParty');
+        }
+        batchClearPoolOverrides = anyActiveHasPoolOverride(active);
+      }
+      batchQuotaNotice = lang === 'zh'
+        ? '暂无历史周用量记录，已按均分基准填入（0% 成员保持 0%）'
+        : 'No weekly usage history yet — filled equal baseline (0% members kept)';
+      renderAdminQuotaSummaryBar();
+      return;
+    }
+    const pData = histCtx.data;
+    const pLabelZh = histCtx.key === 'previous'
+      ? (pData.kind === 'snapshot' ? '上周期重置前用量' : '上周历史用量')
+      : '本周当前用量';
+    const pLabelEn = histCtx.key === 'previous' ? 'last cycle usage' : 'current cycle usage';
+    if (batchQuotaScope === 'total') {
+      fillScopeFromHistory('total', pData.total);
+      const hasGem = Boolean(pData.pools?.gemini?.available);
+      const has3p = Boolean(pData.pools?.thirdParty?.available);
+      if (hasGem || has3p) {
+        fillScopeFromHistory('gemini', hasGem ? pData.pools.gemini : null);
+        fillScopeFromHistory('thirdParty', has3p ? pData.pools.thirdParty : null);
+        batchClearPoolOverrides = false;
+        batchQuotaNotice = lang === 'zh'
+          ? '已按' + pLabelZh + '反向生成（默认 + Gemini / Claude 双池独立比例，5% 保底，可切标签微调后保存）'
+          : 'Allocated inversely from ' + pLabelEn + ' across Default, Gemini & Claude pools (5% floor)';
+      } else {
+        batchClearPoolOverrides = anyActiveHasPoolOverride(active);
+        batchQuotaNotice = lang === 'zh'
+          ? '已按' + pLabelZh + '反向生成比例（5% 保底，可微调后保存）'
+          : 'Allocated inversely from ' + pLabelEn + ' (5% floor)';
+      }
+    } else {
+      const poolHist = pData.pools?.[batchQuotaScope]?.available ? pData.pools[batchQuotaScope] : pData.total;
+      fillScopeFromHistory(batchQuotaScope, poolHist);
+      const scMeta = getScopeMeta(batchQuotaScope);
+      batchQuotaNotice = lang === 'zh'
+        ? '已按' + pLabelZh + '反向生成 ' + scMeta.fullZh + '比例（5% 保底）'
+        : 'Allocated ' + scMeta.fullEn + ' inversely from ' + pLabelEn + ' (5% floor)';
+    }
+    renderAdminQuotaSummaryBar();
     return;
   }
   const saveBtn = e.target.closest('#saveBatchQuotaBtn');
@@ -1842,14 +2046,16 @@ adminQuotaBarEl?.addEventListener('click', async (e) => {
       updateBatchQuotaVisuals();
       return;
     }
-    const payloadField = getScopeMeta(batchQuotaScope).payloadField;
-    const items = st.items.map((x) => {
-      const item = { id: x.id, [payloadField]: x.val };
-      if (batchQuotaScope === 'total' && batchClearPoolOverrides) {
-        item.quotaPctGemini = null;
-        item.quotaPct3p = null;
-      }
-      return item;
+    const items = active.map((m) => {
+      const tVal = parseDraftNumberField(getBatchRawVal(m, 'total')).val;
+      const gVal = batchClearPoolOverrides ? null : parseDraftNumberField(getBatchRawVal(m, 'gemini')).val;
+      const cVal = batchClearPoolOverrides ? null : parseDraftNumberField(getBatchRawVal(m, 'thirdParty')).val;
+      return {
+        id: m.id,
+        quotaPct: tVal,
+        quotaPctGemini: gVal,
+        quotaPct3p: cVal,
+      };
     });
     await withBtnLoading(saveBtn, async () => {
       try {
@@ -1859,17 +2065,21 @@ adminQuotaBarEl?.addEventListener('click', async (e) => {
         });
         batchQuotaOpen = false;
         batchClearPoolOverrides = false;
-        batchQuotaDraft = {};
+        batchQuotaDraftByScope = { total: {}, gemini: {}, thirdParty: {} };
+        batchQuotaNotice = '';
         batchRangeDragSnap = null;
-        const scMeta = getScopeMeta(batchQuotaScope);
         showToast(lang === 'zh'
-          ? '已批量更新全部成员' + (batchQuotaScope === 'total' ? '配额' : scMeta.fullZh + '配额')
-          : 'Updated ' + scMeta.fullEn + ' for all members');
+          ? '已批量更新全部成员配额比例'
+          : 'Updated member quota shares');
         await loadAdmin();
         await fetchBoard({ silent: true });
       } catch (err) {
         const errEl = document.querySelector('#adminQuotaSummaryBar [data-batch-err]');
-        if (errEl) errEl.textContent = err.message;
+        if (errEl) {
+          errEl.style.color = 'var(--danger)';
+          errEl.style.display = 'block';
+          errEl.textContent = err.message;
+        }
       }
     });
   }
@@ -2273,6 +2483,309 @@ document.getElementById('adminMemberList').addEventListener('click', async (e) =
       await fetchBoard({ silent: true });
     });
   }
+});
+
+function fmtSnapWindowRange(startMs, endMs, tzMin) {
+  const off = (Number.isFinite(Number(tzMin)) ? Number(tzMin) : boardTzOffsetMin) * 60_000;
+  const p = (n) => String(n).padStart(2, '0');
+  const fmtDt = (ms, withYear) => {
+    if (!ms || !Number.isFinite(Number(ms))) return '';
+    const d = new Date(Number(ms) + off);
+    if (Number.isNaN(d.getTime())) return '';
+    const md = p(d.getUTCMonth() + 1) + '/' + p(d.getUTCDate());
+    const hm = p(d.getUTCHours()) + ':' + p(d.getUTCMinutes());
+    return (withYear ? d.getUTCFullYear() + '/' : '') + md + ' ' + hm;
+  };
+  const dStart = startMs ? new Date(Number(startMs) + off) : null;
+  const dEnd = endMs ? new Date(Number(endMs) + off) : null;
+  const curY = new Date(Date.now() + off).getUTCFullYear();
+  const showStartYear = Boolean(dStart && dStart.getUTCFullYear() !== curY);
+  const showEndYear = Boolean(dEnd && dStart && dEnd.getUTCFullYear() !== dStart.getUTCFullYear());
+  const a = fmtDt(startMs, showStartYear);
+  const b = fmtDt(endMs, showEndYear);
+  if (a && b) return a + ' – ' + b;
+  return b || a || (lang === 'zh' ? '近期周期' : 'Recent cycle');
+}
+
+function renderWeeklySnapshotsPanel() {
+  const tabsEl = document.getElementById('adminSnapshotsPoolTabs');
+  const listEl = document.getElementById('adminSnapshotsList');
+  const countEl = document.getElementById('adminSnapshotsCount');
+  if (!listEl) return;
+
+  const zh = lang === 'zh';
+  const filterTabs = [
+    { key: 'all', zh: '双池总览', en: 'All pools' },
+    { key: 'gemini', zh: 'Gemini 池', en: 'Gemini' },
+    { key: 'thirdParty', zh: 'Claude 池', en: 'Claude' },
+  ];
+  if (tabsEl) {
+    tabsEl.innerHTML =
+      '<span class="quota-scope-tabs" role="tablist">' +
+        filterTabs.map((ft) =>
+          '<button type="button" class="quota-scope-tab' + (adminSnapshotPoolFilter === ft.key ? ' is-active' : '') + '" data-snap-pool="' + ft.key + '">' +
+            esc(zh ? ft.zh : ft.en) +
+          '</button>',
+        ).join('') +
+      '</span>';
+  }
+
+  const episodes = Array.isArray(adminQuotaHistory?.episodes) ? adminQuotaHistory.episodes : [];
+  if (countEl) {
+    if (episodes.length > 0) {
+      countEl.style.display = 'inline-flex';
+      countEl.textContent = zh ? '共 ' + episodes.length + ' 周' : episodes.length + ' wk' + (episodes.length > 1 ? 's' : '');
+    } else {
+      countEl.style.display = 'none';
+    }
+  }
+
+  if (!episodes.length) {
+    listEl.innerHTML =
+      '<div class="wk-snap-empty">' +
+        esc(zh
+          ? '暂无周用量快照。成员同步用量与订阅额度后，系统将在每周重置前自动记录并封存各池成员使用比例。'
+          : 'No weekly usage snapshots yet. Per-pool member usage ratios are automatically captured before each weekly reset.') +
+      '</div>';
+    return;
+  }
+
+  const activeCount = (adminMembersCache || []).filter((m) => m && m.active).length;
+  const poolDefs = adminSnapshotPoolFilter === 'all'
+    ? [
+        { key: 'gemini', zh: 'Gemini 周池', en: 'Gemini weekly' },
+        { key: 'thirdParty', zh: 'Claude 周池', en: 'Claude weekly' },
+      ]
+    : [
+        adminSnapshotPoolFilter === 'gemini'
+          ? { key: 'gemini', zh: 'Gemini 周池', en: 'Gemini weekly' }
+          : { key: 'thirdParty', zh: 'Claude 周池', en: 'Claude weekly' },
+      ];
+
+  listEl.innerHTML = episodes.map((ep) => {
+    const rangeTxt = fmtSnapWindowRange(ep.windowStartMs, ep.windowEndMs, boardTzOffsetMin);
+    const kindBadge = ep.isCurrent
+      ? '<span class="ntag ntag-good">' + esc(zh ? '本周期 · 实时记录中' : 'Current · live') + '</span>'
+      : ep.kind === 'snapshot'
+        ? '<span class="ntag ntag-ver">' + esc(zh ? '已封存 · 重置前快照' : 'Sealed pre-reset') + '</span>'
+        : '<span class="ntag ntag-gray">' + esc(zh ? '历史账单回溯' : '7d bucket history') + '</span>';
+    const tierBadge = ep.planTier ? '<span class="mq-tier-pill">' + esc(ep.planTier) + '</span>' : '';
+    const totUsd = Number(ep.total?.totalUsd || 0);
+    const totUsdHtml = totUsd > 0 ? '<span class="mono wk-snap-tot-usd">' + esc(fmtUsd(totUsd)) + '</span>' : '';
+    const canApply = activeCount >= 2 && Boolean(ep.total?.available || ep.pools?.gemini?.available || ep.pools?.thirdParty?.available);
+    const applyBtnHtml = canApply
+      ? '<button type="button" class="btn btn-sm wk-snap-apply-btn" data-snap-apply="' + esc(ep.id) + '">' +
+          esc(zh ? '按此周反向分配 →' : 'Rebalance from week →') +
+        '</button>'
+      : '';
+
+    const dualOrderIdx = new Map();
+    if (adminSnapshotPoolFilter === 'all') {
+      const rankMap = ep.total?.byMember || {};
+      const allIds = new Set(Object.keys(rankMap));
+      for (const pKey of ['gemini', 'thirdParty']) {
+        for (const mr of ep.pools?.[pKey]?.members || []) {
+          if (mr && mr.id) allIds.add(mr.id);
+        }
+      }
+      const rankedIds = [...allIds].sort((a, b) => {
+        const ra = rankMap[a] || {};
+        const rb = rankMap[b] || {};
+        const pctDiff = (Number(rb.poolUsedPct) || 0) - (Number(ra.poolUsedPct) || 0);
+        if (Math.abs(pctDiff) > 1e-6) return pctDiff;
+        const usdDiff = (Number(rb.usd) || 0) - (Number(ra.usd) || 0);
+        if (Math.abs(usdDiff) > 1e-6) return usdDiff;
+        return String(a).localeCompare(String(b));
+      });
+      rankedIds.forEach((id, idx) => dualOrderIdx.set(id, idx));
+    }
+
+    const poolsHtml = poolDefs.map((pd) => {
+      const pObj = ep.pools?.[pd.key] || null;
+      if (!pObj || !pObj.available) {
+        return '<div class="wk-snap-pool-box is-empty">' +
+          '<div class="wk-snap-pool-head-wrap">' +
+            '<div class="wk-snap-pool-head">' +
+              '<span class="wk-snap-pool-name">' + esc(zh ? pd.zh : pd.en) + '</span>' +
+              '<span class="mono wk-snap-pool-quota">0%</span>' +
+            '</div>' +
+            '<div class="wk-snap-pool-sub mono"><span class="wk-snap-chip">' + esc(zh ? '该周无池消耗' : 'No pool usage') + '</span></div>' +
+          '</div>' +
+          '<div class="quota-budget-track wk-snap-bar"></div>' +
+          '<div class="wk-snap-pool-empty-note">' + esc(zh ? '该周期无消耗记录' : 'No usage recorded') + '</div>' +
+        '</div>';
+      }
+      const isRel = Boolean(pObj.isRelativeOnly);
+      const consumedPct = roundQuota1(Number(pObj.consumedPct) || 0);
+      const remPct = pObj.remainingPct != null ? roundQuota1(Number(pObj.remainingPct)) : null;
+      const quotaHeadTxt = !isRel && remPct != null
+        ? (zh ? '已用 ' + consumedPct + '% · 剩 ' + remPct + '%' : 'Used ' + consumedPct + '% · ' + remPct + '% left')
+        : (zh ? '7 天账单汇总' : '7d usage rollup');
+      const subChips = [];
+      if (Number(pObj.totalUsd) > 0) subChips.push(fmtUsd(pObj.totalUsd));
+      if (Number(pObj.totalTokens) > 0) subChips.push(fmtTok(pObj.totalTokens));
+      if (Number(pObj.totalSteps) > 0) subChips.push(pObj.totalSteps + (zh ? ' 轮' : ' steps'));
+      const subHeadHtml = subChips.length > 0
+        ? subChips.map((c) => '<span class="wk-snap-chip">' + esc(c) + '</span>').join('<span class="wk-snap-sep">·</span>')
+        : '<span class="wk-snap-chip">' + esc(zh ? '暂无成员上报消耗' : 'No member usage synced') + '</span>';
+
+      const rawList = Array.isArray(pObj.members) ? pObj.members.slice() : [];
+      const mList = dualOrderIdx.size > 0
+        ? rawList.sort((a, b) => {
+            const ia = dualOrderIdx.has(a.id) ? dualOrderIdx.get(a.id) : 9999;
+            const ib = dualOrderIdx.has(b.id) ? dualOrderIdx.get(b.id) : 9999;
+            return ia - ib;
+          })
+        : rawList;
+
+      let segSum = 0;
+      const segsHtml = mList.map((mr) => {
+        const w = isRel ? (Number(mr.usageSharePct) || 0) : (Number(mr.poolUsedPct) || 0);
+        if (!(w > 0)) return '';
+        const clamped = Math.max(0, Math.min(100 - segSum, w));
+        segSum += clamped;
+        return '<div class="quota-budget-seg" style="width:' + roundQuota1(clamped) + '%;background:' + esc(mr.color || 'var(--primary)') + '" title="' + esc(mr.name + ' ' + roundQuota1(w) + '%') + '"></div>';
+      }).join('');
+
+      const rowsHtml = mList.map((mr) => {
+        const usedPool = roundQuota1(Number(mr.poolUsedPct) || 0);
+        const sharePct = roundQuota1(Number(mr.usageSharePct) || 0);
+        const prevQ = mr.prevQuotaPct != null && Number.isFinite(Number(mr.prevQuotaPct)) ? roundQuota1(Number(mr.prevQuotaPct)) : null;
+        const isOverPrev = !isRel && prevQ != null && ((prevQ === 0 && (usedPool > 0 || Number(mr.usd) > 0)) || (prevQ > 0 && usedPool > prevQ + 0.05));
+        const primaryMetric = !isRel
+          ? '<span class="wk-snap-pct' + (isOverPrev ? ' is-over' : '') + '">' + esc((zh ? '占池 ' : 'Pool ') + usedPool + '%') +
+              (prevQ != null ? '<span class="wk-snap-quota-ref"> / ' + esc(prevQ + '%') + '</span>' : '') +
+            '</span>'
+          : '<span class="wk-snap-pct">' + esc((zh ? '占比 ' : 'Share ') + sharePct + '%') +
+              (prevQ != null ? '<span class="wk-snap-quota-ref"> / ' + esc(prevQ + '%') + '</span>' : '') +
+            '</span>';
+        const subLeftTxt = !isRel
+          ? (zh ? '组内 ' + sharePct + '%' : 'Share ' + sharePct + '%')
+          : (zh ? '参考账单' : '7d rollup');
+        const detailParts = [];
+        if (Number(mr.usd) > 0 || Number(mr.tokens) > 0 || Number(mr.steps) > 0) {
+          detailParts.push(fmtUsd(mr.usd));
+          detailParts.push(fmtTok(mr.tokens));
+          detailParts.push(mr.steps + (zh ? ' 轮' : ' st'));
+        } else {
+          detailParts.push(zh ? '无消耗' : 'idle');
+        }
+        const inactiveTag = !mr.active ? '<span class="ntag ntag-gray">' + esc(zh ? '已停用' : 'inactive') + '</span>' : '';
+        const zeroTag = prevQ === 0 ? '<span class="ntag ntag-gray">0%</span>' : '';
+        return '<div class="wk-snap-mrow">' +
+          '<div class="wk-snap-mrow-top">' +
+            '<span class="wk-snap-mname">' +
+              '<span class="dot" style="width:7px;height:7px;background:' + esc(mr.color || 'var(--primary)') + '"></span>' +
+              '<span class="wk-snap-mname-txt">' + esc(mr.name) + '</span>' +
+              inactiveTag + zeroTag +
+            '</span>' +
+            '<span class="wk-snap-primary mono">' + primaryMetric + '</span>' +
+          '</div>' +
+          '<div class="wk-snap-mrow-sub mono">' +
+            '<span class="wk-snap-sub-pct">' + esc(subLeftTxt) + '</span>' +
+            '<span class="wk-snap-mdetail">' + esc(detailParts.join(' · ')) + '</span>' +
+          '</div>' +
+        '</div>';
+      }).join('');
+
+      return '<div class="wk-snap-pool-box">' +
+        '<div class="wk-snap-pool-head-wrap">' +
+          '<div class="wk-snap-pool-head">' +
+            '<span class="wk-snap-pool-name">' + esc(zh ? pd.zh : pd.en) + '</span>' +
+            '<span class="mono wk-snap-pool-quota">' + esc(quotaHeadTxt) + '</span>' +
+          '</div>' +
+          '<div class="wk-snap-pool-sub mono">' + subHeadHtml + '</div>' +
+        '</div>' +
+        '<div class="quota-budget-track wk-snap-bar">' + segsHtml + '</div>' +
+        '<div class="wk-snap-members">' + rowsHtml + '</div>' +
+      '</div>';
+    }).join('');
+
+    return '<div class="wk-snap-card' + (ep.isCurrent ? ' is-current' : '') + '">' +
+      '<div class="wk-snap-card-head">' +
+        '<div class="wk-snap-card-title-grp">' +
+          '<span class="wk-snap-range mono">' + esc(rangeTxt) + '</span>' +
+          kindBadge +
+          tierBadge +
+          totUsdHtml +
+        '</div>' +
+        applyBtnHtml +
+      '</div>' +
+      '<div class="wk-snap-pools' + (poolDefs.length === 1 ? ' is-single' : '') + '">' + poolsHtml + '</div>' +
+    '</div>';
+  }).join('');
+}
+
+document.getElementById('adminSnapshotsPoolTabs')?.addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-snap-pool]');
+  if (!btn) return;
+  const next = btn.getAttribute('data-snap-pool') || 'all';
+  if (next !== adminSnapshotPoolFilter) {
+    adminSnapshotPoolFilter = next;
+    renderWeeklySnapshotsPanel();
+  }
+});
+
+document.getElementById('adminSnapshotsList')?.addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-snap-apply]');
+  if (!btn) return;
+  const epId = btn.getAttribute('data-snap-apply');
+  const episodes = Array.isArray(adminQuotaHistory?.episodes) ? adminQuotaHistory.episodes : [];
+  const ep = episodes.find((x) => x.id === epId);
+  if (!ep) return;
+  const active = getBatchActiveMembers();
+  if (active.length < 2) return;
+
+  const targetScope = adminSnapshotPoolFilter === 'all' ? 'total' : adminSnapshotPoolFilter;
+  batchQuotaScope = targetScope;
+  batchClearPoolOverrides = false;
+  initAllBatchDrafts();
+  batchQuotaOpen = true;
+
+  const fillScopeFromEp = (scKey, scopeHistObj) => {
+    const entries = active.map((m) => ({
+      id: m.id,
+      excludedZero: memberEffectiveScopePin(m, scKey) === 0,
+      usedPct: Number(scopeHistObj?.byMember?.[m.id]?.poolUsedPct ?? 0),
+    }));
+    const alloc = computeInverseQuotaAllocation(entries, 5);
+    for (const m of active) {
+      setBatchRawVal(m.id, String(alloc[m.id] ?? 0), scKey);
+    }
+  };
+
+  const rangeLabel = fmtSnapWindowRange(ep.windowStartMs, ep.windowEndMs, boardTzOffsetMin);
+  if (targetScope === 'total') {
+    fillScopeFromEp('total', ep.total);
+    const hasGem = Boolean(ep.pools?.gemini?.available);
+    const has3p = Boolean(ep.pools?.thirdParty?.available);
+    if (hasGem || has3p) {
+      fillScopeFromEp('gemini', hasGem ? ep.pools.gemini : null);
+      fillScopeFromEp('thirdParty', has3p ? ep.pools.thirdParty : null);
+      batchClearPoolOverrides = false;
+      batchQuotaNotice = lang === 'zh'
+        ? '已按 ' + rangeLabel + ' 周快照反向生成双池比例（5% 保底，确认后点「保存全部」生效）'
+        : 'Rebalanced Default, Gemini & Claude pools from ' + rangeLabel + ' snapshot (5% floor)';
+    } else {
+      batchClearPoolOverrides = anyActiveHasPoolOverride(active);
+      batchQuotaNotice = lang === 'zh'
+        ? '已按 ' + rangeLabel + ' 周快照反向生成比例（5% 保底，确认后点「保存全部」生效）'
+        : 'Rebalanced from ' + rangeLabel + ' snapshot (5% floor)';
+    }
+  } else {
+    const poolHist = ep.pools?.[targetScope]?.available ? ep.pools[targetScope] : ep.total;
+    fillScopeFromEp(targetScope, poolHist);
+    const scMeta = getScopeMeta(targetScope);
+    batchQuotaNotice = lang === 'zh'
+      ? '已按 ' + rangeLabel + ' 周快照反向生成 ' + scMeta.fullZh + '比例（5% 保底，确认后点「保存全部」生效）'
+      : 'Rebalanced ' + scMeta.fullEn + ' from ' + rangeLabel + ' snapshot (5% floor)';
+  }
+
+  activateAdminTab('members');
+  renderAdminQuotaSummaryBar();
+  requestAnimationFrame(() => {
+    document.getElementById('adminQuotaSummaryBar')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  });
 });
 
 function renderMasterQuotaPanel(data) {

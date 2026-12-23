@@ -61,6 +61,7 @@ import {
   normalizeOverQuotaAction,
   normalizeSubscriptionQuotaPayload,
   reconcileFamilySubscriptionQuota,
+  recordWeeklyPoolSnapshots,
   roundUsd,
 } from '../stats.mjs';
 import { acceptedCoverage, invalidateWeeklyBaselines, recordCoveredWatermarks, recordPoolChanges } from '../usage-coverage.mjs';
@@ -1327,6 +1328,9 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     }
     if (isSubQuotaMode && (masterQuotaUpdated || usageThroughAt !== null)) {
       await recordCoveredWatermarks(db, todayBoard, { skipPools: flaggedQuotaPools, changes: todayRaw.poolChanges });
+    }
+    if (isSubQuotaMode && (masterQuotaUpdated || addedSteps > 0 || addedTokens > 0 || addedUsd > 0)) {
+      await recordWeeklyPoolSnapshots(db, todayBoard, { now });
     }
     const capSnap =
       todayRaw.capsByMemberId?.get(member.id) ||

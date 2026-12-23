@@ -188,6 +188,7 @@ export const STYLES_BASE = `  :root {
     box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 24%, transparent);
     flex-shrink: 0;
   }
+  .ver-up-arr { display: none; }
   .sidebar-ver {
     display: block;
     width: 100%;
@@ -734,6 +735,7 @@ export const STYLES_BASE = `  :root {
   .range-chev {
     color: var(--muted);
     flex-shrink: 0;
+    margin-left: auto;
     transition: transform 0.16s ease;
   }
   .range-picker.open .range-chev { transform: rotate(180deg); color: var(--ink); }
@@ -746,6 +748,7 @@ export const STYLES_BASE = `  :root {
     border-top-color: var(--primary);
     animation: agf-spin 0.65s linear infinite;
     flex-shrink: 0;
+    margin-left: auto;
   }
   .range-popover {
     display: none;
@@ -1886,7 +1889,6 @@ export const STYLES_BASE = `  :root {
     font-size: 11px;
     font-weight: 400;
     color: var(--body);
-    word-break: break-all;
     overflow-wrap: anywhere;
   }
   #heroPacingReset {
