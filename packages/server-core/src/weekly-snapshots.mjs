@@ -218,7 +218,16 @@ export async function recordWeeklyPoolSnapshots(
     const livePool = board?.summary?.subscriptionPools?.[poolKey] || null;
     const liveVerified = board?.masterSubscriptionQuota?.windowVerified?.[winId] !== false;
     const cycleResetAt = Number(row.cycle_reset_at) || 0;
-    const expiredByClock = cycleResetAt > 0 && cycleResetAt <= now;
+    const liveResetAt = Number(livePool?.resetAt);
+    const liveResetIsToleratedFuture = Boolean(
+      livePool?.available &&
+        liveVerified &&
+        Number.isSafeInteger(liveResetAt) &&
+        liveResetAt > now &&
+        liveResetAt >= cycleResetAt &&
+        liveResetAt - cycleResetAt <= RESET_TOLERANCE_MS,
+    );
+    const expiredByClock = cycleResetAt > 0 && cycleResetAt <= now && !liveResetIsToleratedFuture;
     const supersededByNewWindow = Boolean(
       livePool?.available &&
         liveVerified &&

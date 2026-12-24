@@ -640,3 +640,76 @@ test('quotaHistory.episodes: returns live current week, multi-week sealed snapsh
   assert.equal(eps[3].pools.gemini.members[0].usageSharePct, 80);
   assert.equal(sumValues(eps[3].pools.gemini.suggestedQuotas), 100);
 });
+
+test('recordWeeklyPoolSnapshots: defers sealing while a verified live reset within RESET_TOLERANCE_MS is still in the future', async (t) => {
+  const { recordWeeklyPoolSnapshots } = await import('../packages/server-core/src/weekly-snapshots.mjs');
+  const { ensureSchema } = await import('../packages/server-core/src/schema.mjs');
+  const db = createSqliteAdapter(':memory:');
+  t.after(() => db.close());
+  await ensureSchema(db);
+
+  const cycleResetAt = Date.UTC(2026, 11, 24, 10, 0, 0);
+  const cycleStartMs = cycleResetAt - WEEK_MS;
+  const liveResetAt = cycleResetAt + 5 * 60_000; // +5m, within RESET_TOLERANCE_MS
+
+  await db.run(
+    `INSERT INTO weekly_pool_snapshots (
+       pool, cycle_reset_at, cycle_start_ms, plan_tier, remaining_pct, consumed_pct,
+       attributed_consumed_pct, unattributed_pct, total_usd, total_tokens, total_steps,
+       member_shares_json, observed_at, sealed_at, updated_at
+     ) VALUES ('gemini', ?, ?, 'Google AI Ultra', 40, 60, 60, 0, 10, 1000, 10, '[]', ?, NULL, ?)`,
+    [cycleResetAt, cycleStartMs, cycleResetAt - 10 * 60_000, cycleResetAt - 10 * 60_000],
+  );
+
+  const board = {
+    summary: {
+      quotaMode: 'subscription',
+      subscriptionPools: {
+        gemini: {
+          available: true,
+          resetAt: liveResetAt,
+          cycleStartMs,
+          remainingPct: 35,
+          consumedPct: 65,
+          attributedConsumedPct: 65,
+          unattributedPct: 0,
+          observedAt: cycleResetAt + 2 * 60_000,
+        },
+      },
+    },
+    masterSubscriptionQuota: {
+      planTier: 'Google AI Ultra',
+      windowVerified: { 'gemini-weekly': true },
+    },
+    members: [
+      {
+        id: 'm1',
+        name: 'Alice',
+        active: true,
+        subscriptionUsage: {
+          gemini: {
+            memberUsd: 12,
+            memberTokens: 1500,
+            memberSteps: 14,
+            memberPoolPct: 65,
+          },
+        },
+      },
+    ],
+  };
+
+  // Clock is 2m past stored cycleResetAt, but liveResetAt (T+5m) is still in the future within tolerance
+  const resMid = await recordWeeklyPoolSnapshots(db, board, { now: cycleResetAt + 2 * 60_000 });
+  assert.equal(resMid.sealed, 0, 'must defer sealing while tolerated live reset is still in the future');
+  assert.equal(resMid.updated, 1, 'must keep updating active snapshot with usage between T and liveResetAt');
+  const rowMid = await db.get('SELECT * FROM weekly_pool_snapshots WHERE pool = ? AND cycle_reset_at = ?', ['gemini', cycleResetAt]);
+  assert.equal(rowMid.sealed_at, null);
+  assert.equal(rowMid.consumed_pct, 65);
+  assert.equal(rowMid.total_tokens, 1500);
+
+  // Once clock passes liveResetAt, the snapshot seals normally
+  const resAfter = await recordWeeklyPoolSnapshots(db, board, { now: liveResetAt + 60_000 });
+  assert.equal(resAfter.sealed, 1, 'must seal once clock passes liveResetAt');
+  const rowAfter = await db.get('SELECT * FROM weekly_pool_snapshots WHERE pool = ? AND cycle_reset_at = ?', ['gemini', cycleResetAt]);
+  assert.equal(rowAfter.sealed_at, cycleResetAt);
+});
