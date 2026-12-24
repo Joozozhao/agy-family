@@ -166,6 +166,28 @@ Then simply ask your AI to deploy `agy-family` or invite a new member.
 
 ---
 
+## FAQ
+
+### 1. Without a reverse proxy, does this rely purely on the honor system? What if someone uses an unenrolled device?
+
+Antigravity members connect directly from Google's official clients to Google's servers. To avoid Google ToS bans and ensure the group manager never sees members' prompts or source code, `agy-family` deliberately does not route traffic through a man-in-the-middle proxy. As a physical consequence, a machine where `agy-family` was never installed cannot be blocked *before* sending a request.
+
+In practice, enforcement relies on two layers:
+
+- **Enrolled devices enforce limits locally**: With `auto-lock` enabled, over-quota members are blocked before model invocation by the local `PreInvocation` hook (0 tokens). Removing or disabling the hook triggers a `lock.bypassed` alert, and deleting local chats (including within throttle windows) is countered by step-digest staging, session watermarks, and server-side `MAX()`.
+- **Unenrolled usage is caught by official pool reconciliation**: The board reconciles reported usage against Google's actual 5h / weekly remaining pool percentages. If someone consumes shared quota from an unenrolled machine, the unexplained pool drop raises a `quota.unattributed` alert, **isolates the unattributed drop so honest reporting teammates are never over-charged or falsely locked**, and narrows down offline / account-mismatch / zero-reporting suspects. In a family group of at most 6 people, persistent ghost usage is straightforward for the manager to spot and remove from Google Family.
+
+### 2. How does attribution work with multiple Google accounts (or multiple family groups) on one device?
+
+Common multi-account workflows are isolated automatically, with one explicit boundary:
+
+- **Switching between family and personal accounts (even mid-hour)**: With SHA-256 email binding, a local incremental attribution ledger (`account-ledger.json`) tracks raw watermarks per turn. Tokens spent while switched to a personal account are recorded as excluded deltas, so mid-hour switches neither bill personal usage to the family board nor lose subsequent family turns.
+- **Different accounts across Desktop App, 2.x IDE, and `agy` CLI**: Active accounts are detected independently per surface (`desktopApp`, `ide`, `cli`), so using a personal account in Desktop App while running a family account in CLI or IDE stays separated.
+- **Joining multiple family groups on one computer**: `agy-family join` supports coexisting memberships bound to distinct emails with isolated per-group ledgers, and `agy-family login` stores isolated quota profiles (`quota-profiles/`) so shared quota refreshes keep working while your daily IDE/CLI is signed into a personal account.
+- **Known limitation**: Official local SQLite `steps` tables do not store an email column on each individual step, so attribution relies on real-time turn hooks (`Stop` / `statusLine`). If hooks are disabled while repeatedly switching accounts offline—or in third-party frontends that record no per-step identity and fire no hooks (such as Orca, excluded by default under bound mode)—historical steps cannot be retroactively split by account.
+
+---
+
 ## More Options &amp; Details
 
 <details>

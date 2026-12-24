@@ -1567,3 +1567,194 @@ esac
     assert.equal((await overview()).masterSubscriptionQuota.gemini.weeklyPct, 23);
     assert.deepEqual(history(), ['0.95', '0.23', '0.23', '0.23']);
   });
+
+test('#52: throttled Stop stages step-digest watermarks locally, recovers use-and-delete turns without double-counting, and bypasses throttle on local chat deletion/shrinkage', async (t) => {
+  const { drainPendingSync } = await import('../packages/cli/src/pending-sync.mjs');
+  const { installAntigravityIntegration, handleStop } = await import('../packages/cli/src/hook.mjs');
+  const {
+    evaluateLocalTamperBaseline,
+    getRootMembership,
+    MIN_REGRESSION_FORCE_SYNC_COOLDOWN_MS,
+    readJsonSafe,
+    resolveMembershipStateDir,
+    stageLocalTurnSnapshot,
+  } = await import('../packages/cli/src/client-state.mjs');
+
+  // 1. Unit check: single-session step shrinkage & 15s anti-flood cooldown state machine
+  const base0 = evaluateLocalTamperBaseline({
+    prevBaseline: null,
+    baselineScope: 'scope-52',
+    odometer: { dbFiles: 3, allTimeSteps: 40, allTimeTokens: 80_000 },
+    sessionWatermarks: [{ id: 'aabbccddeeff', steps: 20, tokens: 50_000, lastTsMs: 1_000_000 }],
+    now: 1_000_000,
+  });
+  assert.equal(base0.regressionDetected, false);
+  assert.equal(base0.forceImmediate, false);
+
+  // Shrinking a single session from 20 -> 5 steps triggers immediate forced sync even if aggregate odometer grew!
+  const shrunk = evaluateLocalTamperBaseline({
+    prevBaseline: base0.nextBaseline,
+    baselineScope: 'scope-52',
+    odometer: { dbFiles: 4, allTimeSteps: 45, allTimeTokens: 90_000 },
+    sessionWatermarks: [{ id: 'aabbccddeeff', steps: 5, tokens: 12_000, lastTsMs: 1_001_000 }],
+    now: 1_001_000,
+  });
+  assert.equal(shrunk.regressionDetected, true);
+  assert.equal(shrunk.forceImmediate, true);
+
+  // Simulate pushClientSync completing the forced sync at t = 1_002_000, then another deletion 3s later (< 15s cooldown)
+  const postSyncBase = { ...shrunk.nextBaseline, pendingForceSync: false, lastForcedAt: 1_002_000 };
+  const withinCooldown = evaluateLocalTamperBaseline({
+    prevBaseline: postSyncBase,
+    baselineScope: 'scope-52',
+    odometer: { dbFiles: 3, allTimeSteps: 40, allTimeTokens: 80_000 },
+    sessionWatermarks: [],
+    now: 1_005_000,
+  });
+  assert.equal(withinCooldown.regressionDetected, true);
+  assert.equal(withinCooldown.forceImmediate, false, 'must respect 15s anti-flood cooldown');
+  assert.equal(withinCooldown.nextBaseline.pendingForceSync, true, 'must latch pendingForceSync across cooldown');
+
+  const afterCooldown = evaluateLocalTamperBaseline({
+    prevBaseline: withinCooldown.nextBaseline,
+    baselineScope: 'scope-52',
+    odometer: { dbFiles: 3, allTimeSteps: 40, allTimeTokens: 80_000 },
+    sessionWatermarks: [],
+    now: 1_002_000 + MIN_REGRESSION_FORCE_SYNC_COOLDOWN_MS + 100,
+  });
+  assert.equal(afterCooldown.forceImmediate, true, 'latched regression flushes as soon as 15s cooldown expires');
+
+  // 2. Full end-to-end client + server test: 300s syncIntervalSeconds, use-and-delete inside throttle window!
+  const home = profile(t);
+  const server = await startNodeServer({ dbPath: ':memory:', port: 0, host: '127.0.0.1', adminKey: 'fixture' });
+  t.after(() => server.close());
+  const origin = `http://127.0.0.1:${server.port}`;
+
+  await adminApiRequest({
+    url: origin,
+    adminKey: 'fixture',
+    path: '/api/admin/settings',
+    method: 'PATCH',
+    body: { syncIntervalSeconds: 300 },
+  });
+
+  const convDir = join(home, '.gemini', 'antigravity-cli', 'conversations');
+  mkdirSync(convDir, { recursive: true });
+  const now = Date.now();
+  const curHourStart = Math.floor(now / HOUR_MS) * HOUR_MS;
+  const tStep1 = Math.max(curHourStart + 1000, now - 20_000);
+  const tStep2 = tStep1 + 2000;
+  const tStep3 = tStep1 + 4000;
+
+  const writeChatDb = (filePath, rows) => {
+    const d = new DatabaseSync(filePath);
+    d.exec('CREATE TABLE steps (step_type INTEGER, status INTEGER, metadata BLOB)');
+    for (const r of rows) {
+      d.prepare('INSERT INTO steps VALUES (15, 3, ?)').run(makeStepMetadata(r));
+    }
+    d.close();
+  };
+
+  const db1Path = join(convDir, 'chat-1.db');
+  writeChatDb(db1Path, [{ tsMs: tStep1, input: 100_000, output: 10_000 }]);
+
+  const familyEmail = 'member52@example.test';
+  writeFileSync(join(home, '.gemini', 'jetski-standalone-oauth-token'), JSON.stringify({ id_token_email: familyEmail }));
+
+  const created = await adminApiRequest({
+    url: origin,
+    adminKey: 'fixture',
+    path: '/api/admin/members',
+    method: 'POST',
+    body: { name: 'Member52', email: familyEmail, usageSince: null },
+  });
+  await runCli(home, origin, ['join', created.inviteUri, '--no-hook']);
+
+  const readServerTokens = async () =>
+    Number((await server.db.get('SELECT SUM(input_tokens) AS n FROM usage_buckets WHERE member_id = ?', [created.member.id]))?.n || 0);
+  assert.equal(await readServerTokens(), 100_000);
+
+  // Install hook & spawn tracker so we drive `drainPendingSync` deterministically
+  const workers = [];
+  const hookOpts = {
+    home,
+    cliPath: cli,
+    spawnFn(_exe, args) {
+      if (args[1] === 'drain-pending') workers.push(args[2]);
+      return { pid: process.pid, unref() {}, on() {} };
+    },
+  };
+  installAntigravityIntegration(hookOpts);
+  const stateDir = resolveMembershipStateDir(home, getRootMembership(home));
+
+  // Turn 2 finishes 10s into the 300s throttle window (+500,000 input tokens in chat-2.db)
+  const db2Path = join(convDir, 'chat-2.db');
+  writeChatDb(db2Path, [
+    { tsMs: tStep2, input: 300_000, output: 20_000 },
+    { tsMs: tStep2 + 500, input: 200_000, output: 15_000 },
+  ]);
+  handleStop(hookOpts);
+  assert.equal(workers.length, 1);
+
+  // While throttled, stageLocalTurnSnapshot locks chat-2.db's 500,000 tokens + step digests locally with 0 HTTP uploads
+  const stage1 = await stageLocalTurnSnapshot({ cfg: getRootMembership(home), home });
+  assert.equal(stage1.staged, true);
+  assert.equal(stage1.regressionDetected, false);
+  assert.equal(stage1.forceImmediate, false);
+  const stagedPending = readJsonSafe(join(stateDir, 'pending-buckets.json'));
+  assert.equal(stagedPending?.stagedOnly, true, 'normal throttled staging marks stagedOnly=true to avoid extra /auth/me');
+  assert.equal(stagedPending?.buckets?.[0]?.inputTokens, 600_000);
+  assert.equal(await readServerTokens(), 100_000, 'server still at 100k during quiet throttle window');
+
+  // Member IMMEDIATELY deletes chat-2.db inside the 300s throttle window ("use-and-delete" attempt!)
+  const savedDb2Bytes = readFileSync(db2Path);
+  rmSync(db2Path, { force: true });
+
+  // Run REAL `drain-pending` CLI while 280+ seconds STILL remain on the 300s syncIntervalSeconds schedule!
+  // It must detect the deletion via `stage`, bypass the remaining 280s throttle immediately, and upload all 600,000 tokens!
+  await runCli(home, origin, ['drain-pending', workers[0]]);
+  assert.equal(
+    await readServerTokens(),
+    600_000,
+    'throttled turn tokens (100k + 500k deleted chat) must be immediately flushed despite chat-2.db deletion!',
+  );
+  const tamperEvents = await server.db.all(
+    "SELECT kind, summary FROM integrity_events WHERE member_id = ? AND kind LIKE 'odometer.%'",
+    [created.member.id],
+  );
+  // Note: server odometer was 1 DB / 1 step before Turn 2 and is still 1 DB / 1 step after chat-2.db was created & deleted between syncs,
+  // proving client-side local baseline caught a between-sync deletion that server odometer alone could never have seen!
+  assert.equal(tamperEvents.length, 0);
+
+  // Add Turn 3 (+50,000 tokens in chat-3.db) AND restore chat-2.db later: step-digest union must produce 650,000 (never 1,150,000!)
+  const db3Path = join(convDir, 'chat-3.db');
+  writeChatDb(db3Path, [{ tsMs: tStep3, input: 50_000, output: 5_000 }]);
+  await runCli(home, origin, ['sync', '--no-probe']);
+  assert.equal(await readServerTokens(), 650_000, 'subsequent turn in same hour adds +50k on top of retained 600k');
+
+  writeFileSync(db2Path, savedDb2Bytes);
+  await runCli(home, origin, ['sync', '--no-probe']);
+  assert.equal(await readServerTokens(), 650_000, 'restoring deleted chat-2.db must never double-count its 500k tokens');
+
+  // 3. P1-1 & P1-2 guards:
+  //    - Stale `agy-login` CLI identity in active-account.json must NOT poison account-ledger.json or stage CLI turns prematurely
+  //    - `blockedByMinVersion` suppresses `forceImmediate` so 426-gated clients never loop unthrottled on Stop
+  const { writeActiveAccountCache, hashEmailSha256 } = await import('../packages/core/src/index.mjs');
+  rmSync(join(home, '.gemini', 'jetski-standalone-oauth-token'), { force: true });
+  writeActiveAccountCache(hashEmailSha256('stale-other@example.test'), {
+    home,
+    slot: 'cli',
+    source: 'agy-login',
+    now: Date.now(),
+  });
+  const ledgerBefore = readJsonSafe(join(stateDir, 'account-ledger.json'));
+  const db4Path = join(convDir, 'chat-4.db');
+  writeChatDb(db4Path, [{ tsMs: tStep3 + 1000, input: 77_000, output: 1_000 }]);
+  const staleStage = await stageLocalTurnSnapshot({ cfg: getRootMembership(home), home });
+  assert.equal(staleStage.staged, false, 'must not stage CLI turn when active-account.json has mismatch/stale agy-login');
+  assert.deepEqual(
+    readJsonSafe(join(stateDir, 'account-ledger.json')),
+    ledgerBefore,
+    'must not poison account-ledger.json excluded totals before runSyncOnce refreshes live CLI login',
+  );
+});

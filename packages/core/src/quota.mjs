@@ -25,9 +25,9 @@ import {
 } from './account.mjs';
 import { readJsonSafe, writeJsonAtomic } from './fs-json.mjs';
 import { normalizeBaseUrl, sameBoardUrl } from './invite.mjs';
-import { renameFileAtomic, withSqliteFileLock } from './quiet-sqlite-warning.mjs';
+import { isSqliteBusyError, renameFileAtomic, withSqliteFileLock } from './quiet-sqlite-warning.mjs';
 import { normalizeQuotaSource, QUOTA_WINDOWS } from './quota-windows.mjs';
-export { renameFileAtomic, withSqliteFileLock };
+export { isSqliteBusyError, renameFileAtomic, withSqliteFileLock };
 import { isCurrentQuotaProfile, quotaProfileEnv } from './quota-profiles.mjs';
 import { readAntigravitySystemCredentialSecret, resolvePowerShellBinary } from './system-credential.mjs';
 
@@ -871,19 +871,121 @@ function normalizeBucketsForOutput(rawBuckets, observedAt, now, source) {
 
 // A CLI event must identify its own account. The email remains useful for
 // attributing usage even when the quota section is empty or absent.
-export function ingestActiveStatusLine(payload, { home = homedir(), now = Date.now() } = {}) {
+export function ingestActiveStatusLine(
+  payload,
+  { home = homedir(), now = Date.now(), fastNonBlocking = false, lockBusyTimeoutMs, lockBusyRetries } = {},
+) {
   const email = extractEmailFromHookPayload(payload);
   if (!email) return { captured: false, matchedMaster: false, quota: null };
   const emailHash = hashEmailSha256(email);
   const busy = ['working', 'reviewing', 'tool_use', 'authenticating', 'initializing'].includes(payload.agent_state);
-  writeActiveAccountCache(emailHash, { home, now, slot: 'cli', source: 'statusline', busy });
-  const result = ingestStatusLineQuotaPayload({ ...payload, email }, { home, now });
+  writeActiveAccountCache(emailHash, {
+    home,
+    now,
+    slot: 'cli',
+    source: 'statusline',
+    busy,
+    minRewriteMs: fastNonBlocking ? 4_000 : 0,
+  });
+  const result = ingestStatusLineQuotaPayload(
+    { ...payload, email },
+    { home, now, fastNonBlocking, lockBusyTimeoutMs, lockBusyRetries },
+  );
   return { ...result, emailHash };
+}
+
+function evaluateStatusLineCacheMerge(
+  existing,
+  { payload, accountKey, emailHash, agyBarKey, maskedEmail, planTier, provider, now },
+) {
+  const accounts = existing?.accounts && typeof existing.accounts === 'object' ? { ...existing.accounts } : {};
+  const prevSlot = accounts[accountKey] && typeof accounts[accountKey] === 'object' ? accounts[accountKey] : {};
+  const prevBuckets = prevSlot.buckets && typeof prevSlot.buckets === 'object' ? prevSlot.buckets : {};
+
+  const mergedBuckets = {};
+  let valid = false;
+  let captured = false;
+  for (const { id: key } of QUOTA_WINDOWS) {
+    const entry = normalizeBucketEntry(payload.quota[key], now);
+    const inc = entry && now - entry.observedAt <= MAX_CACHE_AGE_MS ? entry : null;
+    if (inc) {
+      valid = true;
+      inc.source = provider;
+    }
+    const prev = normalizeBucketEntry(prevBuckets[key], prevSlot.observedAt || prevSlot.updatedAt || now, prevSlot.source);
+    const winner = pickFresherQuotaBucket(inc, prev, now);
+    if (winner && winner === inc) captured = true;
+    if (winner) mergedBuckets[key] = winner;
+  }
+
+  if (!valid || !Object.keys(mergedBuckets).length) {
+    return { valid: false, captured: false, mergedBuckets: null, nextSlot: null, accounts: null };
+  }
+  if (!captured) {
+    return { valid: true, captured: false, mergedBuckets, nextSlot: null, accounts: null };
+  }
+
+  const nextSlot = {
+    emailHash,
+    ...(agyBarKey || prevSlot.agyBarKey ? { agyBarKey: agyBarKey || prevSlot.agyBarKey } : {}),
+    accountLabel: maskedEmail || prevSlot.accountLabel || '',
+    planTier: planTier || prevSlot.planTier || '',
+    source: provider,
+    observedAt: Math.max(...Object.values(mergedBuckets).map((b) => b.observedAt)),
+    updatedAt: now,
+    buckets: mergedBuckets,
+  };
+  accounts[accountKey] = nextSlot;
+  return { valid: true, captured: true, mergedBuckets, nextSlot, accounts };
+}
+
+const STATUSLINE_UNCHANGED_SKIP_MS = 12_000;
+
+function isUnchangedFastStatusLineTick(
+  existing,
+  { payload, accountKey, emailHash, agyBarKey, maskedEmail, planTier, now },
+) {
+  if (!existing || existing.lastAccountKey !== accountKey) return false;
+  const prevSlot = existing.accounts?.[accountKey];
+  if (!prevSlot || typeof prevSlot !== 'object' || prevSlot.emailHash !== emailHash) return false;
+  const prevObs = Number(prevSlot.observedAt) || 0;
+  if (!(prevObs > 0 && now >= prevObs && now - prevObs < STATUSLINE_UNCHANGED_SKIP_MS)) return false;
+  if (planTier && planTier !== (prevSlot.planTier || '')) return false;
+  if (maskedEmail && !prevSlot.accountLabel) return false;
+  if (agyBarKey && !prevSlot.agyBarKey) return false;
+
+  const prevBuckets = prevSlot.buckets && typeof prevSlot.buckets === 'object' ? prevSlot.buckets : {};
+  let hasAnyValid = false;
+  for (const { id: key } of QUOTA_WINDOWS) {
+    const entry = normalizeBucketEntry(payload.quota[key], now);
+    const inc = entry && now - entry.observedAt <= MAX_CACHE_AGE_MS ? entry : null;
+    const prev = normalizeBucketEntry(prevBuckets[key], prevSlot.observedAt || prevSlot.updatedAt || now, prevSlot.source);
+    if (!inc) {
+      if (prev && ((prev.resetTs && prev.resetTs <= now) || now - (Number(prev.observedAt) || 0) > MAX_CACHE_AGE_MS)) {
+        return false;
+      }
+      continue;
+    }
+    if (!prev) return false;
+    const bObs = Number(prev.observedAt) || 0;
+    if (!(bObs > 0 && now >= bObs && now - bObs < STATUSLINE_UNCHANGED_SKIP_MS)) return false;
+    hasAnyValid = true;
+    if (Math.abs(inc.remainingFraction - prev.remainingFraction) > 1e-6) return false;
+    const incReset = inc.resetTs ?? null;
+    const prevReset = prev.resetTs ?? null;
+    if (incReset !== prevReset && (incReset === null || prevReset === null || Math.abs(incReset - prevReset) > RESET_TOLERANCE_MS)) {
+      return false;
+    }
+  }
+  return hasAnyValid;
 }
 
 // Local adapters can supply a pre-verified hash. The cache contains only a
 // masked label and numeric readings, never the plaintext email.
-export function ingestStatusLineQuotaPayload(payload, { home = homedir(), now = Date.now(), source = '' } = {}) {
+export function ingestStatusLineQuotaPayload(
+  payload,
+  { home = homedir(), now = Date.now(), source = '', fastNonBlocking = false, lockBusyTimeoutMs, lockBusyRetries } = {},
+) {
   if (!payload || typeof payload !== 'object' || !payload.quota || typeof payload.quota !== 'object') {
     return { captured: false, matchedMaster: false, quota: null };
   }
@@ -896,59 +998,78 @@ export function ingestStatusLineQuotaPayload(payload, { home = homedir(), now = 
   const accountKey = emailHash;
   const planTier = normalizePlanTier(payload.plan_tier || payload.planTier || payload.tier || '');
   const provider = normalizeQuotaSource(source || 'agy-family-statusline');
+  const mergeCtx = { payload, accountKey, emailHash, agyBarKey, maskedEmail, planTier, provider, now };
 
-  const writeOutcome = withQuotaCacheLock(home, () => {
-    const existing = readLocalQuotaCache({ home }) || { version: 1, accounts: {} };
-    const accounts = existing.accounts && typeof existing.accounts === 'object' ? { ...existing.accounts } : {};
-    const prevSlot = accounts[accountKey] && typeof accounts[accountKey] === 'object' ? accounts[accountKey] : {};
-    const prevBuckets = prevSlot.buckets && typeof prevSlot.buckets === 'object' ? prevSlot.buckets : {};
-
-    const mergedBuckets = {};
-    let valid = false;
-    let captured = false;
-    for (const { id: key } of QUOTA_WINDOWS) {
-      const entry = normalizeBucketEntry(payload.quota[key], now);
-      const inc = entry && now - entry.observedAt <= MAX_CACHE_AGE_MS ? entry : null;
-      if (inc) {
-        valid = true;
-        inc.source = provider;
-      }
-      const prev = normalizeBucketEntry(prevBuckets[key], prevSlot.observedAt || prevSlot.updatedAt || now, prevSlot.source);
-      const winner = pickFresherQuotaBucket(inc, prev, now);
-      if (winner && winner === inc) captured = true;
-      if (winner) mergedBuckets[key] = winner;
+  // Fast lock-free precheck for statusLine hooks: 95%+ of UI refresh ticks within 12s carry identical
+  // quota readings and can return immediately without loading `node:sqlite` or acquiring a file lock (#53).
+  if (fastNonBlocking) {
+    const existingSnap = readLocalQuotaCache({ home }) || { version: 1, accounts: {} };
+    if (isUnchangedFastStatusLineTick(existingSnap, mergeCtx)) {
+      return {
+        captured: false,
+        matchedMaster: false,
+        unchangedSkipped: true,
+        emailHash,
+        quota: extractLocalSubscriptionQuota({ home, expectedEmailHash: emailHash, now }),
+      };
     }
-
-    if (!valid || !Object.keys(mergedBuckets).length) {
-      return { valid: false, captured: false, mergedBuckets: null, nextSlot: null };
+    const pre = evaluateStatusLineCacheMerge(existingSnap, mergeCtx);
+    if (!pre.valid) {
+      return { captured: false, matchedMaster: false, quota: null };
     }
-    if (!captured) {
-      return { valid: true, captured: false, mergedBuckets, nextSlot: null };
+    if (!pre.captured) {
+      return {
+        captured: false,
+        matchedMaster: false,
+        emailHash,
+        quota: extractLocalSubscriptionQuota({ home, expectedEmailHash: emailHash, now }),
+      };
     }
+  }
 
-    const nextSlot = {
-      emailHash,
-      ...(agyBarKey || prevSlot.agyBarKey ? { agyBarKey: agyBarKey || prevSlot.agyBarKey } : {}),
-      accountLabel: maskedEmail || prevSlot.accountLabel || '',
-      planTier: planTier || prevSlot.planTier || '',
-      source: provider,
-      observedAt: Math.max(...Object.values(mergedBuckets).map(b => b.observedAt)),
-      updatedAt: now,
-      buckets: mergedBuckets,
-    };
-    accounts[accountKey] = nextSlot;
+  const lockOpts =
+    fastNonBlocking || lockBusyTimeoutMs !== undefined || lockBusyRetries !== undefined
+      ? {
+          busyTimeoutMs: lockBusyTimeoutMs ?? (fastNonBlocking ? 200 : undefined),
+          busyRetries: lockBusyRetries ?? (fastNonBlocking ? 0 : undefined),
+        }
+      : undefined;
 
-    writeLocalQuotaCache(
-      {
-        version: 1,
-        lastAccountKey: accountKey,
-        updatedAt: now,
-        accounts,
+  let writeOutcome;
+  try {
+    writeOutcome = withQuotaCacheLock(
+      home,
+      () => {
+        const evaluated = evaluateStatusLineCacheMerge(
+          readLocalQuotaCache({ home }) || { version: 1, accounts: {} },
+          mergeCtx,
+        );
+        if (!evaluated.valid || !evaluated.captured) return evaluated;
+        writeLocalQuotaCache(
+          {
+            version: 1,
+            lastAccountKey: accountKey,
+            updatedAt: now,
+            accounts: evaluated.accounts,
+          },
+          { home },
+        );
+        return evaluated;
       },
-      { home },
+      lockOpts,
     );
-    return { valid: true, captured: true, mergedBuckets, nextSlot };
-  });
+  } catch (err) {
+    if (fastNonBlocking && isSqliteBusyError(err)) {
+      return {
+        captured: false,
+        matchedMaster: false,
+        busySkipped: true,
+        emailHash,
+        quota: extractLocalSubscriptionQuota({ home, expectedEmailHash: emailHash, now }),
+      };
+    }
+    throw err;
+  }
 
   if (!writeOutcome.valid) {
     return { captured: false, matchedMaster: false, quota: null };

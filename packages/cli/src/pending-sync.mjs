@@ -2,7 +2,7 @@
 // acknowledging its revision can never delete a turn queued during an upload.
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, rmSync, watch } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -240,17 +240,80 @@ export function wakePendingSync({
   }, dir);
 }
 
+function hasPendingQueueChanged(home, dir, expectedRow) {
+  if (!existsSync(join(dir, 'pending-sync.db'))) return true;
+  let roDb;
+  try {
+    roDb = openLocalDb(home, 'pending-sync.db', dir, { readOnly: true });
+    const snap = roDb.prepare('SELECT scope, revision, worker FROM pending WHERE id = 1').get();
+    if (!snap) return true;
+    return (
+      snap.worker !== expectedRow.worker ||
+      snap.revision !== expectedRow.revision ||
+      snap.scope !== expectedRow.scope
+    );
+  } catch {
+    return false;
+  } finally {
+    try {
+      roDb?.close();
+    } catch {}
+  }
+}
+
+function waitForPendingWakeOrDelay(home, dir, waitMs, expectedRow) {
+  if (!(waitMs > 0)) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    let watcher = null;
+    let debounceTimer = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (debounceTimer) clearTimeout(debounceTimer);
+      try {
+        watcher?.close();
+      } catch {}
+      resolve();
+    };
+    const timer = setTimeout(finish, waitMs);
+    try {
+      watcher = watch(dir, (_event, filename) => {
+        if (!filename || !String(filename).startsWith('pending-sync.db')) return;
+        if (debounceTimer) clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(() => {
+          if (hasPendingQueueChanged(home, dir, expectedRow)) {
+            finish();
+          }
+        }, 40);
+      });
+      watcher.on?.('error', () => {
+        try {
+          watcher?.close();
+        } catch {}
+        watcher = null;
+      });
+    } catch {
+      // Directory watch unavailable; fall back to timer.
+    }
+  });
+}
+
 export async function drainPendingSync({
   home = homedir(),
   stateDir = '',
   worker,
   getConfig,
   sync,
+  stage = null,
   now = Date.now,
   wait = sleep,
 }) {
   if (!worker) return;
   const dir = resolveStateDir(home, stateDir);
+  let lastStagedRevision = '';
+  let lastStageCheckAt = 0;
   const readOwn = () =>
     queue(
       home,
@@ -270,14 +333,43 @@ export async function drainPendingSync({
       queue(home, false, (db) => db.prepare('DELETE FROM pending WHERE worker=?').run(worker), dir);
       return;
     }
-    let delay = row.retry_at - now();
+    const curNow = now();
+    let delay = row.retry_at - curNow;
     const waitingBackoff = delay > 0;
-    if (delay <= 0) {
-      const slot = claimAutoSyncSlot({ home, stateDir: dir, now: now() });
-      if (!slot.claimed) delay = slot.lastAutoSyncAt + slot.intervalSeconds * 1000 - now();
+    if (!waitingBackoff) {
+      const slot = claimAutoSyncSlot({ home, stateDir: dir, now: curNow });
+      if (!slot.claimed) {
+        delay = slot.lastAutoSyncAt + slot.intervalSeconds * 1000 - curNow;
+        if (
+          typeof stage === 'function' &&
+          delay > 0 &&
+          (row.revision !== lastStagedRevision || curNow < lastStageCheckAt || curNow - lastStageCheckAt >= 30_000)
+        ) {
+          lastStagedRevision = row.revision;
+          lastStageCheckAt = curNow;
+          try {
+            const staged = await stage(cfg, () => {
+              if (!readOwn() || pendingScope(getConfig()) !== row.scope) {
+                throw new Error('Pending sync was cancelled.');
+              }
+            });
+            if (staged?.forceImmediate && !(Number(row.failures) > 0)) {
+              claimAutoSyncSlot({ home, stateDir: dir, now: now(), alreadyClaimed: true });
+              delay = 0;
+            }
+          } catch {
+            // Best-effort local staging; normal sync still runs when the throttle window ends.
+          }
+        }
+      }
     }
     if (delay > 0) {
-      await wait(Math.min(delay, waitingBackoff ? 5_000 : 30_000));
+      const sliceMs = Math.min(delay, waitingBackoff ? 5_000 : 30_000);
+      if (wait === sleep && !waitingBackoff && typeof stage === 'function') {
+        await waitForPendingWakeOrDelay(home, dir, sliceMs, row);
+      } else {
+        await wait(sliceMs);
+      }
       continue;
     }
     let complete = false;

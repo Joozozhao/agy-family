@@ -396,6 +396,8 @@ export async function buildSyncPayload({
     nextSyncedHashes,
     attributedHashes: diff.nextSyncedHashes,
     nextAccountLedger: attr.nextLedger,
+    verifiedBucketKeys: attr.verifiedBucketKeys,
+    hasMismatchSource: Boolean(attr.hasMismatchSource),
     detectedAccount: detected,
     stats: {
       totalBuckets: diff.totalBuckets,

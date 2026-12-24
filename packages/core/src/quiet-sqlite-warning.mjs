@@ -79,7 +79,7 @@ function isMissingSqliteModuleError(err) {
   return code === 'ERR_UNKNOWN_BUILTIN_MODULE' || code === 'MODULE_NOT_FOUND' || code === 'ERR_MODULE_NOT_FOUND';
 }
 
-function isSqliteBusyError(err) {
+export function isSqliteBusyError(err) {
   const msg = String(err?.message || '').toLowerCase();
   return err?.errcode === 5 || err?.errcode === 6 || err?.code === 'SQLITE_BUSY' || msg.includes('database is locked') || msg.includes('database is busy');
 }

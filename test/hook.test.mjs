@@ -2377,3 +2377,187 @@ test('#48: Windows statusLine & hooks emit zero-quote space-free .cmd launchers 
     uninstallAntigravityIntegration({ home: winHome, env: isolatedEnv });
   }
 });
+
+test('#53: statusline fast-path runs chained command in parallel, resolves direct .exe argv safely, and fails open within 200ms under 5s+ SQLite lock contention', async (t) => {
+  const { spawn, spawnSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const { parseDirectChainedCommand } = await import('../packages/cli/src/statusline-hook.mjs');
+  const { extractLocalSubscriptionQuota, hashEmailSha256, installStatusLineTap } = await import('../packages/core/src/index.mjs');
+
+  // 1. Direct argv parser bypasses cmd.exe ONLY for real .exe binaries on Windows (safe against CVE-2024-27980 .cmd EINVAL)
+  const fakeWinFiles = new Set([
+    'C:\\Program Files\\Python312\\python.exe',
+    'C:\\Users\\Alice\\AppData\\Roaming\\npm\\agy-bar.cmd',
+  ]);
+  const winEnv = {
+    Path: 'C:\\Users\\Alice\\AppData\\Roaming\\npm;C:\\Program Files\\Python312',
+    PATHEXT: '.COM;.EXE;.BAT;.CMD',
+  };
+  const existsWin = (p) => fakeWinFiles.has(p);
+
+  const quotedPy = parseDirectChainedCommand(
+    '"C:\\Program Files\\Python312\\python.exe" "C:\\Users\\我\\statusline.py" --mode compact',
+    { platform: 'win32', env: winEnv, existsFn: existsWin },
+  );
+  assert.deepEqual(quotedPy, {
+    file: 'C:\\Program Files\\Python312\\python.exe',
+    args: ['C:\\Users\\我\\statusline.py', '--mode', 'compact'],
+  });
+
+  const barePy = parseDirectChainedCommand('python "C:\\Users\\我\\statusline.py"', {
+    platform: 'win32',
+    env: winEnv,
+    existsFn: existsWin,
+  });
+  assert.deepEqual(barePy, {
+    file: 'C:\\Program Files\\Python312\\python.exe',
+    args: ['C:\\Users\\我\\statusline.py'],
+  });
+
+  // .cmd shims, shell operators, and %VAR% expansions must fall back to shell execution (null)
+  assert.equal(parseDirectChainedCommand('agy-bar', { platform: 'win32', env: winEnv, existsFn: existsWin }), null);
+  assert.equal(
+    parseDirectChainedCommand('python statusline.py | more', { platform: 'win32', env: winEnv, existsFn: existsWin }),
+    null,
+  );
+  assert.equal(
+    parseDirectChainedCommand('python "%USERPROFILE%\\statusline.py"', { platform: 'win32', env: winEnv, existsFn: existsWin }),
+    null,
+  );
+  assert.equal(
+    parseDirectChainedCommand('python -c "print(""hi"")"', { platform: 'win32', env: winEnv, existsFn: existsWin }),
+    null,
+    'P2-1: Windows "" escaped quotes inside args must safely fall back to shell execution',
+  );
+
+  // 2. End-to-end: hold an exclusive BEGIN IMMEDIATE lock on quota-cache.lock.db in a separate OS process for 6 seconds
+  //    and verify `hook-run statusline` still finishes well under agy's 5s timeout with chained output intact!
+  const slHome = mkdtempSync(join(tmpdir(), 'agf-53-fast-sl-'));
+  t.after(() => rmSync(slHome, { recursive: true, force: true }));
+  const cfgDir = join(slHome, '.config', 'agy-family');
+  const agyCliDir = join(slHome, '.gemini', 'antigravity-cli');
+  mkdirSync(cfgDir, { recursive: true });
+  mkdirSync(agyCliDir, { recursive: true });
+
+  const chainScript = join(slHome, 'custom-statusline.mjs');
+  writeFileSync(
+    chainScript,
+    `let s='';process.stdin.on('data',c=>s+=c);process.stdin.on('end',()=>{const j=JSON.parse(s||'{}');setTimeout(()=>process.stdout.write('BAR:'+j.agent_state),80);});`,
+    'utf8',
+  );
+  const qExe = process.platform === 'win32' ? `"${process.execPath}"` : `'${process.execPath}'`;
+  const qScript = process.platform === 'win32' ? `"${chainScript}"` : `'${chainScript}'`;
+  writeFileSync(
+    join(agyCliDir, 'settings.json'),
+    JSON.stringify({ statusLine: { type: 'command', command: `${qExe} ${qScript}`, enabled: true } }),
+    'utf8',
+  );
+
+  const realCliPath = fileURLToPath(new URL('../packages/cli/bin/agy-family.mjs', import.meta.url));
+  installStatusLineTap({
+    home: slHome,
+    executable: process.execPath,
+    cliPath: realCliPath,
+  });
+
+  const lockDbPath = join(cfgDir, 'quota-cache.lock.db');
+  const holderScript = `
+    import { DatabaseSync } from 'node:sqlite';
+    const db = new DatabaseSync(${JSON.stringify(lockDbPath)});
+    db.exec('BEGIN IMMEDIATE;');
+    process.stdout.write('LOCKED\\n');
+    setTimeout(() => { try { db.exec('ROLLBACK;'); db.close(); } catch {} process.exit(0); }, 6000);
+  `;
+  const holder = spawn(process.execPath, ['--input-type=module', '-e', holderScript], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  t.after(() => {
+    try {
+      holder.kill('SIGKILL');
+    } catch {}
+  });
+  await new Promise((resolve, reject) => {
+    let buf = '';
+    const timer = setTimeout(() => reject(new Error('Timed out waiting for SQLite lock holder')), 5000);
+    holder.stdout.on('data', (chunk) => {
+      buf += String(chunk);
+      if (buf.includes('LOCKED')) {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+    holder.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+
+  const slInput = JSON.stringify({
+    email: 'hapeman53@example.test',
+    agent_state: 'working',
+    plan_tier: 'Google AI Pro',
+    quota: { 'gemini-weekly': { remaining_fraction: 0.64 } },
+  });
+  const childEnv = { ...process.env, HOME: slHome, USERPROFILE: slHome };
+
+  const t0 = Date.now();
+  const contended = spawnSync(process.execPath, [realCliPath, 'hook-run', 'statusline'], {
+    input: slInput,
+    env: childEnv,
+    encoding: 'utf8',
+    timeout: 4500,
+    windowsHide: true,
+  });
+  const elapsedMs = Date.now() - t0;
+
+  assert.equal(contended.status, 0, `statusline must exit 0 under lock contention (stderr: ${contended.stderr})`);
+  assert.equal(contended.stdout, 'BAR:working', 'chained statusLine stdout must stream cleanly even while SQLite lock is busy');
+  assert.ok(elapsedMs < 2500, `statusline under 6s SQLite lock contention took ${elapsedMs}ms (must fail open well under 5s)`);
+
+  // Release the external lock holder and verify the very next tick captures quota cleanly,
+  // and a subsequent identical tick skips SQLite lock acquisition completely.
+  try {
+    holder.kill('SIGKILL');
+  } catch {}
+  await new Promise((r) => holder.once('close', r));
+
+  const uncontended = spawnSync(process.execPath, [realCliPath, 'hook-run', 'statusline'], {
+    input: slInput,
+    env: childEnv,
+    encoding: 'utf8',
+    timeout: 4500,
+    windowsHide: true,
+  });
+  assert.equal(uncontended.status, 0);
+  assert.equal(uncontended.stdout, 'BAR:working');
+  const capturedQuota = extractLocalSubscriptionQuota({
+    home: slHome,
+    expectedEmailHash: hashEmailSha256('hapeman53@example.test'),
+  });
+  assert.equal(capturedQuota?.buckets?.['gemini-weekly']?.remainingFraction, 0.64);
+
+  // P1-3: Verify unchanged statusLine tick within 12s truly short-circuits BEFORE acquiring SQLite lock
+  const { ingestActiveStatusLine } = await import('../packages/core/src/index.mjs');
+  const nowSkip = Date.now();
+  const skipRes = ingestActiveStatusLine(JSON.parse(slInput), { home: slHome, now: nowSkip, fastNonBlocking: true });
+  assert.equal(skipRes.unchangedSkipped, true, 'identical tick within 12s must short-circuit without SQLite lock');
+  assert.equal(skipRes.captured, false);
+  assert.equal(skipRes.quota?.buckets?.['gemini-weekly']?.remainingFraction, 0.64);
+
+  // Changing plan_tier or remaining_fraction within 12s must NOT be skipped
+  const changedRes = ingestActiveStatusLine(
+    { ...JSON.parse(slInput), quota: { 'gemini-weekly': { remaining_fraction: 0.52 }, '3p-weekly': { remaining_fraction: 0.88 } } },
+    { home: slHome, now: nowSkip + 500, fastNonBlocking: true },
+  );
+  assert.equal(changedRes.captured, true);
+  assert.equal(changedRes.unchangedSkipped, undefined);
+
+  // Partial-window statusLine tick (omitting `3p-weekly` while `3p-weekly` is cached) must STILL short-circuit within 12s
+  const partialSkip = ingestActiveStatusLine(
+    { ...JSON.parse(slInput), quota: { 'gemini-weekly': { remaining_fraction: 0.52 } } },
+    { home: slHome, now: nowSkip + 1000, fastNonBlocking: true },
+  );
+  assert.equal(partialSkip.unchangedSkipped, true, 'partial-window tick must still short-circuit for dual-pool users');
+  assert.equal(partialSkip.quota?.buckets?.['3p-weekly']?.remainingFraction, 0.88);
+});

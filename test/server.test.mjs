@@ -9251,8 +9251,43 @@ test('reconcileFamilySubscriptionQuota: fresh same-window observation within 2% 
   const { masterSubscriptionQuota } = reconcileFamilySubscriptionQuota(rows, members, now);
   assert.equal(masterSubscriptionQuota.gemini.weeklyPct, 30.8, 'monotonic low-water pct must remain protected');
   assert.equal(masterSubscriptionQuota.windowObservedAt['gemini-weekly'], freshAt, 'minor +0.8% jitter from fresh verified snapshot must refresh observation timestamp');
+  assert.equal(masterSubscriptionQuota.updatedAt, freshAt, 'merged updatedAt must advance alongside observedAt');
   assert.equal(masterSubscriptionQuota.windowStale['gemini-weekly'], false, 'window must stay fresh');
 
+  // A 3rd member submitting an even newer out-of-band (+4.2% > 2%) or unverified reading must not shadow Master's valid freshAt jitter refresh
+  const latestNoiseAt = now - 10_000;
+  const members3 = [
+    ...members,
+    { id: 'm2', name: 'Peer2', role: 'member', active: 1, expected_email_hash: 'c'.repeat(64), last_account_status: 'verified' },
+  ];
+  const rows3 = [
+    ...rows,
+    {
+      scope: 'member:m2',
+      member_id: 'm2',
+      plan_tier: 'Google AI Ultra',
+      gemini_weekly_pct: 35.0,
+      gemini_weekly_reset_at: resetAt,
+      gemini_weekly_observed_at: latestNoiseAt,
+      gemini_weekly_verified: 1,
+      source: 'sync-verified',
+      observed_at: latestNoiseAt,
+      updated_at: latestNoiseAt,
+    },
+  ];
+  const multi = reconcileFamilySubscriptionQuota(rows3, members3, now);
+  assert.equal(multi.masterSubscriptionQuota.gemini.weeklyPct, 30.8);
+  assert.equal(multi.masterSubscriptionQuota.windowObservedAt['gemini-weekly'], freshAt);
+  assert.equal(multi.masterSubscriptionQuota.windowStale['gemini-weekly'], false);
+
+  // Manual overrides on a non-master row must not masquerade as automated backend jitter
+  const manualRows = [
+    { ...rows[0], scope: 'member:mgr', source: 'manual', gemini_weekly_provider: 'manual' },
+    rows[1],
+  ];
+  const manualRes = reconcileFamilySubscriptionQuota(manualRows, members, now);
+  assert.equal(manualRes.masterSubscriptionQuota.gemini.weeklyPct, 30.8);
+  assert.equal(manualRes.masterSubscriptionQuota.windowObservedAt['gemini-weekly'], olderAt);
   // Large upward jump (> 2%) must NOT refresh observation timestamp (anti-rollback safety)
   rows[0].gemini_weekly_pct = 45.0;
   const blocked = reconcileFamilySubscriptionQuota(rows, members, now);

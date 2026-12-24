@@ -5,8 +5,8 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { readJsonSafe, writeJsonAtomic as writeCoreJsonAtomic } from '../../core/src/fs-json.mjs';
 import {
-  bucketFingerprint, bucketKey, decodeInviteInput, fetchMemberIdentity, getOrCreateSharedDeviceId,
-  hasLocalHostedConversationDbs, listMasterConfigs, normalizeSha256Hex, pruneQuotaCacheAccounts, pushSyncPayload, removeQuotaProfile, sameBoardUrl, toHourBucketMs,
+  AGY_FAMILY_VERSION, bucketFingerprint, bucketKey, buildSyncPayload, decodeInviteInput, fetchMemberIdentity, getOrCreateSharedDeviceId,
+  hasLocalHostedConversationDbs, listMasterConfigs, normalizeSha256Hex, pruneQuotaCacheAccounts, pushSyncPayload, readRecentCliSession, removeQuotaProfile, sameBoardUrl, toHourBucketMs,
 } from '../../core/src/index.mjs';
 
 import { captureUnconfirmed, pruneReplayRecords, reconcileReplayTotals } from './replay-totals.mjs';
@@ -20,6 +20,7 @@ const MEMBERSHIP_RESET_FILES = [
   'synced-hashes.json',
   'pending-buckets.json',
   'replay-totals.json',
+  'local-odometer-baseline.json',
   'expired-buckets.json',
   'last-payload.json',
   'last-result.json',
@@ -883,16 +884,138 @@ export async function refreshSyncBinding(cfg, home, deviceId, fetchFn) {
   });
 }
 
+function hasUnconfirmedReplayPending(dir) {
+  if (readJsonSafe(join(dir, 'last-result.json'))?.blockedByMinVersion) return true;
+  const savedPending = readJsonSafe(join(dir, 'pending-buckets.json'));
+  if (savedPending && !savedPending.stagedOnly) return true;
+  const savedBasis = readJsonSafe(join(dir, 'replay-totals.json'));
+  if (savedBasis) {
+    if (!savedBasis.stagedOnly) return true;
+    const buckets = savedBasis.buckets && typeof savedBasis.buckets === 'object' ? Object.values(savedBasis.buckets) : [];
+    if (buckets.some((entry) => entry?.retain)) return true;
+  }
+  return false;
+}
+
 // Avoid doubling request volume on every periodic sync: only preflight /api/auth/me when the
-// client has no memberId yet or believes it is unbound while local hosted DBs exist.
+// client has no memberId yet, has an unconfirmed retry/diverged journal, or believes it is unbound while local hosted DBs exist.
 export async function maybeRefreshSyncBinding(cfg, home, deviceId, fetchFn) {
   if (!cfg?.url || !cfg?.token) return;
   const hasBinding = Boolean(normalizeSha256Hex(cfg.expectedEmailHash));
   const dir = resolveMembershipStateDir(home, cfg);
-  const replayPending = existsSync(join(dir, 'pending-buckets.json')) || existsSync(join(dir, 'replay-totals.json')) ||
-    readJsonSafe(join(dir, 'last-result.json'))?.blockedByMinVersion;
+  const replayPending = hasUnconfirmedReplayPending(dir);
   if (!replayPending && cfg.memberId && (hasBinding || !hasLocalHostedConversationDbs(home))) return;
   await refreshSyncBinding(cfg, home, deviceId, fetchFn);
+}
+
+const LOCAL_TAMPER_DAY_MS = 24 * 3_600_000;
+const LOCAL_TAMPER_MAX_INCOMING_SESSIONS = 64;
+const LOCAL_TAMPER_MAX_STORED_SESSIONS = 96;
+export const MIN_REGRESSION_FORCE_SYNC_COOLDOWN_MS = 15_000;
+
+export function evaluateLocalTamperBaseline({
+  prevBaseline = null,
+  baselineScope = '',
+  odometer = null,
+  sessionWatermarks = null,
+  now = Date.now(),
+} = {}) {
+  if (!odometer || typeof odometer !== 'object' || !baselineScope) {
+    return { nextBaseline: prevBaseline, regressionDetected: false, forceImmediate: false };
+  }
+  const curOdo = {
+    dbFiles: Math.max(0, Math.floor(Number(odometer.dbFiles) || 0)),
+    allTimeSteps: Math.max(0, Math.floor(Number(odometer.allTimeSteps) || 0)),
+    allTimeTokens: Math.max(0, Math.floor(Number(odometer.allTimeTokens) || 0)),
+  };
+
+  const incomingList = [];
+  const incomingMap = new Map();
+  if (Array.isArray(sessionWatermarks)) {
+    for (const raw of sessionWatermarks) {
+      if (incomingList.length >= LOCAL_TAMPER_MAX_INCOMING_SESSIONS) break;
+      if (!raw || typeof raw !== 'object') continue;
+      const id = String(raw.id || '').trim().toLowerCase();
+      if (!/^[a-f0-9]{8,16}$/.test(id) || incomingMap.has(id)) continue;
+      const item = {
+        id,
+        steps: Math.max(0, Math.min(500_000, Math.floor(Number(raw.steps) || 0))),
+        tokens: Math.max(0, Math.floor(Number(raw.tokens) || 0)),
+        lastTsMs: Math.max(0, Math.floor(Number(raw.lastTsMs) || 0)),
+      };
+      incomingList.push(item);
+      incomingMap.set(id, item);
+    }
+  }
+
+  const sameScope = Boolean(prevBaseline && typeof prevBaseline === 'object' && prevBaseline.scope === baselineScope);
+  const prevOdo = sameScope && prevBaseline.odometer && typeof prevBaseline.odometer === 'object' ? prevBaseline.odometer : null;
+  let odometerRegressed = false;
+  if (prevOdo) {
+    odometerRegressed =
+      curOdo.dbFiles < (Number(prevOdo.dbFiles) || 0) ||
+      curOdo.allTimeSteps < (Number(prevOdo.allTimeSteps) || 0) ||
+      curOdo.allTimeTokens < (Number(prevOdo.allTimeTokens) || 0);
+  }
+
+  let sessionRegressed = false;
+  const recentWindowStart = now - 25 * LOCAL_TAMPER_DAY_MS;
+  const hitCap = incomingList.length >= LOCAL_TAMPER_MAX_INCOMING_SESSIONS;
+  const minIncomingTs = hitCap
+    ? incomingList.reduce((min, x) => (x.lastTsMs > 0 && x.lastTsMs < min ? x.lastTsMs : min), Infinity)
+    : 0;
+
+  const prevSessions = sameScope && prevBaseline.sessions && typeof prevBaseline.sessions === 'object' ? prevBaseline.sessions : {};
+  const nextSessions = {};
+  for (const cur of incomingList) {
+    nextSessions[cur.id] = { s: cur.steps, t: cur.tokens, ts: cur.lastTsMs };
+  }
+  for (const [id, rawPrev] of Object.entries(prevSessions)) {
+    if (!/^[a-f0-9]{8,16}$/.test(id) || !rawPrev || typeof rawPrev !== 'object') continue;
+    const prevS = Math.max(0, Math.floor(Number(rawPrev.s) || 0));
+    const prevT = Math.max(0, Math.floor(Number(rawPrev.t) || 0));
+    const prevTs = Math.max(0, Math.floor(Number(rawPrev.ts) || 0));
+    const cur = incomingMap.get(id);
+    if (cur) {
+      if (prevS >= 8 && cur.steps <= prevS - 5 && cur.steps < prevS * 0.75) {
+        sessionRegressed = true;
+      }
+    } else {
+      const withinSafeWindow = prevTs >= recentWindowStart && (!hitCap || prevTs > minIncomingTs);
+      if (withinSafeWindow && prevS >= 8) {
+        sessionRegressed = true;
+      } else if (hitCap && prevTs <= minIncomingTs && prevTs >= now - 35 * LOCAL_TAMPER_DAY_MS) {
+        // Carry forward older sessions displaced only by the 64-item top-N cap so rotation back in never false-flags.
+        nextSessions[id] = { s: prevS, t: prevT, ts: prevTs };
+      }
+    }
+  }
+
+  const prunedSessions = Object.fromEntries(
+    Object.entries(nextSessions)
+      .sort((a, b) => (b[1].ts || 0) - (a[1].ts || 0) || (b[1].s || 0) - (a[1].s || 0))
+      .slice(0, LOCAL_TAMPER_MAX_STORED_SESSIONS),
+  );
+
+  const regressionDetected = Boolean(sameScope && (odometerRegressed || sessionRegressed));
+  const lastForcedAt = sameScope ? Math.max(0, Number(prevBaseline.lastForcedAt) || 0) : 0;
+  const pendingForceSync = Boolean(regressionDetected || (sameScope && prevBaseline.pendingForceSync));
+  const cooldownElapsed =
+    !lastForcedAt || now < lastForcedAt || now - lastForcedAt >= MIN_REGRESSION_FORCE_SYNC_COOLDOWN_MS;
+  const forceImmediate = Boolean(pendingForceSync && cooldownElapsed);
+
+  return {
+    nextBaseline: {
+      scope: baselineScope,
+      odometer: curOdo,
+      sessions: prunedSessions,
+      pendingForceSync,
+      lastForcedAt,
+      updatedAt: now,
+    },
+    regressionDetected,
+    forceImmediate,
+  };
 }
 
 export function recoveryLimitNotice(count) {
@@ -979,6 +1102,32 @@ export async function pushClientSync({ cfg, payload, nextSyncedHashes, attribute
   for (const key of pending.keys()) delete confirmed[key];
   for (const b of fresh) delete confirmed[bucketKey(b)];
   for (const key of expired.keys()) delete confirmed[key];
+  const baselinePath = join(dir, 'local-odometer-baseline.json');
+  const baselineScope = JSON.stringify([scope, effectiveTrustHosted]);
+  const prevBaseline = readJsonSafe(baselinePath);
+  const syncEvalNow = Number(payload.syncedAt) || Date.now();
+  const tamperEval =
+    canReplay && scan?.complete && !scan?.readFailed && payload.odometer
+      ? evaluateLocalTamperBaseline({
+          prevBaseline,
+          baselineScope,
+          odometer: payload.odometer,
+          sessionWatermarks: payload.sessionWatermarks,
+          now: syncEvalNow,
+        })
+      : null;
+  if (tamperEval?.nextBaseline && tamperEval.nextBaseline.pendingForceSync) {
+    writeJsonAtomic(
+      baselinePath,
+      {
+        ...tamperEval.nextBaseline,
+        // Stamp attempt time before network I/O so failed/426/429/500 uploads still honor the 15s anti-flood cooldown.
+        lastForcedAt: tamperEval.forceImmediate ? syncEvalNow : tamperEval.nextBaseline.lastForcedAt,
+      },
+      0o600,
+    );
+  }
+
   let result;
   try {
     result = await pushSyncPayload({
@@ -1026,12 +1175,234 @@ export async function pushClientSync({ cfg, payload, nextSyncedHashes, attribute
         (Number(outgoing.lookbackDays) || 0) >= 7 &&
         !payload.usageThroughAt),
   );
+  const usageSyncComplete = Boolean(
+    coverageSatisfied && !pending.size && result.acceptedBuckets === outgoing.buckets.length,
+  );
+  if (tamperEval?.nextBaseline && !pending.size && !result?.pausedByAccountMismatch) {
+    const completedNow = Date.now();
+    const wasForced = Boolean(tamperEval.regressionDetected || prevBaseline?.pendingForceSync);
+    writeJsonAtomic(
+      baselinePath,
+      {
+        ...tamperEval.nextBaseline,
+        pendingForceSync: false,
+        lastForcedAt: wasForced ? completedNow : tamperEval.nextBaseline.lastForcedAt,
+        updatedAt: completedNow,
+      },
+      0o600,
+    );
+  }
   return {
     ...result,
     expiredBucketCount: expired.size,
     lowerBoundBucketCount: Object.values(bases).filter(b => !b.rows).length,
-    usageSyncComplete: Boolean(
-      coverageSatisfied && !pending.size && result.acceptedBuckets === outgoing.buckets.length,
-    ),
+    usageSyncComplete,
+  };
+}
+
+// Local-only throttled turn staging (#52): runs inside detached `drain-pending` while waiting
+// for `syncIntervalSeconds` to elapse so newly completed turns are locked into the step-digest
+// journal (`pending-buckets.json` + `replay-totals.json`) before a user can delete local chats,
+// and detects local deletion / step shrinkage to immediately bypass the remaining throttle delay.
+export async function stageLocalTurnSnapshot({
+  cfg,
+  home = homedir(),
+  trustHostedSources,
+  lookbackDays = 31,
+  assertCurrent,
+  now,
+} = {}) {
+  if (!cfg?.url || !cfg?.token || !cfg?.memberId) {
+    return { staged: false, regressionDetected: false, forceImmediate: false };
+  }
+  const dir = resolveMembershipStateDir(home, cfg);
+  const scanCachePath = join(dir, 'scan-cache.json');
+  const syncedHashesPath = join(dir, 'synced-hashes.json');
+  const accountLedgerPath = join(dir, 'account-ledger.json');
+  const pendingPath = join(dir, 'pending-buckets.json');
+  const basisPath = join(dir, 'replay-totals.json');
+  const archivePath = join(dir, 'expired-buckets.json');
+  const baselinePath = join(dir, 'local-odometer-baseline.json');
+  const lastResPath = join(dir, 'last-result.json');
+
+  assertCurrent?.();
+  const deviceId = getOrCreateSharedDeviceId({ home, fallbackId: cfg.deviceId || '', persist: true });
+  const cache = readJsonSafe(scanCachePath);
+  const prevHashes = readJsonSafe(syncedHashesPath);
+  const prevLedger = readJsonSafe(accountLedgerPath);
+  const prevResult = readJsonSafe(lastResPath);
+  const effectiveTrustHosted =
+    trustHostedSources !== undefined ? Boolean(trustHostedSources) : Boolean(cfg.trustHostedSources);
+
+  const {
+    payload,
+    scan,
+    attributedHashes,
+    nextAccountLedger,
+    verifiedBucketKeys,
+    detectedAccount,
+  } = await buildSyncPayload({
+    deviceId,
+    clientKind: 'cli',
+    clientVersion: AGY_FAMILY_VERSION,
+    home,
+    fileCache: cache,
+    syncedHashes: prevHashes,
+    expectedEmailHash: cfg.expectedEmailHash || '',
+    accountLedger: prevLedger,
+    trustHostedSources: effectiveTrustHosted,
+    fullSync: false,
+    resendNativeForks: prevResult?.resendNativeForks === true,
+    lookbackDays,
+    usageSince: cfg.usageSince ?? null,
+    stateDir: dir,
+    ...(now !== undefined ? { now } : {}),
+    refreshPersonalQuota: false,
+    freshSystemCredential: false,
+    persistCache: false,
+  });
+
+  if (!scan?.supported || scan.readFailed) {
+    return { staged: false, regressionDetected: false, forceImmediate: false };
+  }
+  assertCurrent?.();
+
+  if (scan.cacheDirty !== false || !existsSync(scanCachePath)) {
+    writeJsonAtomic(scanCachePath, scan.nextCache, 0o600);
+  }
+
+  const binding = normalizeSha256Hex(cfg.expectedEmailHash);
+  const canReplay = !binding || (payload.account?.status === 'verified' && payload.account.emailHash === binding);
+  if (!canReplay) {
+    // Never mutate `account-ledger.json` or stage buckets during throttled non-replayable scans:
+    // if `active-account.json` held stale CLI evidence (`agy-login` / `windows-credential`), writing
+    // `excluded` prematurely before `runSyncOnce` refreshes live CLI login would permanently zero out family turns.
+    return { staged: false, regressionDetected: false, forceImmediate: false };
+  }
+
+  const excludeOrca = Boolean(binding && !effectiveTrustHosted);
+  const scope = JSON.stringify([pendingScope(cfg), cfg.memberId || '', payload.deviceId, binding]);
+  const archive = readJsonSafe(archivePath);
+  const expired = new Map((archive?.scope === scope ? archive.buckets : []).map((b) => [bucketKey(b), b]));
+  const fresh = payload.buckets.filter(
+    (bucket) => !expired.has(bucketKey(bucket)) && !(excludeOrca && bucket.source === 'orca'),
+  );
+
+  // Under bound mode, every newly staged bucket must be surface-verified (`verifiedBucketKeys`), and any
+  // changed `cli` bucket must come from live hook/statusLine or direct CLI token file evidence (never a
+  // cached `agy-login` / `windows-credential` entry that could lag behind an `agy login` switch).
+  if (binding) {
+    const allFreshVerified = fresh.every((b) => Boolean(verifiedBucketKeys?.has(bucketKey(b))));
+    if (!allFreshVerified) {
+      return { staged: false, regressionDetected: false, forceImmediate: false };
+    }
+    const cliSource = String(detectedAccount?.cliSource || '');
+    const liveCliSession = readRecentCliSession({ home, ...(now !== undefined ? { now } : {}) });
+    const hasLiveVerifiedCli =
+      detectedAccount?.bySource?.cli === binding &&
+      (cliSource === 'cli-token' ||
+        (liveCliSession?.emailHash === binding &&
+          (liveCliSession.source === 'statusline' || liveCliSession.source === 'hook')));
+    const hasCliDelta =
+      fresh.some((b) => b.source === 'cli') ||
+      Object.entries(nextAccountLedger?.lastRaw || {}).some(([k, v]) => {
+        if (k.split('|', 2)[1] !== 'cli') return false;
+        const prev = prevLedger?.lastRaw?.[k];
+        return (
+          !prev ||
+          v.in !== prev.in ||
+          v.out !== prev.out ||
+          v.cache !== prev.cache ||
+          v.think !== prev.think ||
+          v.steps !== prev.steps
+        );
+      });
+    if (hasCliDelta && !hasLiveVerifiedCli) {
+      return { staged: false, regressionDetected: false, forceImmediate: false };
+    }
+  }
+
+  if (nextAccountLedger) {
+    writeJsonAtomic(accountLedgerPath, nextAccountLedger, 0o600);
+  }
+
+  const savedPending = readJsonSafe(pendingPath);
+  const hadUnconfirmedPending = Boolean(savedPending?.scope === scope && !savedPending.stagedOnly);
+  const pending = new Map();
+  if (savedPending?.scope === scope && Array.isArray(savedPending.buckets)) {
+    for (const bucket of savedPending.buckets) pending.set(bucketKey(bucket), bucket);
+  }
+  for (const key of expired.keys()) pending.delete(key);
+
+  const savedBasis = readJsonSafe(basisPath);
+  const hadUnconfirmedBasis = Boolean(savedBasis?.scope === scope && !savedBasis.stagedOnly);
+  const bases = savedBasis?.scope === scope && savedBasis.buckets ? { ...savedBasis.buckets } : {};
+  let basisDirty = pruneReplayRecords(bases);
+  if (excludeOrca) {
+    for (const [key, bucket] of pending) if (bucket.source === 'orca') pending.delete(key);
+    for (const key of Object.keys(bases)) {
+      if (key.split('|', 2)[1] !== 'orca') continue;
+      delete bases[key];
+      basisDirty = true;
+    }
+  }
+
+  if (reconcileReplayTotals(fresh, pending, bases, scan, attributedHashes, true)) {
+    basisDirty = true;
+  }
+  if (pending.size > 0 && captureUnconfirmed(bases, pending, scan, attributedHashes, true)) {
+    basisDirty = true;
+  }
+
+  const hasRetainedDivergence = Object.values(bases).some((entry) => Boolean(entry?.retain));
+  const stagedOnly = !hadUnconfirmedPending && !hadUnconfirmedBasis && !hasRetainedDivergence;
+
+  if (basisDirty || (savedBasis && savedBasis.scope !== scope)) {
+    if (Object.keys(bases).length > 0) {
+      writeJsonAtomic(basisPath, { scope, stagedOnly, buckets: bases }, 0o600);
+    } else if (existsSync(basisPath)) {
+      rmSync(basisPath, { force: true });
+    }
+  }
+  if (pending.size > 0) {
+    writeJsonAtomic(pendingPath, { scope, stagedOnly, buckets: [...pending.values()] }, 0o600);
+  } else if (savedPending) {
+    rmSync(pendingPath, { force: true });
+  }
+
+  let regressionDetected = false;
+  let forceImmediate = false;
+  if (scan.complete && payload.odometer) {
+    const baselineScope = JSON.stringify([scope, effectiveTrustHosted]);
+    const prevBaseline = readJsonSafe(baselinePath);
+    const evalNow = now !== undefined ? now : Number(payload.syncedAt) || Date.now();
+    const tamper = evaluateLocalTamperBaseline({
+      prevBaseline,
+      baselineScope,
+      odometer: payload.odometer,
+      sessionWatermarks: payload.sessionWatermarks,
+      now: evalNow,
+    });
+    regressionDetected = tamper.regressionDetected;
+    forceImmediate = Boolean(tamper.forceImmediate && !prevResult?.blockedByMinVersion);
+    if (tamper.nextBaseline) {
+      writeJsonAtomic(
+        baselinePath,
+        {
+          ...tamper.nextBaseline,
+          // Stamp `lastForcedAt` when issuing `forceImmediate` so repeated Stop turns during a server
+          // outage / 429 / 500 cannot spam unthrottled requests within the 15s cooldown window.
+          lastForcedAt: forceImmediate ? evalNow : tamper.nextBaseline.lastForcedAt,
+        },
+        0o600,
+      );
+    }
+  }
+
+  return {
+    staged: pending.size > 0,
+    pendingBuckets: pending.size,
+    regressionDetected,
+    forceImmediate,
   };
 }

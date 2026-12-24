@@ -86,7 +86,7 @@ function writeAccountCacheAtomic(cacheFile, data) {
 
 export function writeActiveAccountCache(
   emailHash,
-  { home = homedir(), slot = 'any', source = 'detected', now = Date.now(), busy = false } = {},
+  { home = homedir(), slot = 'any', source = 'detected', now = Date.now(), busy = false, minRewriteMs = 0 } = {},
 ) {
   const cleanHash = normalizeSha256Hex(emailHash);
   if (!cleanHash) return false;
@@ -100,14 +100,28 @@ export function writeActiveAccountCache(
         existing = {};
       }
     }
-    const entry = { emailHash: cleanHash, source: String(source || 'detected').slice(0, 24), observedAt: now };
-    if (busy && slot === 'cli') entry.busy = true;
+    const cleanSource = String(source || 'detected').slice(0, 24);
+    const wantBusy = Boolean(busy && slot === 'cli');
+    const slotKey = slot === 'desktop' || slot === 'ide' || slot === 'cli' ? slot : '';
+    if (minRewriteMs > 0 && existing.emailHash === cleanHash && existing.source === cleanSource) {
+      const prevObs = Number(slotKey ? existing[slotKey]?.observedAt : existing.observedAt) || 0;
+      const sameSlot =
+        !slotKey ||
+        (existing[slotKey]?.emailHash === cleanHash &&
+          existing[slotKey]?.source === cleanSource &&
+          Boolean(existing[slotKey]?.busy) === wantBusy);
+      if (sameSlot && prevObs > 0 && now >= prevObs && now - prevObs < minRewriteMs) {
+        return true;
+      }
+    }
+    const entry = { emailHash: cleanHash, source: cleanSource, observedAt: now };
+    if (wantBusy) entry.busy = true;
     const next = {
       ...existing,
       emailHash: cleanHash,
       source: entry.source,
       observedAt: now,
-      ...(slot === 'desktop' || slot === 'ide' || slot === 'cli' ? { [slot]: entry } : {}),
+      ...(slotKey ? { [slotKey]: entry } : {}),
     };
     writeAccountCacheAtomic(cacheFile, next);
     return true;
@@ -762,6 +776,7 @@ export async function detectLocalActiveAccountHash({
   return {
     emailHash: primaryHash,
     source: primarySource,
+    cliSource,
     bySource: {
       desktop: resolvedDesktop,
       desktopApp: resolvedDesktopApp,

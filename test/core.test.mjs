@@ -2296,8 +2296,14 @@ test('quiet-sqlite-warning suppresses Node 22 SQLite ExperimentalWarning without
   assert.equal(typeof loadSqliteSync().DatabaseSync, 'function');
   assert.equal(typeof (await loadSqliteAsync()).DatabaseSync, 'function');
 
-  // Ensure pending-sync.mjs and db-sqlite.mjs never use hoisted static `import ... from 'node:sqlite'`
-  for (const rel of ['packages/cli/src/pending-sync.mjs', 'packages/server-node/src/db-sqlite.mjs', 'packages/cli/bin/agy-family.mjs']) {
+  // Ensure pending-sync.mjs, db-sqlite.mjs, and CLI entrypoints never use hoisted static `import ... from 'node:sqlite'`
+  for (const rel of [
+    'packages/cli/src/pending-sync.mjs',
+    'packages/server-node/src/db-sqlite.mjs',
+    'packages/cli/bin/agy-family.mjs',
+    'packages/cli/src/cli-main.mjs',
+    'packages/cli/src/statusline-hook.mjs',
+  ]) {
     const src = readFileSync(join(process.cwd(), rel), 'utf8');
     assert.doesNotMatch(src, /^\s*import\s+[^\n]*['"]node:sqlite['"]/m, `${rel} must not statically import node:sqlite`);
   }
