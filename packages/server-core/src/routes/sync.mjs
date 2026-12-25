@@ -1364,9 +1364,6 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     ) {
       await recordWeeklyPoolSnapshots(db, todayBoard, { now });
     }
-    if (isSubQuotaMode && (masterQuotaUpdated || addedSteps > 0 || addedTokens > 0 || addedUsd > 0)) {
-      await recordWeeklyPoolSnapshots(db, todayBoard, { now });
-    }
     const capSnap =
       todayRaw.capsByMemberId?.get(member.id) ||
       computeMemberCapsFromBuckets(todayRaw.buckets || [], member, settings, now);

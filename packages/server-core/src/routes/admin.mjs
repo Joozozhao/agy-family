@@ -42,7 +42,6 @@ import {
   computeCreditsReconciliation,
   computeMemberCapsFromBuckets,
   computeMemberCapsSnapshot,
-  computeWeeklyHistoryAnchorMs,
   evaluateMemberLockState,
   getPeriodWindow,
   loadMasterSubscriptionQuota,

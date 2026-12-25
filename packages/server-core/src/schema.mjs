@@ -564,11 +564,6 @@ export async function pruneStaleRecords(
     { sql: 'DELETE FROM quota_solo_samples WHERE detected_at < ?', params: [now - quotaSnapshotsTtlMs] },
     { sql: 'DELETE FROM integrity_events WHERE detected_at < ?', params: [now - integrityEventsTtlMs] },
     { sql: 'DELETE FROM usage_buckets WHERE bucket_hour_ms < ?', params: [now - usageBucketsTtlMs] },
-    {
-      sql: 'UPDATE weekly_pool_snapshots SET sealed_at = cycle_reset_at, updated_at = ? WHERE sealed_at IS NULL AND cycle_reset_at <= ?',
-      params: [now, now],
-    },
-    { sql: 'DELETE FROM weekly_pool_snapshots WHERE cycle_reset_at < ?', params: [now - weeklySnapshotsTtlMs] },
   ];
   const weeklySnapStmts = [
     {
