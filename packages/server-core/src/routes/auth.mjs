@@ -7,6 +7,7 @@ import {
   encodeSessionSnapshot,
   extractBearer,
   extractClientIp,
+  findActiveMemberByTokenHash,
   htmlRes,
   inferPublicOrigin,
   jsonRes,
@@ -212,7 +213,7 @@ export function createAuthHelpers({ db, adminKey = '', publicBaseUrl = '', authR
           };
         }
         const mHash = await sha256Hex(bearer);
-        const mem = await db.get('SELECT id, name, role, expected_email_hash, usage_since FROM members WHERE token_hash = ? AND active = 1', [mHash]);
+        const mem = await findActiveMemberByTokenHash(db, mHash, ['id', 'name', 'role', 'expected_email_hash', 'usage_since']);
         if (mem) {
           await clearAuthFailure('bearer', ip);
           return {
@@ -523,7 +524,7 @@ export async function handleAuthRoute({ request, url, path, now, ctx }) {
     let memberRow = null;
     if (bearer && !isAdminByBearer) {
       const mHash = await sha256Hex(bearer);
-      memberRow = await db.get('SELECT id, name, role, token_hash, active FROM members WHERE token_hash = ? AND active = 1', [mHash]);
+      memberRow = await findActiveMemberByTokenHash(db, mHash, ['id', 'name', 'role', 'token_hash', 'active']);
     }
 
     if (!isAdminAuth && !memberRow) {

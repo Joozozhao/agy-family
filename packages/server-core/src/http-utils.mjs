@@ -219,6 +219,25 @@ export async function parseMemberEmailInput(rawVal) {
 // a bare 1101, so null-body statuses must never serialize their JSON payload.
 const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
 
+export async function findActiveMemberByTokenHash(db, tokenHash, columns = null) {
+  const plainCols = Array.isArray(columns) && columns.length > 0 ? columns.join(', ') : '*';
+  const aliasedCols = Array.isArray(columns) && columns.length > 0 ? columns.map((c) => `m.${c}`).join(', ') : 'm.*';
+  try {
+    return await db.get(
+      `SELECT ${plainCols} FROM members WHERE token_hash = ? AND active = 1
+       UNION ALL
+       SELECT ${aliasedCols} FROM member_tokens mt
+       JOIN members m ON m.id = mt.member_id
+       WHERE mt.token_hash = ? AND m.active = 1
+       LIMIT 1`,
+      [tokenHash, tokenHash],
+    );
+  } catch (err) {
+    if (!/no such table:\s*member_tokens/i.test(String(err?.message || err || ''))) throw err;
+    return db.get(`SELECT ${plainCols} FROM members WHERE token_hash = ? AND active = 1`, [tokenHash]);
+  }
+}
+
 export function isSameOriginOnlyPath(path) {
   const p = String(path || '').replace(/\/+$/, '') || '/';
   return (

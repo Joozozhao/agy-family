@@ -279,6 +279,10 @@ export async function reportQuotaChange({
       kind: 'quota.unattributed', title: `[${settings.boardTitle}] 家庭额度待核对`, message: summary, settings,
       payload: { pool: w.pool, previousPct: w.previousPct, remainingPct: w.remainingPct, dropPct: w.dropPct }, now, fetchFn });
   }
+  const cycleFloorByPool = {
+    gemini: Number(board?.summary?.subscriptionPools?.gemini?.cycleFloorAt) || 0,
+    thirdParty: Number(board?.summary?.subscriptionPools?.thirdParty?.cycleFloorAt) || 0,
+  };
   const extraFlagged = await maybeDetectUnattributedQuotaDrop({
     db,
     prevMasterQuota,
@@ -287,6 +291,7 @@ export async function reportQuotaChange({
     now,
     fetchFn,
     skipPools: alertedPools,
+    cycleFloorByPool,
     preloadedMembers,
     preloadedBuckets,
     preloadedBucketsRange,
@@ -297,6 +302,7 @@ export async function reportQuotaChange({
     settings,
     now,
     fetchFn,
+    cycleFloorByPool,
     preloadedMembers,
     preloadedBuckets,
     preloadedBucketsRange,
@@ -336,6 +342,7 @@ export async function maybeRecordSoloQuotaSamples({
   settings,
   now,
   fetchFn,
+  cycleFloorByPool = null,
   preloadedMembers = null,
   preloadedBuckets = null,
   preloadedBucketsRange = null,
@@ -383,9 +390,18 @@ export async function maybeRecordSoloQuotaSamples({
     const idleSinceMs = isFullResetless ? Math.max(expiredResetAt, obsTs) : 0;
     const rollingStartMs = Math.floor((now - 7 * DAY_MS) / HOUR_MS) * HOUR_MS;
     const idleFloorMs = idleSinceMs > 0 ? Math.floor(idleSinceMs / HOUR_MS) * HOUR_MS : rollingStartMs;
+    const baseCycleStartMs = Math.floor(((nextResetAt || nextObs) - 7 * DAY_MS) / HOUR_MS) * HOUR_MS;
+    const rawPoolFloor = Number(cycleFloorByPool?.[p.key]) || 0;
+    const poolFloorAt =
+      !isFullResetless && rawPoolFloor > baseCycleStartMs && rawPoolFloor <= now && (!nextResetAt || rawPoolFloor < nextResetAt)
+        ? rawPoolFloor
+        : 0;
+    const poolFloorHourMs = poolFloorAt > 0 ? Math.floor(poolFloorAt / HOUR_MS) * HOUR_MS : 0;
     const cycleStartMs = isFullResetless
       ? Math.max(rollingStartMs, idleFloorMs)
-      : Math.floor(((nextResetAt || nextObs) - 7 * DAY_MS) / HOUR_MS) * HOUR_MS;
+      : poolFloorAt > 0
+        ? Math.max(baseCycleStartMs, poolFloorHourMs)
+        : baseCycleStartMs;
 
     const canReusePreloaded =
       Array.isArray(preloadedBuckets) &&
@@ -401,14 +417,13 @@ export async function maybeRecordSoloQuotaSamples({
     const curTotals = {};
     for (const r of cycleRows) {
       if (!activeIdSet.has(r.member_id)) continue;
-      if (
-        isFullResetless &&
-        r.bucket_hour_ms === idleFloorMs &&
-        r.updated_at != null &&
-        Number.isFinite(Number(r.updated_at))
-      ) {
+      if (r.updated_at != null && Number.isFinite(Number(r.updated_at))) {
         const rUpd = Number(r.updated_at);
-        if ((expiredResetAt > 0 && rUpd <= expiredResetAt) || (obsTs > expiredResetAt && rUpd < obsTs)) continue;
+        if (isFullResetless && r.bucket_hour_ms === idleFloorMs) {
+          if ((expiredResetAt > 0 && rUpd <= expiredResetAt) || (obsTs > expiredResetAt && rUpd < obsTs)) continue;
+        } else if (poolFloorAt > 0 && r.bucket_hour_ms === poolFloorHourMs && rUpd <= poolFloorAt) {
+          continue;
+        }
       }
       if (classifyQuotaPoolForModel(normalizeModelName(r.model)) !== p.key) continue;
       const usd = computeBucketQuotaWeightUsdServer(r, settings);
@@ -604,6 +619,7 @@ export async function maybeDetectUnattributedQuotaDrop({
   now,
   fetchFn,
   skipPools = null,
+  cycleFloorByPool = null,
   preloadedMembers = null,
   preloadedBuckets = null,
   preloadedBucketsRange = null,
@@ -628,7 +644,15 @@ export async function maybeDetectUnattributedQuotaDrop({
   const activeIdSet = new Set(activeMembers.map((m) => m.id));
   const DAY_MS = 24 * 3_600_000;
 
-  const recordSuspectAttribution = async ({ poolKey, poolLabelZh, windowStart, reportedByMember, summaryMode, dropDesc }) => {
+  const recordSuspectAttribution = async ({
+    poolKey,
+    poolLabelZh,
+    windowStart,
+    reportedByMember,
+    otherPoolReportedByMember = null,
+    summaryMode,
+    dropDesc,
+  }) => {
     const reportedEntries = [];
     const offlineSuspects = [];
     const mismatchSuspects = [];
@@ -660,18 +684,31 @@ export async function maybeDetectUnattributedQuotaDrop({
     }
     const suspectNote = suspectParts.length ? `（${suspectParts.join('；')}）` : '（全员均无新增用量上报）';
 
-    // Narrow down high-confidence individual suspects to flag directly on their member row
+    // Narrow down high-confidence individual suspects to flag directly on their member row.
+    // On cycle-level gradual drain checks, do not directly flag a verified online member as
+    // `ghost.online` merely because they only used the other model pool (e.g. active Gemini user
+    // with $0 Claude spend, #56).
     const nonReportingAll = [...mismatchSuspects, ...ghostOnlineSuspects, ...offlineSuspects];
     const directSuspects = [];
     if (nonReportingAll.length === 1) {
-      directSuspects.push({
-        member: nonReportingAll[0],
-        reason: mismatchSuspects.length
-          ? '期间处于非家庭号(mismatch)暂停状态'
-          : ghostOnlineSuspects.length
-            ? '期间在线有心跳但上报 $0'
-            : '期间未同步任何数据',
-      });
+      const sole = nonReportingAll[0];
+      const otherPoolUsd = otherPoolReportedByMember ? roundUsd(otherPoolReportedByMember.get(sole.id) || 0) : 0;
+      const activeInOtherPoolOnly =
+        summaryMode === 'cycle' &&
+        ghostOnlineSuspects.length === 1 &&
+        mismatchSuspects.length === 0 &&
+        offlineSuspects.length === 0 &&
+        otherPoolUsd >= 1.0;
+      if (!activeInOtherPoolOnly) {
+        directSuspects.push({
+          member: sole,
+          reason: mismatchSuspects.length
+            ? '期间处于非家庭号(mismatch)暂停状态'
+            : ghostOnlineSuspects.length
+              ? '期间在线有心跳但上报 $0'
+              : '期间未同步任何数据',
+        });
+      }
     } else {
       // Flag members actively syncing while claiming `mismatch` during the drop window
       for (const m of mismatchSuspects) {
@@ -882,7 +919,12 @@ export async function maybeDetectUnattributedQuotaDrop({
       const consumedPct = Math.round(Math.max(0, 100 - nextPct) * 10) / 10;
       if (consumedPct >= 20) {
         const HOUR_MS = 3_600_000;
-        const cycleStartMs = Math.floor((nextResetAt - 7 * DAY_MS) / HOUR_MS) * HOUR_MS;
+        const baseCycleStartMs = Math.floor((nextResetAt - 7 * DAY_MS) / HOUR_MS) * HOUR_MS;
+        const rawPoolFloor = Number(cycleFloorByPool?.[p.key]) || 0;
+        const poolFloorAt =
+          rawPoolFloor > baseCycleStartMs && rawPoolFloor <= now && rawPoolFloor < nextResetAt ? rawPoolFloor : 0;
+        const poolFloorHourMs = poolFloorAt > 0 ? Math.floor(poolFloorAt / HOUR_MS) * HOUR_MS : 0;
+        const cycleStartMs = poolFloorAt > 0 ? Math.max(baseCycleStartMs, poolFloorHourMs) : baseCycleStartMs;
         const canReuseCycle =
           Array.isArray(preloadedBuckets) &&
           preloadedBucketsRange &&
@@ -891,17 +933,32 @@ export async function maybeDetectUnattributedQuotaDrop({
         const cycleRows = canReuseCycle
           ? preloadedBuckets.filter((r) => r.bucket_hour_ms >= cycleStartMs && r.bucket_hour_ms <= now + HOUR_MS)
           : (await db.all(
-              'SELECT member_id, model, input_tokens, output_tokens, cache_read_tokens, est_usd FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?',
+              'SELECT member_id, bucket_hour_ms, model, input_tokens, output_tokens, cache_read_tokens, est_usd, updated_at FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?',
               [cycleStartMs, now + HOUR_MS],
             )) || [];
         const reportedByMember = new Map();
+        const otherPoolReportedByMember = new Map();
         let cyclePoolUsd = 0;
         for (const r of cycleRows) {
           if (!activeIdSet.has(r.member_id)) continue;
-          if (classifyQuotaPoolForModel(normalizeModelName(r.model)) !== p.key) continue;
+          const bucketPool = classifyQuotaPoolForModel(normalizeModelName(r.model));
+          if (
+            bucketPool === p.key &&
+            poolFloorAt > 0 &&
+            r.bucket_hour_ms === poolFloorHourMs &&
+            r.updated_at != null &&
+            Number.isFinite(Number(r.updated_at)) &&
+            Number(r.updated_at) <= poolFloorAt
+          ) {
+            continue;
+          }
           const usd = computeBucketQuotaWeightUsdServer(r, settings);
-          cyclePoolUsd += usd;
-          reportedByMember.set(r.member_id, (reportedByMember.get(r.member_id) || 0) + usd);
+          if (bucketPool === p.key) {
+            cyclePoolUsd += usd;
+            reportedByMember.set(r.member_id, (reportedByMember.get(r.member_id) || 0) + usd);
+          } else if (bucketPool === 'gemini' || bucketPool === 'thirdParty') {
+            otherPoolReportedByMember.set(r.member_id, (otherPoolReportedByMember.get(r.member_id) || 0) + usd);
+          }
         }
         cyclePoolUsd = roundUsd(cyclePoolUsd);
         const minCycleUsd = resolveMinUnattributedCycleUsd(nextMasterQuota?.planTier, p.key, consumedPct);
@@ -918,6 +975,7 @@ export async function maybeDetectUnattributedQuotaDrop({
             poolLabelZh: p.labelZh,
             windowStart: Math.max(cycleStartMs, now - 12 * 3_600_000),
             reportedByMember,
+            otherPoolReportedByMember,
             summaryMode: 'cycle',
             dropDesc: `本轮累计已消耗 ${consumedPct}%（仅剩 ${nextPct}%）`,
           });

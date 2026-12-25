@@ -219,6 +219,46 @@ Antigravity 成员都是用各自的 Google 官方客户端直连 Google 服务�
   ```sh
   curl -fsSL https://raw.githubusercontent.com/xy-tuoren/agy-family/main/scripts/install.sh | bash -s -- "agyfam://join?d=..."
   ```
+- **单台 VPS 部署多个独立家庭看板（推荐替代单实例多租户）**：为了保证每个家庭的数据库、`AGY_FAMILY_ADMIN_KEY` 与会话 Cookie 物理隔离、零串库风险，单台 VPS 可在 `docker-compose.yml` 中共用同一镜像起多个服务（各自独立数据卷与端口，反代绑定不同域名/子路径），升级时一次 `docker compose pull && docker compose up -d` 即可同步更新，本机用 `agy-family host link` / `agy-family host use` / `agy-family ls` 统一管理：
+  ```yaml
+  services:
+    family-a:
+      image: ghcr.io/xy-tuoren/agy-family:latest
+      restart: unless-stopped
+      ports: ["127.0.0.1:8787:8787"]
+      environment:
+        AGY_FAMILY_ADMIN_KEY: "${ADMIN_KEY_A}"
+        BOARD_TITLE: "家庭组 A"
+      volumes: ["family_a_data:/data"]
+    family-b:
+      image: ghcr.io/xy-tuoren/agy-family:latest
+      restart: unless-stopped
+      ports: ["127.0.0.1:8788:8787"]
+      environment:
+        AGY_FAMILY_ADMIN_KEY: "${ADMIN_KEY_B}"
+        BOARD_TITLE: "家庭组 B"
+      volumes: ["family_b_data:/data"]
+  volumes:
+    family_a_data:
+    family_b_data:
+  ```
+- **无桌面 Linux / VPS 独立主号额度采集器（个人电脑离线时仍持续更新余量）**：主号无需在个人电脑安装管理端，也不占成员席位或读取任何对话记录；在运行面板的 Linux VPS（或独立容器）上安装 Node.js 22+、`agy` 1.5.28+ 与 `agy-family` 后执行一次初始化即可：
+  ```sh
+  # 1. 关联已有自托管看板（不装 IDE/CLI Hook）
+  npm i -g agy-family
+  agy-family host link --url "https://family.example.com" --admin-key "<AGY_FAMILY_ADMIN_KEY>"
+
+  # 2. 独立授权主号（无桌面环境可按官方 agy 登录提示复制 URL 到本地浏览器完成授权，必要时配合 SSH 端口转发）
+  #    凭据仅隔离保存在本机 ~/.config/agy-family/quota-profiles/（0600 权限），绝不上传看板
+  agy-family login
+  agy-family master bind --email "master@gmail.com" --no-hook
+
+  # 3. 首次测试并配置定时刷新（推荐每 20~30 分钟一次，低频省资源）
+  agy-family master sync --refresh
+  # crontab -e 示例（每 20 分钟刷新一次，日志写到 /tmp）：
+  # */20 * * * * AGY_BIN=/usr/local/bin/agy /usr/local/bin/agy-family master sync --refresh >> /tmp/agy-master-sync.log 2>&1
+  ```
+  > 排查与续期：运行 `agy-family master status` 可查看最近采集时间与错误原因；若 Google 授权失效，在 VPS 上重新执行一次 `agy-family login` 即可，无需重绑看板。
 
 </details>
 

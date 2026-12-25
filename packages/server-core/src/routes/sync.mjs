@@ -15,6 +15,7 @@ import {
   extractBearer,
   extractClientGeo,
   extractClientIp,
+  findActiveMemberByTokenHash,
   inferPublicOrigin,
   jsonRes,
   MAX_DEVICES_PER_MEMBER,
@@ -123,7 +124,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       return jsonRes({ error: 'Missing member Bearer token.' }, 401, {}, { allowCors: false });
     }
     const tokenHash = await sha256Hex(token);
-    const member = await db.get('SELECT * FROM members WHERE token_hash = ? AND active = 1', [tokenHash]);
+    const member = await findActiveMemberByTokenHash(db, tokenHash);
     if (!member) {
       await auth.recordAuthFailure('sync-auth', statusClientIp, now);
       return jsonRes({ error: 'Invalid or revoked member token.' }, 401, {}, { allowCors: false });
@@ -214,7 +215,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       return jsonRes({ error: 'Missing member Bearer token.' }, 401);
     }
     const tokenHash = await sha256Hex(token);
-    const member = await db.get('SELECT * FROM members WHERE token_hash = ? AND active = 1', [tokenHash]);
+    const member = await findActiveMemberByTokenHash(db, tokenHash);
     if (!member) {
       await auth.recordAuthFailure('sync-auth', syncClientIp, now);
       return jsonRes({ error: 'Invalid or revoked member token.' }, 401);
@@ -449,6 +450,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     if (normSubQuota) {
       preReadSpecs.push(
         { key: 'subQuotas', sql: 'SELECT * FROM subscription_quotas', optional: true },
+        { key: 'poolChanges', sql: 'SELECT pool, reset_at, cycle_floor_at FROM quota_pool_changes', optional: true },
         {
           key: 'activeMembers',
           sql: 'SELECT id, name, role, expected_email_hash, email_address, email_hint, last_account_status, active FROM members WHERE active = 1',
@@ -1181,8 +1183,9 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       await invalidateWeeklyBaselines(db, writeStmts, now);
     }
     const prevMasterQuota = masterQuotaUpdated
-      ? reconcileFamilySubscriptionQuota(preReadByKey.subQuotas || [], preReadByKey.activeMembers || [], now)
-          .masterSubscriptionQuota
+      ? reconcileFamilySubscriptionQuota(preReadByKey.subQuotas || [], preReadByKey.activeMembers || [], now, {
+          poolChanges: preReadByKey.poolChanges || [],
+        }).masterSubscriptionQuota
       : null;
     await runBatchedWrites(db, writeStmts);
 

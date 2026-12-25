@@ -645,6 +645,31 @@ export async function createMemberInvite({
   return { ...res, inviteUri, joinCommand };
 }
 
+export async function createAdditionalDeviceInvite({
+  url,
+  adminKey,
+  memberId,
+  label = '',
+  fetchFn = globalThis.fetch,
+}) {
+  const id = String(memberId || '').trim();
+  if (!id) throw new Error('Member ID is required.');
+  const res = await adminApiRequest({
+    url,
+    adminKey,
+    path: `/api/admin/members/${encodeURIComponent(id)}/device-invite`,
+    method: 'POST',
+    body: label ? { label: String(label).trim().slice(0, 48) } : {},
+    fetchFn,
+  });
+  const inviteUri = String(res.inviteUri || '').trim();
+  if (inviteUri && !/^agyfam:\/\/join\?d=[A-Za-z0-9_-]{8,4096}$/.test(inviteUri)) {
+    throw new Error('Server returned an invalid invite URI format.');
+  }
+  const joinCommand = inviteUri ? `npm i -g agy-family && agy-family join "${inviteUri}"` : '';
+  return { ...res, inviteUri, joinCommand };
+}
+
 export async function deployToCloudflare({
   packageRoot,
   home = homedir(),

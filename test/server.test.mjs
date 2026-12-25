@@ -9534,3 +9534,317 @@ test('expired or stale resetless 100% quota windows never pull prior-cycle bucke
   ).json();
   assert.equal(webSync.member.quotaStatus, 'over', 'fresh post-reset usage by a 0% member must still flag over-quota');
 });
+
+test('Issue #56: Ultra Claude (thirdParty) uses calibrated lower floor without false quota.unattributed or ghost.online on active Gemini-only peers', async (t) => {
+  const db = createSqliteAdapter(':memory:');
+  t.after(() => db.close());
+  const hour = 3_600_000;
+  const day = 86_400_000;
+  let now = Date.UTC(2026, 11, 22, 10, 0, 0);
+  const resetWkIso = new Date(now + 5 * day).toISOString();
+  const app = createApp({ db, adminKey: 'i56-key', nowFn: () => now });
+  const req = (path, { method = 'GET', headers = {}, body } = {}) =>
+    app(
+      new Request(`http://localhost${path}`, {
+        method,
+        headers: { ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...headers },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      }),
+    );
+  const adminHeaders = { 'X-Admin-Key': 'i56-key' };
+  const { hashEmailSha256 } = await import('../packages/core/src/index.mjs');
+
+  const mA = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'MemA', role: 'manager', email: 'a56@gmail.com', quotaPct: 33.4 } })).json();
+  const mB = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'MemB', role: 'member', email: 'b56@gmail.com', quotaPct: 33.3 } })).json();
+  const mC = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'MemC', role: 'member', email: 'c56@gmail.com', quotaPct: 33.3 } })).json();
+  const hA = hashEmailSha256('a56@gmail.com');
+  const hB = hashEmailSha256('b56@gmail.com');
+  const hC = hashEmailSha256('c56@gmail.com');
+
+  const sync = (m, dev, hash, buckets, subQuota = null) =>
+    req('/api/sync', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${m.token}` },
+      body: {
+        deviceId: dev,
+        syncedAt: now,
+        usageThroughAt: now,
+        lookbackDays: 31,
+        odometer: { dbFiles: 2, allTimeSteps: 600, allTimeTokens: 50_000_000 },
+        account: { emailHash: hash },
+        buckets,
+        ...(subQuota ? { subscriptionQuota: subQuota } : {}),
+      },
+    });
+
+  // Baseline 100% -> normal Ultra Claude 29.2% consumption with A=$7.62, B=$6.57 ($14.19 total, ~$0.486/1%) and C active on Gemini only ($105)
+  await sync(mA, 'da', hA, [], { emailHash: hA, planTier: 'Google AI Ultra', observedAt: now, buckets: { 'gemini-weekly': { remainingFraction: 1.0, resetTime: resetWkIso }, '3p-weekly': { remainingFraction: 1.0, resetTime: resetWkIso } } });
+  await sync(mB, 'db', hB, []);
+  await sync(mC, 'dc', hC, []);
+
+  now += 30 * 60_000;
+  await sync(mB, 'db', hB, [{ hourMs: Math.floor(now / hour) * hour, source: 'cli', model: 'Claude Opus 5.5', inputTokens: 1_642_500, steps: 55 }]);
+  await sync(mC, 'dc', hC, [{ hourMs: Math.floor(now / hour) * hour, source: 'cli', model: 'Gemini 4 Carbon', inputTokens: 26_250_000, steps: 530 }]);
+  await sync(mA, 'da', hA, [{ hourMs: Math.floor(now / hour) * hour, source: 'cli', model: 'Claude Opus 5.5', inputTokens: 1_905_000, steps: 93 }], {
+    emailHash: hA,
+    planTier: 'Google AI Ultra',
+    observedAt: now,
+    buckets: {
+      'gemini-weekly': { remainingFraction: 0.88, resetTime: resetWkIso },
+      '3p-weekly': { remainingFraction: 0.708, resetTime: resetWkIso },
+    },
+  });
+
+  const ovNormal = await (await req('/api/admin/overview', { headers: adminHeaders })).json();
+  assert.equal(ovNormal.auditDiagnostics.pools.find((p) => p.key === 'thirdParty').gapWarning, false, 'Ultra Claude at $0.486/1% must NOT trigger gapWarning');
+  assert.equal(ovNormal.integrityEvents.filter((e) => e.kind === 'quota.unattributed' || e.kind === 'ghost.online').length, 0, 'Normal Ultra Claude burn must NOT fire quota.unattributed or ghost.online');
+
+  // Even when a genuine cycle-level Ultra Claude under-reporting occurs (< $0.18/1%), an active verified Gemini-only peer C must NOT be pinned as ghost.online
+  now += 30 * 60_000;
+  await sync(mA, 'da', hA, [], {
+    emailHash: hA,
+    planTier: 'Google AI Ultra',
+    observedAt: now,
+    buckets: { '3p-weekly': { remainingFraction: 0.15, resetTime: resetWkIso } }, // 85% consumed vs $14.19 < 85*0.18=$15.30
+  });
+  const ovUnder = await (await req('/api/admin/overview', { headers: adminHeaders })).json();
+  assert.ok(ovUnder.integrityEvents.some((e) => e.kind === 'quota.unattributed'), 'Severe cycle under-reporting must still log quota.unattributed');
+  assert.equal(ovUnder.integrityEvents.some((e) => e.kind === 'ghost.online' && e.member_id === mC.member.id), false, 'Verified Gemini-only teammate C must NOT be pinned as ghost.online');
+  assert.equal(ovUnder.auditDiagnostics.members.find((m) => m.id === mC.member.id).riskScore, 0);
+});
+
+test('Issue #60: mid-cycle official reset keeping same weeklyResetAt isolates pre-reset buckets automatically and via admin cycle-floor endpoint', async (t) => {
+  const db = createSqliteAdapter(':memory:');
+  t.after(() => db.close());
+  const hour = 3_600_000;
+  const day = 86_400_000;
+  let now = Date.UTC(2026, 11, 21, 12, 0, 0);
+  const fixedReset = Date.UTC(2026, 11, 28, 0, 0, 0);
+  const fixedResetIso = new Date(fixedReset).toISOString();
+  const app = createApp({ db, adminKey: 'i60-key', nowFn: () => now });
+  const req = (path, { method = 'GET', headers = {}, body } = {}) =>
+    app(
+      new Request(`http://localhost${path}`, {
+        method,
+        headers: { ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...headers },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      }),
+    );
+  const adminHeaders = { 'X-Admin-Key': 'i60-key' };
+  const { hashEmailSha256 } = await import('../packages/core/src/index.mjs');
+
+  const mA = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'MemA', role: 'manager', email: 'a60@gmail.com', quotaPct: 33.4 } })).json();
+  const mB = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'MemB', role: 'member', email: 'b60@gmail.com', quotaPct: 33.3 } })).json();
+  const mC = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'MemC', role: 'member', email: 'c60@gmail.com', quotaPct: 33.3 } })).json();
+  const hA = hashEmailSha256('a60@gmail.com');
+  const hB = hashEmailSha256('b60@gmail.com');
+  const hC = hashEmailSha256('c60@gmail.com');
+
+  const sync = (m, dev, hash, buckets, subQuota = null) =>
+    req('/api/sync', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${m.token}` },
+      body: {
+        deviceId: dev,
+        syncedAt: now,
+        usageThroughAt: now,
+        lookbackDays: 31,
+        odometer: { dbFiles: 2, allTimeSteps: 800, allTimeTokens: 300_000_000 },
+        account: { emailHash: hash },
+        buckets,
+        ...(subQuota ? { subscriptionQuota: subQuota } : {}),
+      },
+    });
+
+  // 1. Pre-reset (Dec 21-22): Member A burns ~$793 of Gemini, bringing Gemini weekly down to 40% with resetAt = Dec 28
+  await sync(mA, 'da', hA, [{ hourMs: Math.floor(now / hour) * hour, source: 'cli', model: 'Gemini 4 Carbon', inputTokens: 198_250_000, steps: 200 }], {
+    emailHash: hA,
+    planTier: 'Google AI Ultra',
+    observedAt: now,
+    buckets: { 'gemini-weekly': { remainingFraction: 0.4, resetTime: fixedResetIso } },
+  });
+  await sync(mB, 'db', hB, [], {
+    emailHash: hB,
+    planTier: 'Google AI Ultra',
+    observedAt: now,
+    buckets: { 'gemini-weekly': { remainingFraction: 0.4, resetTime: fixedResetIso } },
+  });
+  await sync(mC, 'dc', hC, []);
+
+  // 2. Dec 25 00:15: Google officially resets Gemini mid-cycle keeping the SAME Dec 28 resetAt!
+  //    Even if Member B's row still had 40% from 30m earlier, Master's fresh 100% (or 92.7%) rebound supersedes it!
+  now = Date.UTC(2026, 11, 24, 23, 45, 0);
+  await sync(mB, 'db', hB, [], {
+    emailHash: hB,
+    planTier: 'Google AI Ultra',
+    observedAt: now,
+    buckets: { 'gemini-weekly': { remainingFraction: 0.4, resetTime: fixedResetIso } },
+  });
+  now = Date.UTC(2026, 11, 25, 0, 15, 0);
+  await sync(mA, 'da', hA, [], {
+    emailHash: hA,
+    planTier: 'Google AI Ultra',
+    observedAt: now,
+    buckets: { 'gemini-weekly': { remainingFraction: 1.0, resetTime: fixedResetIso } },
+  });
+  let board = await (await req('/api/board?period=7d')).json();
+  assert.equal(board.masterSubscriptionQuota.gemini.weeklyPct, 100, 'Master same-resetAt rebound to 100% must supersede 30m-old 40% reading');
+
+  // 3. Dec 25 02:00: Post-reset usage — A spends $2.50, B spends $306; pool drops to 92.7% (7.3% consumed) with SAME Dec 28 resetAt!
+  now = Date.UTC(2026, 11, 25, 2, 0, 0);
+  await sync(mA, 'da', hA, [{ hourMs: now, source: 'cli', model: 'Gemini 4 Carbon', inputTokens: 625_000, steps: 4 }]);
+  await sync(mC, 'dc', hC, []);
+  await sync(mB, 'db', hB, [{ hourMs: now, source: 'cli', model: 'Gemini 4 Carbon', inputTokens: 76_500_000, steps: 90 }], {
+    emailHash: hB,
+    planTier: 'Google AI Ultra',
+    observedAt: now,
+    buckets: { 'gemini-weekly': { remainingFraction: 0.927, resetTime: fixedResetIso } },
+  });
+
+  board = await (await req('/api/board?period=7d')).json();
+  const aAfter = board.members.find((m) => m.id === mA.member.id);
+  const bAfter = board.members.find((m) => m.id === mB.member.id);
+  assert.ok(aAfter.subscriptionUsage.gemini.memberPoolPct <= 0.2, `Pre-reset $793 must be excluded; A should be ~0.1% (got ${aAfter.subscriptionUsage.gemini.memberPoolPct}%)`);
+  assert.ok(bAfter.subscriptionUsage.gemini.memberPoolPct >= 7.1, `B should hold ~7.2% of the 7.3% post-reset drop (got ${bAfter.subscriptionUsage.gemini.memberPoolPct}%)`);
+  assert.equal(aAfter.subscriptionUsage.gemini.cycleFloorAt, Date.UTC(2026, 11, 25, 0, 15, 0));
+
+  // 4. Admin manual cycle-floor endpoint: set floor to Dec 25 03:00 (preserves all historical buckets) and clear it back to null
+  now = Date.UTC(2026, 11, 25, 3, 0, 0);
+  const setFloorRes = await (await req('/api/admin/quota/cycle-floor', {
+    method: 'POST',
+    headers: adminHeaders,
+    body: { pool: 'gemini-weekly', floorAt: 'now' },
+  })).json();
+  assert.equal(setFloorRes.ok, true);
+  assert.equal(setFloorRes.quotaCycleFloors.gemini, now);
+  const boardAfterFloor = await (await req('/api/board?period=7d')).json();
+  // Historical 7d totalUsd STILL preserves Dec 21-25 buckets (zero deletion!), while weekly split excludes pre-floor buckets!
+  assert.ok(boardAfterFloor.summary.totalUsd > 1000, 'Setting cycle floor must NEVER delete historical usage_buckets');
+  assert.equal(boardAfterFloor.members.find((m) => m.id === mA.member.id).subscriptionUsage.gemini.memberSteps, 0);
+
+  const clearFloorRes = await (await req('/api/admin/quota/cycle-floor', {
+    method: 'POST',
+    headers: adminHeaders,
+    body: { pool: 'gemini-weekly', floorAt: null },
+  })).json();
+  assert.equal(clearFloorRes.ok, true);
+  assert.equal(clearFloorRes.quotaCycleFloors.gemini, null);
+
+  // 5. P1-4: floorAt <= baseCycleStartMs (Dec 21 00:00) is rejected with 400
+  const tooOldRes = await req('/api/admin/quota/cycle-floor', {
+    method: 'POST',
+    headers: adminHeaders,
+    body: { pool: 'gemini-weekly', floorAt: Date.UTC(2026, 11, 20, 12, 0, 0) },
+  });
+  assert.equal(tooOldRes.status, 400);
+
+  // 6. P1-1: Offline pre-rebound peer (88% at 10:00) must NOT resurrect when post-rebound Master drops to 96% at 11:00!
+  const { reconcileFamilySubscriptionQuota } = await import('../packages/server-core/src/stats/quota-reconcile.mjs');
+  const rNow = Date.UTC(2026, 11, 26, 11, 0, 0);
+  const rReset = Date.UTC(2026, 11, 29, 0, 0, 0);
+  const rMembers = [
+    { id: 'm1', name: 'Master', role: 'manager', active: 1, expected_email_hash: 'a'.repeat(64), last_account_status: 'verified' },
+    { id: 'm2', name: 'PeerA', role: 'member', active: 1, expected_email_hash: 'b'.repeat(64), last_account_status: 'verified' },
+    { id: 'm3', name: 'PeerB', role: 'member', active: 1, expected_email_hash: 'c'.repeat(64), last_account_status: 'verified' },
+    { id: 'm4', name: 'PeerC', role: 'member', active: 1, expected_email_hash: 'd'.repeat(64), last_account_status: 'verified' },
+  ];
+  const resNoResurrect = reconcileFamilySubscriptionQuota(
+    [
+      { scope: 'master', member_id: 'm1', gemini_weekly_pct: 96, gemini_weekly_reset_at: rReset, gemini_weekly_observed_at: rNow, gemini_weekly_verified: 1, source: 'sync-verified', observed_at: rNow, updated_at: rNow },
+      { scope: 'member:m2', member_id: 'm2', gemini_weekly_pct: 88, gemini_weekly_reset_at: rReset, gemini_weekly_observed_at: rNow - hour, gemini_weekly_verified: 1, source: 'sync-verified', observed_at: rNow - hour, updated_at: rNow - hour },
+    ],
+    rMembers,
+    rNow,
+    { poolChanges: [{ pool: 'gemini-weekly', reset_at: rReset, cycle_floor_at: rNow - 30 * 60_000 }] },
+  );
+  assert.equal(resNoResurrect.masterSubscriptionQuota.gemini.weeklyPct, 96, 'P1-1: pre-floor 88% peer must never resurrect after post-floor 96%');
+
+  // 7. P1-2: One early peer (10m after Master) must NOT block 2 later corroborating peers (>15m after Master) from superseding pre-rebound rows
+  const tPeer3 = rNow - 55 * 60_000;
+  const tMaster = rNow - 35 * 60_000;
+  const tPeer4 = rNow - 25 * 60_000; // only +10m after Master
+  const tPeer1 = rNow - 5 * 60_000;  // +30m after Master
+  const tPeer2 = rNow;               // +35m after Master
+  const resPeerRebound = reconcileFamilySubscriptionQuota(
+    [
+      { scope: 'master', member_id: 'm1', gemini_weekly_pct: 20, gemini_weekly_reset_at: rReset, gemini_weekly_observed_at: tMaster, gemini_weekly_verified: 1, source: 'sync-verified', observed_at: tMaster, updated_at: tMaster },
+      { scope: 'member:m2', member_id: 'm2', gemini_weekly_pct: 20, gemini_weekly_reset_at: rReset, gemini_weekly_observed_at: tPeer3, gemini_weekly_verified: 1, source: 'sync-verified', observed_at: tPeer3, updated_at: tPeer3 },
+      { scope: 'member:m3', member_id: 'm3', gemini_weekly_pct: 100, gemini_weekly_reset_at: rReset, gemini_weekly_observed_at: tPeer1, gemini_weekly_verified: 1, source: 'sync-verified', observed_at: tPeer1, updated_at: tPeer1 },
+      { scope: 'member:m4', member_id: 'm4', gemini_weekly_pct: 100, gemini_weekly_reset_at: rReset, gemini_weekly_observed_at: tPeer2, gemini_weekly_verified: 1, source: 'sync-verified', observed_at: tPeer2, updated_at: tPeer2 },
+      { scope: 'member:m5', member_id: 'm5', gemini_weekly_pct: 100, gemini_weekly_reset_at: rReset, gemini_weekly_observed_at: tPeer4, gemini_weekly_verified: 1, source: 'sync-verified', observed_at: tPeer4, updated_at: tPeer4 },
+    ],
+    [...rMembers, { id: 'm5', name: 'PeerD', role: 'member', active: 1, expected_email_hash: 'e'.repeat(64), last_account_status: 'verified' }],
+    rNow,
+  );
+  assert.equal(resPeerRebound.masterSubscriptionQuota.gemini.weeklyPct, 100, 'P1-2: 2 later uncontradicted peers must supersede pre-rebound 20% even if an earlier peer synced at +10m');
+});
+
+test('Issue #57: additional device invite authenticates second device under same member without revoking first device, while rotate revokes all tokens', async (t) => {
+  const db = createSqliteAdapter(':memory:');
+  t.after(() => db.close());
+  const now = Date.UTC(2026, 11, 25, 4, 0, 0);
+  const app = createApp({ db, adminKey: 'i57-key', nowFn: () => now, publicBaseUrl: 'https://i57.example.test' });
+  const req = (path, { method = 'GET', headers = {}, body } = {}) =>
+    app(
+      new Request(`https://i57.example.test${path}`, {
+        method,
+        headers: { ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...headers },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      }),
+    );
+  const adminHeaders = { 'X-Admin-Key': 'i57-key' };
+
+  const alice = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'Alice', quotaPct: 50 } })).json();
+  // Home PC syncs with original token
+  const homeSync = await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${alice.token}` },
+    body: { deviceId: 'home_pc', buckets: [{ hourMs: now, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 100_000, steps: 2 }] },
+  });
+  assert.equal(homeSync.status, 200);
+
+  // Admin issues an additional device invite for Alice's Work PC
+  const addDevRes = await req(`/api/admin/members/${alice.member.id}/device-invite`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: { label: 'Work Laptop' },
+  });
+  assert.equal(addDevRes.status, 201);
+  const addDev = await addDevRes.json();
+  assert.equal(addDev.additionalDevice, true);
+  assert.notEqual(addDev.token, alice.token);
+  assert.match(addDev.inviteUri, /^agyfam:\/\/join\?d=/);
+
+  // Work PC syncs with new token + checks /api/member/status + mints /api/auth/ticket
+  const workSync = await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${addDev.token}` },
+    body: { deviceId: 'work_pc', buckets: [{ hourMs: now, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 200_000, steps: 3 }] },
+  });
+  assert.equal(workSync.status, 200);
+  const workStatus = await req('/api/member/status', { headers: { Authorization: `Bearer ${addDev.token}` } });
+  assert.equal(workStatus.status, 200);
+  const workTicket = await req('/api/auth/ticket', { method: 'POST', headers: { Authorization: `Bearer ${addDev.token}` }, body: {} });
+  assert.equal(workTicket.status, 200);
+  const workMe = await req('/api/auth/me', { headers: { Authorization: `Bearer ${addDev.token}` } });
+  assert.equal(workMe.status, 200);
+  assert.equal((await workMe.json()).memberId, alice.member.id);
+
+  // Original Home PC token STILL works uninterrupted, and both devices merge under Alice!
+  const homeSync2 = await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${alice.token}` },
+    body: { deviceId: 'home_pc', buckets: [] },
+  });
+  assert.equal(homeSync2.status, 200);
+  const board = await (await req('/api/board?period=today')).json();
+  const aliceRow = board.members.find((m) => m.id === alice.member.id);
+  assert.equal(aliceRow.steps, 5);
+  assert.equal(aliceRow.recentDevices.length, 2);
+
+  // Rotating Alice's invite revokes BOTH original AND additional device tokens!
+  const rot = await (await req(`/api/admin/members/${alice.member.id}/rotate`, { method: 'POST', headers: adminHeaders })).json();
+  assert.equal((await req('/api/sync', { method: 'POST', headers: { Authorization: `Bearer ${alice.token}` }, body: { deviceId: 'home_pc', buckets: [] } })).status, 401);
+  assert.equal((await req('/api/sync', { method: 'POST', headers: { Authorization: `Bearer ${addDev.token}` }, body: { deviceId: 'work_pc', buckets: [] } })).status, 401);
+  assert.equal((await req('/api/sync', { method: 'POST', headers: { Authorization: `Bearer ${rot.token}` }, body: { deviceId: 'new_pc', buckets: [] } })).status, 200);
+});

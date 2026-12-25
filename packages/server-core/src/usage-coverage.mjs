@@ -73,6 +73,7 @@ export async function recordPoolChanges(db, before, after) {
   if (!after?.configured) return;
   const saved = await db.all('SELECT * FROM quota_pool_changes');
   const updates = [];
+  const midUpdates = [];
   const legacyUpdates = [];
   for (const [pool, family, period, hours] of windows) {
     const prev = before?.[family];
@@ -100,17 +101,20 @@ export async function recordPoolChanges(db, before, after) {
     const guardParams = invalidate ? [at, at, at] : [];
     // A plan-only change must not move the last-drop clock that devices are catching up to.
     if (invalidate && prior.remaining_pct === pct && sameReset(prior.reset_at, reset)) {
-      updates.push({
+      const stmt = {
         sql: `UPDATE quota_pool_changes SET baseline_json = ? WHERE pool = ? AND ${guard}`,
         params: [JSON.stringify({ invalidatedAt: at }), pool, ...guardParams],
-      });
+      };
+      updates.push(stmt);
+      midUpdates.push(stmt);
       continue;
     }
     // A rejected invalidation must not block a valid balance change or weekly reset.
     const rateUpdate = invalidate ? `, baseline_json = CASE WHEN ${guard} THEN ? ELSE baseline_json END` : '';
+    const isManualSource = (after.windowSource?.[pool] || after.source) === 'manual';
     const measuredBefore = !prior || (prior.remaining_pct === prevPct && sameReset(prior.reset_at, prevReset));
     const comparable = measuredBefore && prevPct != null && prevPct > pct && prevAt < at &&
-      (after.windowSource?.[pool] || after.source) !== 'manual' &&
+      !isManualSource &&
       (before?.windowSource?.[pool] || before?.source) !== 'manual' && before?.windowVerified?.[pool] !== false &&
       ((prevReset && reset && sameReset(prevReset, reset)) || (prevPct === 100 && !prevReset && reset) ||
        (!prevReset && !reset && at - prevAt < hours * HOUR));
@@ -122,7 +126,57 @@ export async function recordPoolChanges(db, before, after) {
                   OR (quota_pool_changes.remaining_pct >= 99.5 AND quota_pool_changes.reset_at IS NULL
                     AND excluded.reset_at IS NOT NULL))
                   AND excluded.remaining_pct <= quota_pool_changes.remaining_pct + 0.5)`;
+    const sameResetSql = `(excluded.reset_at IS NOT NULL AND quota_pool_changes.reset_at IS NOT NULL AND abs(excluded.reset_at - quota_pool_changes.reset_at) <= ?)`;
+    const fromResetlessFullSql = `(quota_pool_changes.remaining_pct >= 99.5 AND quota_pool_changes.reset_at IS NULL AND excluded.reset_at IS NOT NULL AND excluded.remaining_pct <= quota_pool_changes.remaining_pct + 0.5)`;
+    const sameResetReboundSql = isManualSource
+      ? '0'
+      : `(${sameResetSql} AND ((excluded.remaining_pct - quota_pool_changes.remaining_pct >= 20) OR (excluded.remaining_pct >= 90 AND excluded.remaining_pct - quota_pool_changes.remaining_pct >= 15) OR (excluded.remaining_pct >= 99.5 AND quota_pool_changes.remaining_pct <= 95)))`;
+    const cycleFloorExpr = `CASE
+      WHEN ${sameResetReboundSql} THEN CASE
+        WHEN excluded.remaining_pct >= 99.5 THEN max(coalesce(quota_pool_changes.cycle_floor_at, 0), excluded.observed_at)
+        ELSE max(coalesce(quota_pool_changes.cycle_floor_at, 0), quota_pool_changes.observed_at)
+      END
+      WHEN ${sameResetSql} THEN quota_pool_changes.cycle_floor_at
+      WHEN ${fromResetlessFullSql} THEN CASE
+        WHEN quota_pool_changes.observed_at > excluded.reset_at - ? + ?
+        THEN max(coalesce(quota_pool_changes.cycle_floor_at, 0), quota_pool_changes.observed_at)
+        ELSE NULL
+      END
+      WHEN excluded.reset_at IS NULL AND excluded.remaining_pct >= 99.5 THEN max(coalesce(quota_pool_changes.cycle_floor_at, 0), excluded.observed_at)
+      WHEN excluded.reset_at IS NULL AND quota_pool_changes.reset_at IS NULL AND excluded.observed_at - quota_pool_changes.observed_at < ? THEN quota_pool_changes.cycle_floor_at
+      ELSE NULL
+    END`;
+    const cycleFloorParams = isManualSource
+      ? [RESET_TOLERANCE, maxNoResetSpanMs, HOUR, maxNoResetSpanMs]
+      : [RESET_TOLERANCE, RESET_TOLERANCE, maxNoResetSpanMs, HOUR, maxNoResetSpanMs];
+    const initialCycleFloor = !reset && pct >= 99.5 ? at : null;
     updates.push({
+      sql: `INSERT INTO quota_pool_changes (pool, remaining_pct, reset_at, observed_at, previous_pct, previous_at, cycle_floor_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(pool) DO UPDATE SET
+              remaining_pct=excluded.remaining_pct,
+              reset_at=excluded.reset_at,
+              observed_at=excluded.observed_at,
+              previous_pct=excluded.previous_pct,
+              previous_at=excluded.previous_at,
+              covered_pct=CASE WHEN ${sameCycleExpr} THEN quota_pool_changes.covered_pct ELSE NULL END,
+              covered_at=CASE WHEN ${sameCycleExpr} THEN quota_pool_changes.covered_at ELSE NULL END,
+              covered_usd=CASE WHEN ${sameCycleExpr} THEN CASE
+                WHEN quota_pool_changes.remaining_pct >= 99.5 AND quota_pool_changes.reset_at IS NULL AND excluded.reset_at IS NOT NULL THEN 0
+                ELSE quota_pool_changes.covered_usd END ELSE NULL END,
+              cycle_floor_at=${cycleFloorExpr}${rateUpdate}
+            WHERE excluded.observed_at >= quota_pool_changes.observed_at AND (excluded.remaining_pct != quota_pool_changes.remaining_pct
+              OR abs(coalesce(excluded.reset_at, 0) - coalesce(quota_pool_changes.reset_at, 0)) > ?)`,
+      params: [
+        pool, pct, reset, at, comparable ? prevPct : null, comparable ? prevAt : null, initialCycleFloor,
+        maxNoResetSpanMs, RESET_TOLERANCE,
+        maxNoResetSpanMs, RESET_TOLERANCE,
+        maxNoResetSpanMs, RESET_TOLERANCE,
+        ...cycleFloorParams,
+        ...(invalidate ? [...guardParams, JSON.stringify({ invalidatedAt: at })] : []),
+        RESET_TOLERANCE,
+      ],
+    });
+    midUpdates.push({
       sql: `INSERT INTO quota_pool_changes (pool, remaining_pct, reset_at, observed_at, previous_pct, previous_at)
             VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(pool) DO UPDATE SET
               remaining_pct=excluded.remaining_pct,
@@ -166,8 +220,16 @@ export async function recordPoolChanges(db, before, after) {
   try {
     await runStmts(updates);
   } catch (err) {
-    if (/no such column/i.test(String(err?.message || err || ''))) {
-      await runStmts(legacyUpdates);
+    if (/no such column|no column named/i.test(String(err?.message || err || ''))) {
+      try {
+        await runStmts(midUpdates);
+      } catch (midErr) {
+        if (/no such column|no column named/i.test(String(midErr?.message || midErr || ''))) {
+          await runStmts(legacyUpdates);
+        } else {
+          throw midErr;
+        }
+      }
     } else {
       throw err;
     }
@@ -297,20 +359,39 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
     const idleSinceMs = isFullResetless ? Math.max(expiredResetAt, obsTs) : 0;
     const rollingStartMs = Math.floor((now - hours * HOUR) / HOUR) * HOUR;
     const idleFloorMs = idleSinceMs > 0 ? Math.floor(idleSinceMs / HOUR) * HOUR : rollingStartMs;
+    const baseCycleStartMs = Math.floor(((resetAt || observedAt) - hours * HOUR) / HOUR) * HOUR;
+    // Respect a persisted mid-cycle reset floor (`cycle_floor_at`, auto-recorded on official same-resetAt
+    // rebounds or explicitly marked by the admin, #60) so pre-reset buckets are excluded from the new share.
+    const rawCycleFloor = Number(poolRow?.cycle_floor_at) || 0;
+    const cycleFloorAt =
+      !isFullResetless &&
+      rawCycleFloor > baseCycleStartMs &&
+      rawCycleFloor <= now &&
+      (!resetAt || rawCycleFloor < resetAt)
+        ? rawCycleFloor
+        : 0;
+    const cycleFloorHourMs = cycleFloorAt > 0 ? Math.floor(cycleFloorAt / HOUR) * HOUR : 0;
     const cycleStartMs = isFullResetless
       ? Math.max(rollingStartMs, idleFloorMs)
-      : Math.floor(((resetAt || observedAt) - hours * HOUR) / HOUR) * HOUR;
-    const bucketEndMs = isFullResetless ? now : Math.min(observedAt, now);
+      : cycleFloorAt > 0
+        ? Math.max(baseCycleStartMs, cycleFloorHourMs)
+        : baseCycleStartMs;
+    const bucketEndMs = isFullResetless
+      ? now
+      : cycleFloorAt > 0
+        ? Math.min(now, Math.max(observedAt, cycleFloorAt))
+        : Math.min(observedAt, now);
     const rawCoveredAt = poolRow?.covered_at != null && Number.isFinite(Number(poolRow.covered_at)) ? Number(poolRow.covered_at) : null;
     // Allow a preserved 100% pre-start watermark (`covered_pct >= 99.5`) when a rolling 7-day
     // reset timer begins >= 1h after the pool sat idle at 100% (`resetAt != null` already matches this cycle).
     const validWatermark =
       rawCoveredAt != null &&
+      (!cycleFloorAt || rawCoveredAt >= cycleFloorAt) &&
       (rawCoveredAt >= cycleStartMs || (resetAt != null && Number(poolRow?.covered_pct) >= 99.5));
     const coveredPct = validWatermark && poolRow?.covered_pct != null && Number.isFinite(Number(poolRow.covered_pct)) ? Number(poolRow.covered_pct) : null;
     const coveredAt = validWatermark ? rawCoveredAt : null;
     const coveredUsd = validWatermark && poolRow?.covered_usd != null && Number.isFinite(Number(poolRow.covered_usd)) ? Number(poolRow.covered_usd) : null;
-    const evidenceStart = prevAt > 0 ? Math.floor(prevAt / HOUR) * HOUR : cycleStartMs;
+    const evidenceStart = prevAt > 0 ? Math.max(cycleStartMs, Math.floor(prevAt / HOUR) * HOUR) : cycleStartMs;
     // Shares are per pool family (`gemini` / `thirdParty`), so a member disabled in one pool still counts in the other.
     const poolQuotas = quotasByPool?.[family] || quotasMap;
     const usage = new Map();
@@ -318,14 +399,13 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
     let usd = 0, displayUsd = 0, tokens = 0, steps = 0, matchingActivity = false;
     for (const b of buckets) {
       if (!byMember.has(b.member_id) || b.bucket_hour_ms < cycleStartMs || b.bucket_hour_ms > bucketEndMs) continue;
-      if (
-        isFullResetless &&
-        b.bucket_hour_ms === idleFloorMs &&
-        b.updated_at != null &&
-        Number.isFinite(Number(b.updated_at))
-      ) {
+      if (b.updated_at != null && Number.isFinite(Number(b.updated_at))) {
         const bUpd = Number(b.updated_at);
-        if ((expiredResetAt > 0 && bUpd <= expiredResetAt) || (obsTs > expiredResetAt && bUpd < obsTs)) continue;
+        if (isFullResetless && b.bucket_hour_ms === idleFloorMs) {
+          if ((expiredResetAt > 0 && bUpd <= expiredResetAt) || (obsTs > expiredResetAt && bUpd < obsTs)) continue;
+        } else if (cycleFloorAt > 0 && b.bucket_hour_ms === cycleFloorHourMs && bUpd <= cycleFloorAt) {
+          continue;
+        }
       }
       if (b.device_id && b.device_id !== ARCHIVED_DEVICE_ID) {
         let devSet = cycleDevicesByMember.get(b.member_id);
@@ -391,7 +471,7 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
     const problem = quotaWindowProblem(quota, pool);
     const reason = pct >= 100 ? null : problem || (coveredMembers < coverageDenom ? 'coverage' : !matchingActivity ? 'no-matching-usage' : null);
     out[pool] = { info: { pool, remainingPct: pct, previousPct, previousAt: prevAt || null, dropPct: previousPct == null ? null : Math.round((previousPct - pct) * 10) / 10,
-      observedAt, resetAt, cycleStartMs, evidenceStart, coveredMembers, memberCount: coverageDenom,
+      observedAt, resetAt, cycleStartMs, cycleFloorAt: cycleFloorAt || null, evidenceStart, coveredMembers, memberCount: coverageDenom,
       coveredPct, coveredAt, coveredUsd,
       uncoveredMemberIds: reason === 'coverage' ? uncoveredMemberIds : [],
       uncoveredMembers: reason === 'coverage' ? uncoveredMembers : [],

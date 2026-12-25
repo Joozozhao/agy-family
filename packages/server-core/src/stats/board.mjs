@@ -522,7 +522,9 @@ export async function buildBoardPayload(
   const monthlyPlanCurrency = ['USD', 'CNY', 'EUR', 'JPY'].includes(String(settings.monthlyPlanCurrency || 'USD').toUpperCase())
     ? String(settings.monthlyPlanCurrency || 'USD').toUpperCase()
     : 'USD';
-  const { masterSubscriptionQuota, memberQuotasById } = reconcileFamilySubscriptionQuota(subQuotaRows, membersRaw, now);
+  const { masterSubscriptionQuota, memberQuotasById } = reconcileFamilySubscriptionQuota(subQuotaRows, membersRaw, now, {
+    poolChanges: rawSubPoolChanges,
+  });
   const poolTotalCredits = masterSubscriptionQuota.configured ? 0 : Math.max(0, Number(settings.poolTotalCredits) || 0);
   const creditsPerUsd = Math.max(1, Number(settings.creditsPerUsd) || 100);
   const activeMemberCount = (membersRaw || []).length;
@@ -1066,7 +1068,9 @@ export async function buildMemberDetailPayload(
 
   const quotasMap = resolveFamilyQuotas(activeMembers);
   const qAlloc = quotasMap.get(member.id) || { quotaPct: 100 / Math.max(1, activeMembers.length), isAutoQuota: true };
-  const { masterSubscriptionQuota } = reconcileFamilySubscriptionQuota(detailQuotaRows, activeMembers, now);
+  const { masterSubscriptionQuota } = reconcileFamilySubscriptionQuota(detailQuotaRows, activeMembers, now, {
+    poolChanges: rawDetailPoolChanges,
+  });
   const poolTotalCredits = masterSubscriptionQuota.configured ? 0 : Math.max(0, Number(settings.poolTotalCredits) || 0);
   const creditsPerUsd = Math.max(1, Number(settings.creditsPerUsd) || 100);
 

@@ -15,14 +15,27 @@ async function adminReq(path, opts = {}) {
   return json;
 }
 
-function showInvite(uri, name) {
+function showInvite(uri, name, opts = {}) {
   latestInviteUri = uri;
   const cliOneLiner = 'npm i -g agy-family && agy-family join "' + uri + '"';
   const box = document.getElementById('newInviteOut');
   box.style.display = 'block';
+  const mode = opts?.mode || 'create';
+  const headingSuffix =
+    mode === 'add-device'
+      ? (lang === 'zh'
+          ? '新增设备接入命令（仅显示一次 · 保留已登录设备）'
+          : 'Additional device setup (shown once · keeps existing devices signed in)')
+      : mode === 'rotate'
+        ? (lang === 'zh'
+            ? '已重置专属接入命令（仅显示一次 · 旧设备已吊销）'
+            : 'Rotated 1-line setup (shown once · old devices revoked)')
+        : (lang === 'zh'
+            ? '专属接入命令（仅显示一次 · 桌面 IDE 与 CLI 通用）'
+            : 'Personal 1-line setup (shown once · IDE & CLI)');
   box.innerHTML =
     '<div style="margin-bottom:6px;color:var(--ink);font-family:var(--font-sans);font-weight:600">' + esc(name) + ' — ' +
-    (lang === 'zh' ? '专属接入命令（仅显示一次 · 桌面 IDE 与 CLI 通用）' : 'Personal 1-line setup (shown once · IDE & CLI)') + '</div>' +
+    headingSuffix + '</div>' +
     '<div id="inviteUriText" style="color:var(--body)">' + esc(cliOneLiner) + '</div>' +
     '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px">' +
       '<button class="btn btn-sm btn-primary" id="copyCliCmdBtn">' + esc(lang === 'zh' ? '复制一行接入命令 (IDE + CLI)' : 'Copy 1-line setup (IDE + CLI)') + '</button>' +
@@ -404,7 +417,8 @@ async function loadAdmin() {
             lockActionBtn +
             '<button class="btn btn-sm" data-act="edit" data-id="' + esc(m.id) + '">' + esc(t('edit')) + '</button>' +
             '<button class="btn btn-sm" data-act="toggle" data-id="' + esc(m.id) + '" data-active="' + (m.active ? '1' : '0') + '">' + esc(paused ? t('resume') : t('pause')) + '</button>' +
-            '<button class="btn btn-sm" data-act="rotate" data-id="' + esc(m.id) + '">' + esc(t('rotate')) + '</button>' +
+            (!paused ? '<button class="btn btn-sm" data-act="add-device" data-id="' + esc(m.id) + '" title="' + esc(lang === 'zh' ? '为该成员新增另一台电脑（保留已有设备登录）' : 'Generate an invite for another device without revoking existing logins') + '">' + esc(t('addDeviceInvite')) + '</button>' : '') +
+            '<button class="btn btn-sm" data-act="rotate" data-id="' + esc(m.id) + '" title="' + esc(lang === 'zh' ? '吊销全部旧设备并重新生成邀请码' : 'Revoke all existing devices and rotate invite code') + '">' + esc(t('rotate')) + '</button>' +
             '<button class="btn btn-sm btn-danger" data-act="delete" data-id="' + esc(m.id) + '">' + esc(t('del')) + '</button>' +
           '</div>' +
         '</div>' +
@@ -2453,7 +2467,7 @@ document.getElementById('adminMemberList').addEventListener('click', async (e) =
         if (nextSinceVal === '') {
           patchBody.usageSince = null;
         } else {
-          const dtM = nextSinceVal.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/);
+          const dtM = nextSinceVal.match(/^(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}):(\\d{2})(?::(\\d{2}))?$/);
           const elTzMin = Number(usageSinceEl.getAttribute('data-tz-min'));
           const tzOffMs = (Number.isFinite(elTzMin) ? elTzMin : boardTzOffsetMin) * 60_000;
           const parsedTs = dtM
@@ -2566,12 +2580,37 @@ document.getElementById('adminMemberList').addEventListener('click', async (e) =
     });
     return;
   }
+  if (act === 'add-device') {
+    await withBtnLoading(btn, async () => {
+      try {
+        const res = await adminReq('/api/admin/members/' + encodeURIComponent(id) + '/device-invite', {
+          method: 'POST',
+          body: JSON.stringify({}),
+        });
+        showInvite(res.inviteUri, res.member.name, { mode: 'add-device' });
+        document.getElementById('newInviteOut')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        showToast(lang === 'zh' ? '已生成新增设备接入命令（原有设备不受影响）' : 'Device invite generated (existing devices kept)');
+      } catch (err) {
+        showToast(err.message || (lang === 'zh' ? '生成失败' : 'Failed'), 'err');
+      }
+    });
+    return;
+  }
   if (act === 'rotate') {
+    const memberObj = (adminMembersCache || []).find((x) => x.id === id);
+    const ok = await showConfirmDialog({
+      title: lang === 'zh' ? '重置专属邀请码？' : 'Rotate invite code?',
+      message: lang === 'zh'
+        ? '重置「' + (memberObj?.name || '') + '」的邀请码会立即吊销该成员所有已登录设备的同步凭证。如果只是为该成员新增第二台电脑，请取消并点击「新增设备码」。'
+        : 'Rotating the invite for "' + (memberObj?.name || '') + '" immediately revokes all existing devices for this member. To enroll another computer while keeping current devices signed in, cancel and click "Add device" instead.',
+      confirmText: lang === 'zh' ? '确认重置并吊销旧码' : 'Rotate & revoke old',
+    });
+    if (!ok) return;
     await withBtnLoading(btn, async () => {
       const res = await adminReq('/api/admin/members/' + encodeURIComponent(id) + '/rotate', { method: 'POST' });
-      showInvite(res.inviteUri, res.member.name);
+      showInvite(res.inviteUri, res.member.name, { mode: 'rotate' });
       document.getElementById('newInviteOut')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-      showToast(lang === 'zh' ? '已重置专属接入命令，请复制发给成员' : 'Invite rotated');
+      showToast(lang === 'zh' ? '已重置专属接入命令，旧设备码已吊销' : 'Invite rotated; old tokens revoked');
     });
     return;
   }
@@ -2915,7 +2954,28 @@ function renderMasterQuotaPanel(data) {
   const mq = data.masterSubscriptionQuota || null;
   const mqView = document.getElementById('adminMasterQuotaView');
   const clearMqBtn = document.getElementById('clearMasterQuotaBtn');
+  const floorDetails = document.getElementById('cycleFloorDetails');
+  const floorInput = document.getElementById('cycleFloorAt');
+  const floors = data.quotaCycleFloors || {};
+  const tzMin = Number.isFinite(Number(data?.settings?.timezoneOffsetMin)) ? Number(data.settings.timezoneOffsetMin) : boardTzOffsetMin;
+  const fmtFloorShort = (ms) => {
+    if (!ms) return '';
+    const d = new Date(Number(ms) + tzMin * 60_000);
+    if (Number.isNaN(d.getTime())) return '';
+    const p = (n) => String(n).padStart(2, '0');
+    return p(d.getUTCMonth() + 1) + '/' + p(d.getUTCDate()) + ' ' + p(d.getUTCHours()) + ':' + p(d.getUTCMinutes());
+  };
   if (clearMqBtn) clearMqBtn.style.display = mq && mq.configured ? 'inline-flex' : 'none';
+  if (floorDetails) floorDetails.style.display = mq && mq.configured ? 'block' : 'none';
+  if (floorInput) {
+    const prevTz = floorInput.getAttribute('data-tz-min');
+    if (!floorInput.value || (prevTz !== null && Number(prevTz) !== tzMin)) {
+      const dNow = new Date(Date.now() + tzMin * 60_000);
+      const p = (n) => String(n).padStart(2, '0');
+      floorInput.value = dNow.getUTCFullYear() + '-' + p(dNow.getUTCMonth() + 1) + '-' + p(dNow.getUTCDate()) + 'T' + p(dNow.getUTCHours()) + ':' + p(dNow.getUTCMinutes());
+    }
+    floorInput.setAttribute('data-tz-min', String(tzMin));
+  }
   if (mqView) {
     if (!mq || !mq.configured) {
       mqView.innerHTML =
@@ -2927,7 +2987,7 @@ function renderMasterQuotaPanel(data) {
     } else {
       const g = mq.gemini || {};
       const tp = mq.thirdParty || {};
-      const gaugeCard = (key, title, pct, resetAt, resetMs) => {
+      const gaugeCard = (key, title, pct, resetAt, resetMs, floorAt = null) => {
         const info = quotaWindowInfo(mq, key);
         const hasVal = pct !== null && pct !== undefined;
         const cls = mqHealthCls(pct);
@@ -2936,11 +2996,18 @@ function renderMasterQuotaPanel(data) {
           ? (lang === 'zh' ? cd + ' 后重置' : 'resets in ' + cd)
           : (hasVal && pct === 100 ? (lang === 'zh' ? '满额待触发' : 'Full / ready') : '—');
         const tip = resetAt ? new Date(resetAt).toLocaleString() : '';
+        const floorLine = floorAt
+          ? '<div class="mq-window-info mono" style="margin-top:4px;display:flex;align-items:center;justify-content:space-between;gap:6px">' +
+              '<span>' + esc((lang === 'zh' ? '本轮起算 ' : 'Split from ') + fmtFloorShort(floorAt)) + '</span>' +
+              '<button type="button" class="link-btn" data-clear-floor="' + esc(key) + '" style="font-size:11px;padding:0">' + esc(lang === 'zh' ? '恢复' : 'Reset') + '</button>' +
+            '</div>'
+          : '';
         return '<div class="mq-gauge-card" title="' + esc(tip) + '">' +
           '<div class="mq-gauge-head"><span>' + esc(title) + '</span><span class="mono">' + esc(resetTxt) + '</span></div>' +
           '<div class="mq-gauge-val mono ' + cls + '">' + (hasVal ? esc(pct + '%') : '—') + '</div>' +
           '<div class="mq-track" style="height:5px"><div class="mq-fill ' + cls + '" style="width:' + (hasVal ? Math.max(0, Math.min(100, Number(pct))) : 0) + '%"></div></div>' +
           (hasVal ? '<div class="mq-window-info' + (info.warn ? ' warn' : '') + '" title="' + esc(info.time) + '">' + esc(info.text) + '</div>' : '') +
+          floorLine +
         '</div>';
       };
       const contribNames = Array.isArray(mq.contributors) ? mq.contributors.map((c) => c.name).filter(Boolean) : [];
@@ -2963,9 +3030,9 @@ function renderMasterQuotaPanel(data) {
         '</div>' +
         '<div class="mq-admin-grid">' +
           gaugeCard('gemini-5h', 'Gemini · 5h', g.fiveHourPct, g.fiveHourResetAt, g.fiveHourResetInMs) +
-          gaugeCard('gemini-weekly', lang === 'zh' ? 'Gemini · 每周' : 'Gemini · Weekly', g.weeklyPct, g.weeklyResetAt, g.weeklyResetInMs) +
+          gaugeCard('gemini-weekly', lang === 'zh' ? 'Gemini · 每周' : 'Gemini · Weekly', g.weeklyPct, g.weeklyResetAt, g.weeklyResetInMs, floors.gemini || null) +
           gaugeCard('3p-5h', 'Claude · 5h', tp.fiveHourPct, tp.fiveHourResetAt, tp.fiveHourResetInMs) +
-          gaugeCard('3p-weekly', lang === 'zh' ? 'Claude · 每周' : 'Claude · Weekly', tp.weeklyPct, tp.weeklyResetAt, tp.weeklyResetInMs) +
+          gaugeCard('3p-weekly', lang === 'zh' ? 'Claude · 每周' : 'Claude · Weekly', tp.weeklyPct, tp.weeklyResetAt, tp.weeklyResetInMs, floors.thirdParty || null) +
         '</div>';
     }
   }
@@ -3064,6 +3131,68 @@ document.getElementById('clearMasterQuotaBtn')?.addEventListener('click', async 
     await loadAdmin();
     await fetchBoard({ silent: true });
   });
+});
+
+async function submitCycleFloorUpdate(btn, pool, floorAt) {
+  await withBtnLoading(btn, async () => {
+    try {
+      await adminReq('/api/admin/quota/cycle-floor', {
+        method: 'POST',
+        body: JSON.stringify({ pool, floorAt }),
+      });
+      showToast(
+        floorAt === null
+          ? (lang === 'zh' ? '已恢复默认周期起算时间' : 'Restored default cycle start')
+          : (lang === 'zh' ? '已更新本轮周池起算时间（历史用量已保留）' : 'Cycle start floor updated (history preserved)'),
+      );
+      await loadAdmin();
+      await fetchBoard({ silent: true });
+    } catch (err) {
+      showToast(err.message || (lang === 'zh' ? '更新失败' : 'Update failed'), 'err');
+    }
+  });
+}
+
+document.getElementById('adminMasterQuotaView')?.addEventListener('click', async (e) => {
+  const btn = e.target.closest('button[data-clear-floor]');
+  if (!btn) return;
+  const pool = btn.getAttribute('data-clear-floor') || '';
+  if (!pool) return;
+  await submitCycleFloorUpdate(btn, pool, null);
+});
+
+document.getElementById('saveCycleFloorBtn')?.addEventListener('click', async () => {
+  const btn = document.getElementById('saveCycleFloorBtn');
+  const pool = document.getElementById('cycleFloorPool')?.value || 'gemini-weekly';
+  const inputEl = document.getElementById('cycleFloorAt');
+  const raw = inputEl?.value?.trim() || '';
+  if (!raw) {
+    showToast(lang === 'zh' ? '请选择起算时间' : 'Pick a start time first', 'err');
+    return;
+  }
+  const dtM = raw.match(/^(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}):(\\d{2})(?::(\\d{2}))?$/);
+  const elTzMin = Number(inputEl?.getAttribute('data-tz-min'));
+  const tzOffMs = (Number.isFinite(elTzMin) ? elTzMin : boardTzOffsetMin) * 60_000;
+  const parsedTs = dtM
+    ? Date.UTC(Number(dtM[1]), Number(dtM[2]) - 1, Number(dtM[3]), Number(dtM[4]), Number(dtM[5]), Number(dtM[6] || 0)) - tzOffMs
+    : new Date(raw).getTime();
+  if (!Number.isFinite(parsedTs) || parsedTs <= 0) {
+    showToast(lang === 'zh' ? '起算时间格式无效' : 'Invalid start datetime', 'err');
+    return;
+  }
+  await submitCycleFloorUpdate(btn, pool, parsedTs);
+});
+
+document.getElementById('setCycleFloorNowBtn')?.addEventListener('click', async () => {
+  const btn = document.getElementById('setCycleFloorNowBtn');
+  const pool = document.getElementById('cycleFloorPool')?.value || 'gemini-weekly';
+  await submitCycleFloorUpdate(btn, pool, 'now');
+});
+
+document.getElementById('clearCycleFloorBtn')?.addEventListener('click', async () => {
+  const btn = document.getElementById('clearCycleFloorBtn');
+  const pool = document.getElementById('cycleFloorPool')?.value || 'gemini-weekly';
+  await submitCycleFloorUpdate(btn, pool, null);
 });
 
 document.getElementById('adminIntegrityList').addEventListener('click', async (e) => {

@@ -391,11 +391,21 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       settings,
       now,
     });
-    const masterSubscriptionQuota = await loadMasterSubscriptionQuota(db, now, activeMemberRows);
+    const masterSubscriptionQuota = await loadMasterSubscriptionQuota(
+      db,
+      now,
+      activeMemberRows,
+      overviewRaw.poolChanges || [],
+    );
+    const quotaCycleFloors = {
+      gemini: overviewBoard.summary?.subscriptionPools?.gemini?.cycleFloorAt || null,
+      thirdParty: overviewBoard.summary?.subscriptionPools?.thirdParty?.cycleFloorAt || null,
+    };
     const auditDiagnostics = await buildAdminAuditDiagnostics(db, {
       members,
       settings,
       masterSubscriptionQuota,
+      subscriptionPools: overviewBoard.summary?.subscriptionPools || null,
       integrityEvents,
       activeVersionBlockedRows,
       now,
@@ -410,6 +420,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       serverVersion,
       pricingTable: buildEffectivePricingTable(settings),
       masterSubscriptionQuota,
+      quotaCycleFloors,
       quotaRefresh: await readQuotaRefresh(db, now),
       quotaHistory,
       members,
@@ -560,6 +571,66 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     );
   }
 
+  const deviceInviteMatch = path.match(/^\/api\/admin\/members\/([^/]+)\/device-invite$/);
+  if (request.method === 'POST' && deviceInviteMatch) {
+    const id = safeDecodeURIComponent(deviceInviteMatch[1]);
+    const member = await db.get(
+      'SELECT id, name, color, expected_email_hash, email_hint, active FROM members WHERE id = ?',
+      [id],
+    );
+    if (!member) return adminJsonRes({ error: 'Member not found.' }, 404);
+    if (!member.active) {
+      return adminJsonRes({ error: 'Cannot issue a device invite for a paused member. Resume the member first.' }, 409);
+    }
+    const body = await readJsonBody(request, 4096).catch(() => ({}));
+    const label = String(body?.label || '').trim().replace(/[\x00-\x1f\x7f]+/g, ' ').slice(0, 48);
+    const token = randomToken('agf');
+    const tokenHash = await sha256Hex(token);
+    try {
+      await runBatchedWrites(db, [
+        {
+          sql: 'INSERT INTO member_tokens (token_hash, member_id, label, created_at) VALUES (?, ?, ?, ?)',
+          params: [tokenHash, id, label, now],
+        },
+        {
+          sql: `DELETE FROM member_tokens
+                WHERE member_id = ?
+                  AND token_hash != ?
+                  AND token_hash NOT IN (
+                    SELECT token_hash FROM member_tokens WHERE member_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 16
+                  )`,
+          params: [id, tokenHash, id],
+        },
+      ]);
+    } catch (err) {
+      if (/no such table:\s*member_tokens/i.test(String(err?.message || err || ''))) {
+        return adminJsonRes({ error: 'Database migration 0024 required for additional device invites. Redeploy/restart server.' }, 503);
+      }
+      throw err;
+    }
+
+    const settings = await loadSettings(db, envDefaults, { includePricing: false });
+    const origin = inferPublicOrigin(request, publicBaseUrl);
+    const inviteUri = encodeInviteUri({
+      url: origin,
+      token,
+      memberName: member.name,
+      boardTitle: settings.boardTitle,
+      viewKey: settings.boardViewKey || '',
+      expectedEmailHash: member.expected_email_hash || '',
+    });
+    return adminJsonRes(
+      {
+        ok: true,
+        member: { id: member.id, name: member.name, color: member.color, emailHint: member.email_hint || null },
+        token,
+        inviteUri,
+        additionalDevice: true,
+      },
+      201,
+    );
+  }
+
   const rotateMatch = path.match(/^\/api\/admin\/members\/([^/]+)\/rotate$/);
   if (request.method === 'POST' && rotateMatch) {
     const id = safeDecodeURIComponent(rotateMatch[1]);
@@ -571,8 +642,9 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
 
     const token = randomToken('agf');
     const tokenHash = await sha256Hex(token);
-    await runBatchedWrites(db, [
+    const rotateStmts = [
       { sql: 'UPDATE members SET token_hash = ? WHERE id = ?', params: [tokenHash, id] },
+      { sql: 'DELETE FROM member_tokens WHERE member_id = ?', params: [id] },
       { sql: 'DELETE FROM web_sessions WHERE member_id = ?', params: [id] },
       { sql: 'DELETE FROM web_tickets WHERE member_id = ?', params: [id] },
       // Soft-retire active device slots on invite rotation (preserving client_version, downgraded_at,
@@ -580,7 +652,13 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       // can never be replayed) so a member who switched computers after hitting the 8-device cap can re-enroll.
       { sql: 'UPDATE member_devices SET retired_at = ? WHERE member_id = ? AND retired_at IS NULL', params: [now, id] },
       { sql: 'DELETE FROM device_version_state WHERE member_id = ?', params: [id] },
-    ]);
+    ];
+    try {
+      await runBatchedWrites(db, rotateStmts);
+    } catch (err) {
+      if (!/no such table:\s*member_tokens/i.test(String(err?.message || err || ''))) throw err;
+      await runBatchedWrites(db, rotateStmts.filter((s) => !s.sql.includes('member_tokens')));
+    }
 
     const settings = await loadSettings(db, envDefaults, { includePricing: false });
     const origin = inferPublicOrigin(request, publicBaseUrl);
@@ -1022,11 +1100,17 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         { sql: 'DELETE FROM subscription_quotas WHERE scope = ?', params: [`member:${id}`] },
         { sql: 'DELETE FROM web_sessions WHERE member_id = ?', params: [id] },
         { sql: 'DELETE FROM web_tickets WHERE member_id = ?', params: [id] },
+        { sql: 'DELETE FROM member_tokens WHERE member_id = ?', params: [id] },
         { sql: 'DELETE FROM integrity_events WHERE member_id = ?', params: [id] },
         { sql: 'DELETE FROM members WHERE id = ?', params: [id] },
       ];
       await invalidateWeeklyBaselines(db, stmts, now);
-      await runBatchedWrites(db, stmts);
+      try {
+        await runBatchedWrites(db, stmts);
+      } catch (err) {
+        if (!/no such table:\s*member_tokens/i.test(String(err?.message || err || ''))) throw err;
+        await runBatchedWrites(db, stmts.filter((s) => !s.sql.includes('member_tokens')));
+      }
       try {
         await db.run('DELETE FROM quota_solo_samples WHERE member_id = ?', [id]);
       } catch {
@@ -1195,11 +1279,12 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         400,
       );
     }
-    const [activeMembersPre, prevQuotaRows] = await runBatchRead(db, [
+    const [activeMembersPre, prevQuotaRows, prevPoolChanges] = await runBatchRead(db, [
       {
         sql: 'SELECT id, name, role, expected_email_hash, email_address, email_hint, last_account_status, active FROM members WHERE active = 1',
       },
       { sql: 'SELECT * FROM subscription_quotas', optional: true },
+      { sql: 'SELECT pool, reset_at, cycle_floor_at FROM quota_pool_changes', optional: true },
     ]);
     const mgr = (activeMembersPre || []).find((m) => m.role === 'manager') || null;
     const incomingHashRaw = String(body?.emailHash || '').trim().toLowerCase();
@@ -1221,14 +1306,20 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       verified: norm.source === 'manual' || !mgrHash || incomingHash === mgrHash,
       accountLabel: norm.accountLabel || mgr?.email_address || mgr?.email_hint || mgr?.name || '',
     };
-    const prevMasterQuota = reconcileFamilySubscriptionQuota(prevQuotaRows || [], activeMembersPre || [], now)
-      .masterSubscriptionQuota;
+    const prevMasterQuota = reconcileFamilySubscriptionQuota(prevQuotaRows || [], activeMembersPre || [], now, {
+      poolChanges: prevPoolChanges || [],
+    }).masterSubscriptionQuota;
     await db.run(
       UPSERT_SUBSCRIPTION_QUOTA_SQL,
       buildSubscriptionQuotaParams('master', mgr?.id || null, normWithLabel, now),
     );
     const settings = await loadSettings(db, envDefaults);
-    const masterSubscriptionQuota = await loadMasterSubscriptionQuota(db, now, activeMembersPre || []);
+    const masterSubscriptionQuota = await loadMasterSubscriptionQuota(
+      db,
+      now,
+      activeMembersPre || [],
+      prevPoolChanges || [],
+    );
     await recordPoolChanges(db, prevMasterQuota, masterSubscriptionQuota);
     await maybeAlertLowMasterQuota({ db, masterQuota: masterSubscriptionQuota, settings, now, fetchFn });
     if (masterSubscriptionQuota?.configured) {
@@ -1278,6 +1369,135 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       }
     }
     return adminJsonRes({ ok: true, masterSubscriptionQuota });
+  }
+
+  if (request.method === 'POST' && path === '/api/admin/quota/cycle-floor') {
+    const body = await readJsonBody(request, 4096);
+    const poolRaw = String(body?.pool || 'all').trim();
+    const targetPools =
+      poolRaw === 'all'
+        ? [
+            { winId: 'gemini-weekly', family: 'gemini' },
+            { winId: '3p-weekly', family: 'thirdParty' },
+          ]
+        : poolRaw === 'gemini' || poolRaw === 'gemini-weekly'
+          ? [{ winId: 'gemini-weekly', family: 'gemini' }]
+          : poolRaw === 'thirdParty' || poolRaw === '3p-weekly' || poolRaw === 'claude'
+            ? [{ winId: '3p-weekly', family: 'thirdParty' }]
+            : null;
+    if (!targetPools) {
+      return adminJsonRes({ error: 'Invalid pool. Use gemini-weekly, 3p-weekly, or all.' }, 400);
+    }
+
+    const rawFloor = body?.floorAt;
+    let floorVal = null;
+    if (rawFloor === null || rawFloor === undefined || rawFloor === '' || rawFloor === 'clear' || rawFloor === 'reset') {
+      floorVal = null;
+    } else if (rawFloor === 'now') {
+      floorVal = now;
+    } else {
+      const parsed =
+        typeof rawFloor === 'number'
+          ? rawFloor
+          : /^\d+$/.test(String(rawFloor).trim())
+            ? Number(String(rawFloor).trim())
+            : Date.parse(String(rawFloor).trim());
+      if (!Number.isFinite(parsed) || parsed <= 1_577_836_800_000) {
+        return adminJsonRes({ error: 'Invalid cycle floor timestamp.' }, 400);
+      }
+      if (parsed > now + 5 * 60_000) {
+        return adminJsonRes({ error: 'Cycle floor timestamp cannot be in the future.' }, 400);
+      }
+      if (parsed < now - 14 * 86_400_000) {
+        return adminJsonRes({ error: 'Cycle floor timestamp cannot be older than 14 days.' }, 400);
+      }
+      floorVal = Math.min(Math.round(parsed), now);
+    }
+
+    const [activeMembersPre, quotaRowsPre, existingChanges] = await runBatchRead(db, [
+      {
+        sql: 'SELECT id, name, role, expected_email_hash, email_address, email_hint, last_account_status, active FROM members WHERE active = 1',
+      },
+      { sql: 'SELECT * FROM subscription_quotas', optional: true },
+      { sql: 'SELECT * FROM quota_pool_changes', optional: true },
+    ]);
+    const masterQuota = reconcileFamilySubscriptionQuota(quotaRowsPre || [], activeMembersPre || [], now, {
+      poolChanges: existingChanges || [],
+    }).masterSubscriptionQuota;
+    const changeByPool = new Map((existingChanges || []).map((r) => [r.pool, r]));
+    const stmts = [];
+    const HOUR_MS = 3_600_000;
+    for (const { winId, family } of targetPools) {
+      const fam = masterQuota?.[family] || null;
+      const prior = changeByPool.get(winId) || null;
+      const activeReset = fam?.weeklyResetAt || (prior?.reset_at && Number(prior.reset_at) > now ? Number(prior.reset_at) : null);
+      const remPct =
+        fam?.weeklyPct !== null && fam?.weeklyPct !== undefined
+          ? Number(fam.weeklyPct)
+          : prior?.remaining_pct != null
+            ? Number(prior.remaining_pct)
+            : 100;
+      const obsAt =
+        Number(masterQuota?.windowObservedAt?.[winId] || prior?.observed_at || masterQuota?.observedAt || now);
+      if (floorVal !== null) {
+        if (activeReset && floorVal >= activeReset) {
+          return adminJsonRes({ error: 'Cycle floor must be earlier than the pool reset time.' }, 400);
+        }
+        const baseCycleStartMs = Math.floor(((activeReset || obsAt) - 168 * HOUR_MS) / HOUR_MS) * HOUR_MS;
+        if (floorVal <= baseCycleStartMs) {
+          return adminJsonRes(
+            { error: 'Cycle floor must be later than the current weekly cycle start (resetAt - 7d).' },
+            400,
+          );
+        }
+      }
+      stmts.push({
+        sql: `INSERT INTO quota_pool_changes (pool, remaining_pct, reset_at, observed_at, previous_pct, previous_at, cycle_floor_at)
+              VALUES (?, ?, ?, ?, NULL, NULL, ?)
+              ON CONFLICT(pool) DO UPDATE SET
+                remaining_pct = excluded.remaining_pct,
+                reset_at = excluded.reset_at,
+                observed_at = max(quota_pool_changes.observed_at, excluded.observed_at),
+                previous_pct = NULL,
+                previous_at = NULL,
+                cycle_floor_at = excluded.cycle_floor_at,
+                covered_pct = NULL,
+                covered_at = NULL,
+                covered_usd = NULL`,
+        params: [winId, remPct, activeReset, obsAt, floorVal],
+      });
+      stmts.push({
+        sql: 'DELETE FROM quota_solo_baselines WHERE pool = ?',
+        params: [family],
+      });
+    }
+    await invalidateWeeklyBaselines(db, stmts, now);
+    try {
+      await runBatchedWrites(db, stmts);
+    } catch (err) {
+      if (/no such column|no column named/i.test(String(err?.message || err || ''))) {
+        return adminJsonRes({ error: 'Database migration 0024 required for cycle floor. Redeploy/restart server.' }, 503);
+      }
+      throw err;
+    }
+
+    const settings = await loadSettings(db, envDefaults);
+    const todayBoard = await buildBoardPayload(db, {
+      period: 'today',
+      envDefaults,
+      now,
+      preloadedSettings: settings,
+    });
+    if (todayBoard.summary.quotaMode === 'subscription') {
+      await recordWeeklyPoolSnapshots(db, todayBoard, { now });
+    }
+    return adminJsonRes({
+      ok: true,
+      quotaCycleFloors: {
+        gemini: todayBoard.summary?.subscriptionPools?.gemini?.cycleFloorAt || null,
+        thirdParty: todayBoard.summary?.subscriptionPools?.thirdParty?.cycleFloorAt || null,
+      },
+    });
   }
 
   if (request.method === 'DELETE' && path === '/api/admin/master-quota') {

@@ -219,6 +219,47 @@ Common multi-account workflows are isolated automatically, with one explicit bou
   ```sh
   curl -fsSL https://raw.githubusercontent.com/xy-tuoren/agy-family/main/scripts/install.sh | bash -s -- "agyfam://join?d=..."
   ```
+- **Hosting multiple independent family boards on one VPS (recommended over single-instance multi-tenancy)**: To keep each family's SQLite database, `AGY_FAMILY_ADMIN_KEY`, and session cookies physically isolated with zero cross-tenant leakage risk, run separate services from the same Docker image in one `docker-compose.yml` (one `docker compose pull && docker compose up -d` upgrades all boards together) and manage them from one CLI via `agy-family host link` / `agy-family host use` / `agy-family ls`:
+  ```yaml
+  services:
+    family-a:
+      image: ghcr.io/xy-tuoren/agy-family:latest
+      restart: unless-stopped
+      ports: ["127.0.0.1:8787:8787"]
+      environment:
+        AGY_FAMILY_ADMIN_KEY: "${ADMIN_KEY_A}"
+        BOARD_TITLE: "Family A"
+      volumes: ["family_a_data:/data"]
+    family-b:
+      image: ghcr.io/xy-tuoren/agy-family:latest
+      restart: unless-stopped
+      ports: ["127.0.0.1:8788:8787"]
+      environment:
+        AGY_FAMILY_ADMIN_KEY: "${ADMIN_KEY_B}"
+        BOARD_TITLE: "Family B"
+      volumes: ["family_b_data:/data"]
+  volumes:
+    family_a_data:
+    family_b_data:
+  ```
+- **Headless Linux / VPS standalone master quota collector (keeps balances updated while personal computers are offline)**: Does not require joining as a member, uses zero device/member seats, installs no IDE hooks, and reads no personal conversations. On a Linux VPS with Node.js 22+, official `agy` 1.5.28+, and `agy-family`:
+  ```sh
+  # 1. Link your existing self-hosted board (no hooks needed)
+  npm i -g agy-family
+  agy-family host link --url "https://family.example.com" --admin-key "<AGY_FAMILY_ADMIN_KEY>"
+
+  # 2. Sign in the master account into an isolated local profile (on headless servers, open the official OAuth URL
+  #    in a local browser with SSH port-forwarding if required). Credentials stay in ~/.config/agy-family/quota-profiles/ (0600)
+  #    and are never sent to the board.
+  agy-family login
+  agy-family master bind --email "master@gmail.com" --no-hook
+
+  # 3. Verify once, then schedule periodic refreshes (every 20–30 minutes is plenty)
+  agy-family master sync --refresh
+  # Example crontab entry (every 20 minutes):
+  # */20 * * * * AGY_BIN=/usr/local/bin/agy /usr/local/bin/agy-family master sync --refresh >> /tmp/agy-master-sync.log 2>&1
+  ```
+  > Troubleshooting & re-auth: run `agy-family master status` to inspect timestamps and error reasons; if Google sign-in expires, re-run `agy-family login` on the VPS without re-binding the board.
 
 </details>
 

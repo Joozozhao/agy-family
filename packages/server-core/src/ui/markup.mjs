@@ -409,6 +409,37 @@ export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER
           </div>
           <div id="adminMasterQuotaView"></div>
 
+          <details class="rules-note-bar" id="cycleFloorDetails" style="display:none;margin:10px 0 12px">
+            <summary>
+              <span data-i18n="cycleFloorSummary">官方中途重置兜底：手动标记本轮周池起算时间（不删历史用量）</span>
+              <span class="rules-note-more" data-i18n="rulesNoteMore">说明</span>
+            </summary>
+            <div style="margin-top:8px">
+              <div style="font-size:12px;color:var(--muted);line-height:1.55;margin-bottom:8px" data-i18n="cycleFloorHint">
+                若 Google 在周周期中途临时回满额度但保留旧重置时间，系统会自动识别显著回弹；如遇未捕获的官方重置，可在此指定本轮周池分摊的起算时间，不删除任何历史记录。
+              </div>
+              <div class="row-2" style="align-items:end">
+                <div class="field" style="margin-bottom:0">
+                  <label for="cycleFloorPool" data-i18n="cycleFloorPoolLbl">目标周池</label>
+                  <select id="cycleFloorPool">
+                    <option value="gemini-weekly" data-i18n="cycleFloorOptGemini">Gemini 周池</option>
+                    <option value="3p-weekly" data-i18n="cycleFloorOptClaude">Claude 周池</option>
+                    <option value="all" data-i18n="cycleFloorOptAll">Gemini + Claude 双池</option>
+                  </select>
+                </div>
+                <div class="field" style="margin-bottom:0">
+                  <label for="cycleFloorAt" data-i18n="cycleFloorAtLbl">起算时间（看板时区）</label>
+                  <input id="cycleFloorAt" class="mono" type="datetime-local" />
+                </div>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap">
+                <button type="button" class="btn btn-sm btn-primary" id="saveCycleFloorBtn" data-i18n="saveCycleFloorBtn">设为本轮起点</button>
+                <button type="button" class="btn btn-sm" id="setCycleFloorNowBtn" data-i18n="setCycleFloorNowBtn">从现在起算</button>
+                <button type="button" class="btn btn-sm" id="clearCycleFloorBtn" data-i18n="clearCycleFloorBtn">恢复默认周期</button>
+              </div>
+            </div>
+          </details>
+
           <div class="mq-refresh-row">
             <div class="sec-h" data-i18n="masterQuickSyncHead" style="margin:0">刷新订阅额度</div>
             <button type="button" class="btn btn-primary btn-sm" id="requestQuotaRefreshBtn" data-i18n="requestQuotaRefresh">请求主号刷新</button>

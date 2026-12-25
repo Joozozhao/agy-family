@@ -321,9 +321,12 @@ export async function recordWeeklyPoolSnapshots(
           Math.abs(Number(r.cycle_reset_at) - rawResetAt) <= SAME_CYCLE_WINDOW_MS,
       );
       const canonicalResetAt = match ? Number(match.cycle_reset_at) : Math.round(rawResetAt);
-      const cycleStartMs = Number.isSafeInteger(poolInfo.cycleStartMs)
+      const baseSnapStartMs = Number.isSafeInteger(poolInfo.cycleStartMs)
         ? poolInfo.cycleStartMs
         : Math.floor((canonicalResetAt - 168 * HOUR_MS) / HOUR_MS) * HOUR_MS;
+      const exactFloorMs = Number(poolInfo.cycleFloorAt) || 0;
+      const cycleStartMs =
+        exactFloorMs > baseSnapStartMs && exactFloorMs < canonicalResetAt ? exactFloorMs : baseSnapStartMs;
 
       let totalDisplayUsd = 0;
       let totalWeightUsd = 0;
@@ -384,6 +387,7 @@ export async function recordWeeklyPoolSnapshots(
 
       if (
         match &&
+        Number(match.cycle_start_ms || 0) === cycleStartMs &&
         Number(match.remaining_pct) === remainingPct &&
         Number(match.consumed_pct) === consumedPct &&
         Number(match.attributed_consumed_pct) === attributedConsumedPct &&
@@ -405,6 +409,7 @@ export async function recordWeeklyPoolSnapshots(
       const prevObsAt = match ? Number(match.observed_at || 0) : 0;
       const hasMonotonicProgress =
         !match ||
+        Number(match.cycle_start_ms || 0) !== cycleStartMs ||
         remainingPct < Number(match.remaining_pct) - 1e-6 ||
         pendingCoveragePct < Number(match.pending_coverage_pct || 0) - 1e-6 ||
         attributedConsumedPct > Number(match.attributed_consumed_pct || 0) + 1e-6 ||
@@ -518,6 +523,8 @@ function aggregatePoolBucketsInWindow({
   let totalTokens = 0;
   let totalRawTokens = 0;
   let totalSteps = 0;
+  const startHourFloor = Math.floor(startMs / HOUR_MS) * HOUR_MS;
+  const hasMidHourStartFloor = startMs > startHourFloor;
   const resetHourFloor =
     strictResetCapMs != null && Number.isFinite(strictResetCapMs)
       ? Math.floor(strictResetCapMs / HOUR_MS) * HOUR_MS
@@ -527,7 +534,11 @@ function aggregatePoolBucketsInWindow({
     if (!b || !b.member_id) continue;
     if (memberIdSet && !memberIdSet.has(b.member_id)) continue;
     const h = Number(b.bucket_hour_ms);
-    if (!Number.isFinite(h) || h < startMs) continue;
+    if (!Number.isFinite(h) || h < startHourFloor) continue;
+    if (hasMidHourStartFloor && h === startHourFloor) {
+      const upd = Number(b.updated_at);
+      if (Number.isFinite(upd) && upd <= startMs) continue;
+    }
     if (resetHourFloor != null) {
       if (h > resetHourFloor) continue;
       // When resetAt sits mid-hour (e.g. 14:37), Week 2's cycleStartMs floors to 14:00; only keep

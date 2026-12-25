@@ -24,7 +24,8 @@ export const MAX_FAMILY_MEMBERS = 6;
 // 2026-12-20.1 = one-time Gemini pool watermark/solo calibration for built-in Carbon 3x quotaMultiplier (#50).
 // 2026-12-21.1 = weekly_pool_snapshots table for pre-reset per-pool usage snapshots & inverse rebalancing.
 // 2026-12-25.1 = backfill pending_coverage_pct & total_weight_usd on pre-release weekly_pool_snapshots tables.
-export const SCHEMA_VERSION = '2026-12-25.1';
+// 2026-12-25.2 = quota_pool_changes.cycle_floor_at (#60) and member_tokens additional device invites (#57).
+export const SCHEMA_VERSION = '2026-12-25.2';
 export const SCHEMA_VERSION_SETTING_KEY = 'schema_version';
 export const QUOTA_REFRESH_KEY = 'master_quota_refresh';
 export const DEVICES_BACKFILLED_KEY = 'devices_backfilled_v1';
@@ -198,7 +199,8 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     covered_pct REAL,
     covered_at INTEGER,
     covered_usd REAL,
-    baseline_json TEXT
+    baseline_json TEXT,
+    cycle_floor_at INTEGER
   )`,
   `CREATE TABLE IF NOT EXISTS weekly_pool_snapshots (
     pool TEXT NOT NULL,
@@ -266,6 +268,13 @@ export const SCHEMA_STATEMENTS = Object.freeze([
   )`,
   `CREATE INDEX IF NOT EXISTS idx_web_sessions_member ON web_sessions (member_id)`,
   `CREATE INDEX IF NOT EXISTS idx_web_sessions_expires ON web_sessions (expires_at)`,
+  `CREATE TABLE IF NOT EXISTS member_tokens (
+    token_hash TEXT PRIMARY KEY,
+    member_id TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_member_tokens_member ON member_tokens (member_id, created_at DESC)`,
 ]);
 
 export const DEFAULT_SETTINGS = Object.freeze({
@@ -347,6 +356,7 @@ const LEGACY_COLUMN_MIGRATIONS = Object.freeze([
       ['covered_at', 'ALTER TABLE quota_pool_changes ADD COLUMN covered_at INTEGER'],
       ['covered_usd', 'ALTER TABLE quota_pool_changes ADD COLUMN covered_usd REAL'],
       ['baseline_json', 'ALTER TABLE quota_pool_changes ADD COLUMN baseline_json TEXT'],
+      ['cycle_floor_at', 'ALTER TABLE quota_pool_changes ADD COLUMN cycle_floor_at INTEGER'],
     ],
   ],
   [

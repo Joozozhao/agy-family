@@ -359,7 +359,7 @@ function filterOutlierCandidates(list, { now, poolKey = '', rawFullResets = [] }
   };
 }
 
-function reconcileQuotaBucket(candidates, { now, maxAgeMs, poolKey = '' }) {
+function reconcileQuotaBucket(candidates, { now, maxAgeMs, poolKey = '', cycleFloor = null }) {
   const valid = candidates.filter((c) => c.pct !== null && c.pct !== undefined && Number.isFinite(Number(c.pct)));
   if (valid.length === 0) return { pct: null, resetAt: null, winner: null, outliers: [] };
 
@@ -481,18 +481,71 @@ function reconcileQuotaBucket(candidates, { now, maxAgeMs, poolKey = '' }) {
     if (allRejectedByFullReset && fullResetRef) {
       return { pct: fullResetRef.effPct, resetAt: null, winner: fullResetRef, outliers };
     }
-    const newest = [...sameWindow].sort((a, b) => {
+    // Respect persisted mid-cycle reset floor (`cycle_floor_at`, #60): once a verified post-floor
+    // observation exists in this reset window, pre-floor peer rows cannot resurrect and snap the pool back down.
+    let floorFilteredWindow = sameWindow;
+    if (
+      cycleFloor &&
+      Number(cycleFloor.floorAt) > 0 &&
+      Number(cycleFloor.floorAt) <= now &&
+      (!cycleFloor.resetAt || Math.abs(winningCluster.anchorReset - Number(cycleFloor.resetAt)) <= 10 * 60_000)
+    ) {
+      const floorTs = Number(cycleFloor.floorAt);
+      const isPostFloor = (c) => c.observedAt > floorTs || (c.observedAt === floorTs && c.effPct >= 99.5);
+      if (sameWindow.some((c) => c.verified && isPostFloor(c))) {
+        floorFilteredWindow = sameWindow.filter(isPostFloor);
+      }
+    }
+    // Same-window mid-cycle official reset guard (#60): when Google resets a pool back up mid-cycle
+    // while keeping the same `resetAt`, let an authoritative master (>5m newer) or >=2 corroborating
+    // verified peers (>15m newer and uncontradicted by master) supersede older pre-rebound low-water rows.
+    const isAuthoritativeReboundJump = (newerPct, olderPct) =>
+      newerPct - olderPct >= 20 ||
+      (newerPct >= 90 && newerPct - olderPct >= 15) ||
+      (newerPct >= 99.5 && olderPct <= 95);
+    const verifiedMastersInWin = floorFilteredWindow.filter((c) => c.isMaster && c.verified);
+    const latestVerifiedMaster = verifiedMastersInWin.length
+      ? [...verifiedMastersInWin].sort((a, b) => b.observedAt - a.observedAt)[0]
+      : null;
+    const postReboundWindow = floorFilteredWindow.filter((c) => {
+      if (
+        latestVerifiedMaster &&
+        c !== latestVerifiedMaster &&
+        latestVerifiedMaster.observedAt > c.observedAt + 5 * 60_000 &&
+        isAuthoritativeReboundJump(latestVerifiedMaster.effPct, c.effPct)
+      ) {
+        return false;
+      }
+      const uncontradictedPeers = floorFilteredWindow.filter(
+        (p) =>
+          p !== c &&
+          !p.isMaster &&
+          p.verified &&
+          p.observedAt > c.observedAt + 15 * 60_000 &&
+          isAuthoritativeReboundJump(p.effPct, c.effPct) &&
+          !verifiedMastersInWin.some(
+            (m) => m.observedAt >= p.observedAt - 15 * 60_000 && m.effPct <= c.effPct + 5,
+          ),
+      );
+      if (uncontradictedPeers.length >= 2) {
+        const distinctPeers = new Set(uncontradictedPeers.map((p) => p.memberId || p.memberName || ''));
+        if (distinctPeers.size >= 2) return false;
+      }
+      return true;
+    });
+    const effectiveSameWindow = postReboundWindow.length > 0 ? postReboundWindow : floorFilteredWindow;
+    const newest = [...effectiveSameWindow].sort((a, b) => {
       if (b.observedAt !== a.observedAt) return b.observedAt - a.observedAt;
       if (a.isMaster !== b.isMaster) return a.isMaster ? -1 : 1;
       return b.rawReset - a.rawReset;
     })[0];
-    sameWindow.sort((a, b) => {
+    effectiveSameWindow.sort((a, b) => {
       if (Math.abs(a.effPct - b.effPct) > 0.5) return a.effPct - b.effPct;
       if (b.observedAt !== a.observedAt) return b.observedAt - a.observedAt;
       if (a.isMaster !== b.isMaster) return a.isMaster ? -1 : 1;
       return b.rawReset - a.rawReset;
     });
-    const windowWinner = sameWindow[0];
+    const windowWinner = effectiveSameWindow[0];
 
     // Record high-severity outlier ONLY when a solitary non-manager submits a shifted resetAt with
     // materially different remaining % against a FRESH & proximate master or peer-consensus window
@@ -589,7 +642,7 @@ function reconcileQuotaBucket(candidates, { now, maxAgeMs, poolKey = '' }) {
     const freshJitterRef =
       windowWinner.provider === 'manual'
         ? null
-        : sameWindow.reduce(
+        : effectiveSameWindow.reduce(
             (best, c) =>
               c.verified &&
               c.provider !== 'manual' &&
@@ -626,7 +679,7 @@ function reconcileQuotaBucket(candidates, { now, maxAgeMs, poolKey = '' }) {
   return { pct: winner.effPct, resetAt: winner.rawReset, winner, outliers };
 }
 
-export function reconcileFamilySubscriptionQuota(allRows = [], membersRaw = [], now = Date.now()) {
+export function reconcileFamilySubscriptionQuota(allRows = [], membersRaw = [], now = Date.now(), { poolChanges = null } = {}) {
   const rows = Array.isArray(allRows) ? allRows : [];
   const activeMembers = (membersRaw || []).filter((m) => m && (m.active === undefined || Boolean(m.active)));
   const memberById = new Map(activeMembers.map((m) => [m.id, m]));
@@ -735,8 +788,23 @@ export function reconcileFamilySubscriptionQuota(allRows = [], membersRaw = [], 
       (master.provider !== 'manual' && !c.isMaster && c.memberId !== master.memberId));
   };
 
+  const floorByPool = new Map();
+  for (const r of Array.isArray(poolChanges) ? poolChanges : []) {
+    if (r && r.pool && Number(r.cycle_floor_at) > 0) {
+      floorByPool.set(r.pool, {
+        floorAt: Number(r.cycle_floor_at),
+        resetAt: r.reset_at ? Number(r.reset_at) : null,
+      });
+    }
+  }
   const byWindow = Object.fromEntries(QUOTA_WINDOWS.map(({id, column}) => [
-    id, reconcileQuotaBucket(buildCands(column), { now, maxAgeMs: id.endsWith('5h') ? 12 * HOUR_MS : 7 * DAY_MS, poolKey: id }),
+    id,
+    reconcileQuotaBucket(buildCands(column), {
+      now,
+      maxAgeMs: id.endsWith('5h') ? 12 * HOUR_MS : 7 * DAY_MS,
+      poolKey: id,
+      cycleFloor: floorByPool.get(id) || null,
+    }),
   ]));
   const { 'gemini-5h': g5, 'gemini-weekly': gw, '3p-5h': c5, '3p-weekly': cw } = byWindow;
   const windowInfo = get => Object.fromEntries(Object.entries(byWindow)
@@ -810,37 +878,57 @@ export function reconcileFamilySubscriptionQuota(allRows = [], membersRaw = [], 
   };
 }
 
-export async function loadMasterSubscriptionQuota(db, now = Date.now(), membersRaw = null) {
+export async function loadMasterSubscriptionQuota(db, now = Date.now(), membersRaw = null, poolChanges = null) {
   try {
     if (Array.isArray(membersRaw)) {
-      const rows = await db.all('SELECT * FROM subscription_quotas');
-      return reconcileFamilySubscriptionQuota(rows || [], membersRaw, now).masterSubscriptionQuota;
+      if (Array.isArray(poolChanges)) {
+        const rows = await db.all('SELECT * FROM subscription_quotas');
+        return reconcileFamilySubscriptionQuota(rows || [], membersRaw, now, { poolChanges }).masterSubscriptionQuota;
+      }
+      const [rows, changes] = await runBatchRead(db, [
+        { sql: 'SELECT * FROM subscription_quotas', optional: true },
+        { sql: 'SELECT pool, reset_at, cycle_floor_at FROM quota_pool_changes', optional: true },
+      ]);
+      return reconcileFamilySubscriptionQuota(rows || [], membersRaw, now, { poolChanges: changes || [] }).masterSubscriptionQuota;
     }
-    const [rows, members] = await runBatchRead(db, [
+    const [rows, members, changes] = await runBatchRead(db, [
       { sql: 'SELECT * FROM subscription_quotas', optional: true },
       {
         sql: 'SELECT id, name, role, expected_email_hash, email_address, email_hint, last_account_status, active FROM members WHERE active = 1',
       },
+      { sql: 'SELECT pool, reset_at, cycle_floor_at FROM quota_pool_changes', optional: true },
     ]);
-    return reconcileFamilySubscriptionQuota(rows || [], members || [], now).masterSubscriptionQuota;
+    return reconcileFamilySubscriptionQuota(rows || [], members || [], now, {
+      poolChanges: Array.isArray(poolChanges) ? poolChanges : changes || [],
+    }).masterSubscriptionQuota;
   } catch {
     return evaluateSubscriptionQuotaRow(null, now);
   }
 }
 
-export async function loadAllSubscriptionQuotas(db, now = Date.now(), membersRaw = null) {
+export async function loadAllSubscriptionQuotas(db, now = Date.now(), membersRaw = null, poolChanges = null) {
   try {
     if (Array.isArray(membersRaw)) {
-      const rows = await db.all('SELECT * FROM subscription_quotas');
-      return reconcileFamilySubscriptionQuota(rows || [], membersRaw, now);
+      if (Array.isArray(poolChanges)) {
+        const rows = await db.all('SELECT * FROM subscription_quotas');
+        return reconcileFamilySubscriptionQuota(rows || [], membersRaw, now, { poolChanges });
+      }
+      const [rows, changes] = await runBatchRead(db, [
+        { sql: 'SELECT * FROM subscription_quotas', optional: true },
+        { sql: 'SELECT pool, reset_at, cycle_floor_at FROM quota_pool_changes', optional: true },
+      ]);
+      return reconcileFamilySubscriptionQuota(rows || [], membersRaw, now, { poolChanges: changes || [] });
     }
-    const [rows, members] = await runBatchRead(db, [
+    const [rows, members, changes] = await runBatchRead(db, [
       { sql: 'SELECT * FROM subscription_quotas', optional: true },
       {
         sql: 'SELECT id, name, role, expected_email_hash, email_address, email_hint, last_account_status, active FROM members WHERE active = 1',
       },
+      { sql: 'SELECT pool, reset_at, cycle_floor_at FROM quota_pool_changes', optional: true },
     ]);
-    return reconcileFamilySubscriptionQuota(rows || [], members || [], now);
+    return reconcileFamilySubscriptionQuota(rows || [], members || [], now, {
+      poolChanges: Array.isArray(poolChanges) ? poolChanges : changes || [],
+    });
   } catch {
     return {
       masterSubscriptionQuota: evaluateSubscriptionQuotaRow(null, now),
@@ -974,7 +1062,11 @@ export function resolveMinUnattributedAcuteUsd(planTier, poolKey, dropPct) {
   const pct = Math.max(0, Number(dropPct) || 0);
   const tier = String(planTier || '');
   const isUltra = /\bultra\b/i.test(tier);
-  if (isUltra && pct >= 10) return Math.max(2.0, pct * 0.4);
+  if (isUltra && pct >= 10) {
+    return poolKey === 'thirdParty'
+      ? Math.max(1.5, pct * 0.15)
+      : Math.max(2.0, pct * 0.4);
+  }
   if (pct < 15) return 0.05;
   const isProThirdParty = /\bpro\b/i.test(tier) && !isUltra && poolKey === 'thirdParty';
   return isProThirdParty ? Math.max(0.25, pct * 0.015) : Math.max(0.5, pct * 0.08);
@@ -984,7 +1076,11 @@ export function resolveMinUnattributedCycleUsd(planTier, poolKey, consumedPct) {
   const pct = Math.max(0, Number(consumedPct) || 0);
   const tier = String(planTier || '');
   const isUltra = /\bultra\b/i.test(tier);
-  if (isUltra) return Math.max(5.0, pct * 0.7);
+  if (isUltra) {
+    return poolKey === 'thirdParty'
+      ? Math.max(2.0, pct * 0.18)
+      : Math.max(5.0, pct * 0.7);
+  }
   const isProThirdParty = /\bpro\b/i.test(tier) && !isUltra && poolKey === 'thirdParty';
   return isProThirdParty ? Math.max(0.3, pct * 0.015) : Math.max(1.0, pct * 0.06);
 }
@@ -1050,7 +1146,13 @@ function computePoolUnattributedPct({
     const dropPct = Number(snap.drop_pct) || 0;
     const remPct = Number(snap.remaining_pct);
     if (!(dropPct > 0) || !Number.isFinite(remPct)) continue;
-    if (detectedAt < info.cycleStartMs || detectedAt > info.observedAt + 60_000) continue;
+    if (
+      detectedAt < info.cycleStartMs ||
+      (info.cycleFloorAt && detectedAt <= info.cycleFloorAt) ||
+      detectedAt > info.observedAt + 60_000
+    ) {
+      continue;
+    }
     // Ignore snapshots from an earlier cycle before a reset back to 100%.
     if (remPct < info.remainingPct - 0.5) continue;
     // During `coverage` lag, suppress `acute` snapshots ONLY if they sit inside the uncovered
@@ -1272,12 +1374,15 @@ export function computeSubscriptionQuotaAllocation({
           s.pool === poolKey &&
           s.mode === 'cycle' &&
           (Number(s.detected_at) || 0) >= info.cycleStartMs &&
+          (!info.cycleFloorAt || (Number(s.detected_at) || 0) > info.cycleFloorAt) &&
           Number(s.remaining_pct) >= info.remainingPct - 0.5 &&
           (denom.usd || 0) < minCycleUsd,
       );
     // On Google AI Ultra, if a single member is about to shoulder 100% of a >= 20% weekly pool drop
-    // across a multi-member family while reported USD falls well below Ultra's sanity floor, treat the
-    // pool as suspected unattributed so auto-lock will not falsely punish the only honest reporter (#29).
+    // across a multi-member family while reported USD falls well below Ultra's conservative sole-reporter
+    // floor ($0.70/1%), treat the pool as suspected unattributed so auto-lock will not falsely punish
+    // the only honest reporter on Day 1 (#29) without raising false family-wide alarms (#56).
+    const singleReporterUltraFloorUsd = Math.max(5.0, consumed * 0.7);
     const hasSingleReporterUltraMismatch = Boolean(
       !unlimited &&
         isUltraTier &&
@@ -1286,7 +1391,7 @@ export function computeSubscriptionQuotaAllocation({
         positiveShareMembers >= 2 &&
         reportingMemberCount === 1 &&
         consumed >= 20 &&
-        (denom.usd || 0) < minCycleUsd,
+        (denom.usd || 0) < singleReporterUltraFloorUsd,
     );
     const unattributedSuspected = Boolean(
       !unlimited &&
@@ -1404,7 +1509,7 @@ export function computeSubscriptionQuotaAllocation({
       return { available: true, poolKey, quotaPct, isAutoQuota, unlimited, poolRemainingPct: info.remainingPct, poolConsumedPct: consumed,
         attributedConsumedPct: attributedConsumed, unattributedPct: uMeta.unattributedPct, pendingCoveragePct: uMeta.pendingCoveragePct,
         unattributedSuspected: uMeta.unattributedSuspected,
-        quotaStale, quotaVerified, pendingReason, cycleStartMs: info.cycleStartMs, resetAt: info.resetAt, resetInMs: info.resetAt ? Math.max(0, info.resetAt - now) : null,
+        quotaStale, quotaVerified, pendingReason, cycleStartMs: info.cycleStartMs, cycleFloorAt: info.cycleFloorAt || null, resetAt: info.resetAt, resetInMs: info.resetAt ? Math.max(0, info.resetAt - now) : null,
         memberPoolPct, quotaUsedPct: unlimited ? null : quotaUsedPct, status, provisional: unlimited ? false : provisional, basis,
         memberUsd: roundUsd(memberUsage.usd), memberDisplayUsd: roundUsd(memberUsage.displayUsd ?? memberUsage.usd), memberTokens: memberUsage.tokens, memberSteps: memberUsage.steps,
         pendingMembers };

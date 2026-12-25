@@ -112,6 +112,7 @@ import {
 } from './hook.mjs';
 import {
   adminApiRequest,
+  createAdditionalDeviceInvite,
   createMemberInvite,
   deployToCloudflare,
   deriveUniqueHostEntryId,
@@ -363,8 +364,8 @@ Host Your Own Board (Family Manager — supports multiple family groups):
   agy-family master sync [--group <group>|--all] [--refresh|--no-probe]
                                                 Refresh active bound board's quota (or explicit --group / --all); --no-probe sends cache only
   agy-family master [status|set|unlink]         Inspect sources, set percentages manually or remove a board's binding
-  agy-family invite <name> [--group <group>] [--email <gmail>] [--quota <pct>] [--quota-gemini <pct>] [--quota-claude <pct>] [--since <now|ISO|YYYY-MM-DD|none>] [--role member|manager]
-                                                Create a member and print their ready-to-paste one-line join command
+  agy-family invite <name> [--add-device [--label <label>]] [--group <group>] [--email <gmail>] [--quota <pct>] [--quota-gemini <pct>] [--quota-claude <pct>] [--since <now|ISO|YYYY-MM-DD|none>] [--role member|manager]
+                                                Create a member (or with --add-device, issue an additional device invite for an existing member without revoking existing devices)
   agy-family serve [--port 8787] [--db path] [--admin-key <key>] [--title "..."]
                                                 Start a self-hosted Node.js + SQLite board server locally or on a VPS
   agy-family backup [--out file.sqlite] [--db path | --url <url> --admin-key <key>]
@@ -2840,7 +2841,7 @@ async function main() {
   }
 
   if (cmd === 'invite') {
-    const valueFlags = new Set(['--email', '--quota', '--quota-gemini', '--quota-claude', '--role', '--color', '--since', '--url', '--admin-key', '--group', '--host']);
+    const valueFlags = new Set(['--email', '--quota', '--quota-gemini', '--quota-claude', '--role', '--color', '--since', '--url', '--admin-key', '--group', '--host', '--label']);
     const pos = [];
     for (let i = 1; i < args.length; i++) {
       const a = args[i];
@@ -2852,8 +2853,9 @@ async function main() {
       pos.push(a);
     }
     const memberName = pos.join(' ').trim();
+    const addDevice = args.includes('--add-device');
     if (!memberName) {
-      console.error('Usage: agy-family invite <name> [--group <group>] [--email <gmail>] [--quota <pct>] [--quota-gemini <pct>] [--quota-claude <pct>] [--since <now|ISO|YYYY-MM-DD|none>] [--role member|manager]');
+      console.error('Usage: agy-family invite <name> [--add-device [--label <label>]] [--group <group>] [--email <gmail>] [--quota <pct>] [--quota-gemini <pct>] [--quota-claude <pct>] [--since <now|ISO|YYYY-MM-DD|none>] [--role member|manager]');
       process.exit(1);
     }
     const groupSelector = readFlag(args, '--group') || readFlag(args, '--host');
@@ -2872,6 +2874,40 @@ async function main() {
       );
       process.exit(1);
     }
+    const asJson = args.includes('--json');
+
+    if (addDevice) {
+      const overview = await adminApiRequest({ url, adminKey, path: '/api/admin/overview', method: 'GET' });
+      const allMembers = Array.isArray(overview?.members) ? overview.members : [];
+      const needle = memberName.toLowerCase();
+      const exactId = allMembers.find((m) => String(m.id || '').toLowerCase() === needle);
+      const nameMatches = exactId
+        ? [exactId]
+        : allMembers.filter((m) => String(m.name || '').trim().toLowerCase() === needle);
+      if (nameMatches.length === 0) {
+        console.error(`Member "${memberName}" not found on ${url}.`);
+        process.exit(1);
+      }
+      if (nameMatches.length > 1) {
+        console.error(`Multiple members match "${memberName}". Pass the member ID (${nameMatches.map((m) => m.id).join(', ')}).`);
+        process.exit(1);
+      }
+      const target = nameMatches[0];
+      const label = readFlag(args, '--label') || '';
+      const res = await createAdditionalDeviceInvite({ url, adminKey, memberId: target.id, label });
+      if (asJson) {
+        console.log(JSON.stringify(res, null, 2));
+        return;
+      }
+      console.log(`✓ Generated additional device invite for "${target.name}" (${target.id}) on ${url}`);
+      console.log('  Existing enrolled devices remain signed in and uninterrupted.');
+      console.log('\nRun on the new computer (Windows / macOS / Linux):');
+      console.log(`  ${res.joinCommand}`);
+      console.log('\nRaw invite code:');
+      console.log(`  ${res.inviteUri}`);
+      return;
+    }
+
     const email = readFlag(args, '--email');
     const quotaRaw = readFlag(args, '--quota');
     const quotaGeminiRaw = readFlag(args, '--quota-gemini');
@@ -2879,7 +2915,6 @@ async function main() {
     const sinceRaw = readFlag(args, '--since');
     const role = readFlag(args, '--role') || 'member';
     const color = readFlag(args, '--color');
-    const asJson = args.includes('--json');
 
     let usageSinceArg = undefined;
     if (sinceRaw) {

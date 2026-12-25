@@ -16,6 +16,7 @@ export async function buildAdminAuditDiagnostics(
     members = [],
     settings = {},
     masterSubscriptionQuota = null,
+    subscriptionPools = null,
     integrityEvents = [],
     activeVersionBlockedRows = null,
     now = Date.now(),
@@ -29,14 +30,22 @@ export async function buildAdminAuditDiagnostics(
 
   const gResetAt = masterSubscriptionQuota?.gemini?.weeklyResetAt ? Number(masterSubscriptionQuota.gemini.weeklyResetAt) : null;
   const tpResetAt = masterSubscriptionQuota?.thirdParty?.weeklyResetAt ? Number(masterSubscriptionQuota.thirdParty.weeklyResetAt) : null;
-  const gCycleStart =
+  const gBaseStart =
     gResetAt && gResetAt > now
       ? Math.floor((gResetAt - 7 * DAY_MS) / HOUR_MS) * HOUR_MS
       : Math.floor((now - 7 * DAY_MS) / HOUR_MS) * HOUR_MS;
-  const tpCycleStart =
+  const tpBaseStart =
     tpResetAt && tpResetAt > now
       ? Math.floor((tpResetAt - 7 * DAY_MS) / HOUR_MS) * HOUR_MS
       : Math.floor((now - 7 * DAY_MS) / HOUR_MS) * HOUR_MS;
+  const rawGFloor = Number(subscriptionPools?.gemini?.cycleFloorAt) || 0;
+  const gFloorAt = rawGFloor > gBaseStart && rawGFloor <= now && (!gResetAt || rawGFloor < gResetAt) ? rawGFloor : 0;
+  const gFloorHour = gFloorAt > 0 ? Math.floor(gFloorAt / HOUR_MS) * HOUR_MS : 0;
+  const gCycleStart = gFloorAt > 0 ? Math.max(gBaseStart, gFloorHour) : gBaseStart;
+  const rawTpFloor = Number(subscriptionPools?.thirdParty?.cycleFloorAt) || 0;
+  const tpFloorAt = rawTpFloor > tpBaseStart && rawTpFloor <= now && (!tpResetAt || rawTpFloor < tpResetAt) ? rawTpFloor : 0;
+  const tpFloorHour = tpFloorAt > 0 ? Math.floor(tpFloorAt / HOUR_MS) * HOUR_MS : 0;
+  const tpCycleStart = tpFloorAt > 0 ? Math.max(tpBaseStart, tpFloorHour) : tpBaseStart;
   const earliestStart = Math.min(gCycleStart, tpCycleStart, Math.floor((now - 7 * DAY_MS) / HOUR_MS) * HOUR_MS);
 
   let rows = [];
@@ -50,7 +59,7 @@ export async function buildAdminAuditDiagnostics(
   } else {
     try {
       rows = await db.all(
-        'SELECT member_id, device_id, bucket_hour_ms, model, input_tokens, output_tokens, cache_read_tokens, steps, est_usd FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?',
+        'SELECT member_id, device_id, bucket_hour_ms, model, input_tokens, output_tokens, cache_read_tokens, steps, est_usd, updated_at FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?',
         [earliestStart, now + HOUR_MS],
       );
     } catch {
@@ -75,16 +84,21 @@ export async function buildAdminAuditDiagnostics(
     const tok = (Number(r.input_tokens) || 0) + (Number(r.output_tokens) || 0) + (Number(r.cache_read_tokens) || 0);
     const steps = Number(r.steps) || 0;
     const pool = classifyQuotaPoolForModel(normalizeModelName(r.model));
+    const rUpd = r.updated_at != null && Number.isFinite(Number(r.updated_at)) ? Number(r.updated_at) : null;
     if (pool === 'thirdParty') {
-      if (r.bucket_hour_ms >= tpCycleStart) {
+      const beforeTpFloor = tpFloorAt > 0 && r.bucket_hour_ms === tpFloorHour && rUpd !== null && rUpd <= tpFloorAt;
+      if (r.bucket_hour_ms >= tpCycleStart && !beforeTpFloor) {
         ms.thirdPartyUsd += usd;
         cycleThirdPartyUsd += usd;
         cycleThirdPartyWeightUsd += poolWeightUsd;
       }
-    } else if (pool === 'gemini' && r.bucket_hour_ms >= gCycleStart) {
-      ms.geminiUsd += usd;
-      cycleGeminiUsd += usd;
-      cycleGeminiWeightUsd += poolWeightUsd;
+    } else if (pool === 'gemini') {
+      const beforeGFloor = gFloorAt > 0 && r.bucket_hour_ms === gFloorHour && rUpd !== null && rUpd <= gFloorAt;
+      if (r.bucket_hour_ms >= gCycleStart && !beforeGFloor) {
+        ms.geminiUsd += usd;
+        cycleGeminiUsd += usd;
+        cycleGeminiWeightUsd += poolWeightUsd;
+      }
     }
     if (r.bucket_hour_ms >= now - 7 * DAY_MS) {
       ms.totalUsd += usd;
