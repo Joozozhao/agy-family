@@ -88,6 +88,7 @@ const OVER_CAP_REMINDER_COOLDOWN_MS = 30 * 60 * 1000;
 const LOCK_CHECK_TTL_UNLOCKED_MS = 60 * 1000;
 const LOCK_CHECK_TTL_LOCKED_MS = 15 * 1000;
 const LOCK_UNSUPPORTED_TTL_MS = 10 * 60 * 1000;
+const OFFLINE_AUTO_LOCK_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const LOCK_ERROR_BACKOFF_MS = 30 * 1000;
 const LOCK_ERROR_BACKOFF_LOCKED_MS = 10 * 1000;
 const LOCK_CHECK_TIMEOUT_UNLOCKED_MS = 1800;
@@ -547,15 +548,19 @@ export function classifyHookModelPool(modelName) {
   return '';
 }
 
-function isEffectiveLockActive(lock, now) {
+function isEffectiveLockActive(lock, now, lockSnap = null) {
   if (!lock || lock.locked !== true) return false;
   const until = Number(lock.until) || 0;
   if (until > 0 && until <= now) return false;
+  if (!until && (lock.source === 'auto-quota' || lock.source === 'auto-cap') && lockSnap) {
+    const snapTs = Math.max(Number(lockSnap.checkedAt) || 0, Number(lockSnap.syncedAt) || 0);
+    if (snapTs > 0 && now - snapTs > OFFLINE_AUTO_LOCK_MAX_AGE_MS) return false;
+  }
   return true;
 }
 
-export function doesLockApplyToModel(lock, modelName, now = Date.now()) {
-  if (!isEffectiveLockActive(lock, now)) return false;
+export function doesLockApplyToModel(lock, modelName, now = Date.now(), lockSnap = null) {
+  if (!isEffectiveLockActive(lock, now, lockSnap)) return false;
   const scopedPools = Array.isArray(lock.lockedPools)
     ? lock.lockedPools.filter((p) => p === 'gemini' || p === 'thirdParty')
     : [];
@@ -753,7 +758,7 @@ async function resolveCurrentLockSnapshot({ cfg, lastRes, lockStatePath, fetchFn
 
   const currentlyVersionBlocked =
     resolveCurrentVersionState({ localVersion: HOOK_CLIENT_VERSION, lockSnap: activeSnap, lastRes }).level === 'blocked';
-  const currentlyLocked = isEffectiveLockActive(activeSnap?.lock, now) || currentlyVersionBlocked;
+  const currentlyLocked = isEffectiveLockActive(activeSnap?.lock, now, activeSnap) || currentlyVersionBlocked;
   const unsupportedAt = Number(cachedSnap?.unsupportedAt || 0);
   const errorAt = Number(cachedSnap?.errorAt || 0);
   const ttlMs = currentlyLocked ? LOCK_CHECK_TTL_LOCKED_MS : LOCK_CHECK_TTL_UNLOCKED_MS;
@@ -800,7 +805,7 @@ async function resolveCurrentLockSnapshot({ cfg, lastRes, lockStatePath, fetchFn
       return nextSnap;
     }
     if (res.unsupported) {
-      writeJsonAtomic(lockStatePath, { ...(activeSnap || {}), url: cfg.url, checkedAt: now, unsupportedAt: now }, 0o600);
+      writeJsonAtomic(lockStatePath, { ...(activeSnap || {}), url: cfg.url, unsupportedAt: now }, 0o600);
     } else {
       writeJsonAtomic(lockStatePath, { ...(activeSnap || {}), url: cfg.url, errorAt: now }, 0o600);
     }
@@ -1383,7 +1388,7 @@ export async function handlePreInvocation(
       );
       for (const item of snaps) {
         if (!item) continue;
-        if (doesLockApplyToModel(item.mLockSnap?.lock, payload.modelName, now)) {
+        if (doesLockApplyToModel(item.mLockSnap?.lock, payload.modelName, now, item.mLockSnap)) {
           return buildLockBlockedResponse(
             formatLockBlockedMessage({ lock: item.mLockSnap.lock, statusSnapshot: item.mLockSnap, cfg: item.mCfg, now }),
           );
@@ -1412,7 +1417,7 @@ export async function handlePreInvocation(
     const lastRes = readJsonSafe(lastResPath);
 
     const lockSnap = await resolveCurrentLockSnapshot({ cfg, lastRes, lockStatePath, fetchFn, now, allowNetwork: true });
-    if (doesLockApplyToModel(lockSnap?.lock, payload.modelName, now)) {
+    if (doesLockApplyToModel(lockSnap?.lock, payload.modelName, now, lockSnap)) {
       const personal = await isSurfaceOnPersonalAccount({ cfg, payload, hookEmailHash, home, now });
       if (!personal) {
         return buildLockBlockedResponse(formatLockBlockedMessage({ lock: lockSnap.lock, statusSnapshot: lockSnap, cfg, now }));

@@ -458,19 +458,32 @@ test('#35 refinement: resetless 100% idle watermark in reset hour never carries 
   await recordPoolChanges(db, null, previous);
   await save(db, previous, await rows(db), [320, 320, 320]);
 
-  // Idle resetless 100% reading at 00:50 UTC (same clock hour as 00:45 UTC reset),
-  // where assessQuotaWindows sums last week's 7-day rolling spend ($960).
+  // Idle resetless 100% reading at 00:50 UTC (same clock hour as 00:45 UTC reset):
+  // prior-hour Week-1 buckets (`reset - hour`) are excluded by `assessQuotaWindows` (`usd === 0`),
+  // and even same-hour synthetic buckets without `updated_at` never pollute `covered_usd`.
   const idleAt = reset + 5 * 60_000;
   const idleQuota = quota(idleAt, null, 100);
   await recordPoolChanges(db, previous, idleQuota);
   const idleChanges = await rows(db);
-  const idleAlloc = computeSubscriptionQuotaAllocation({
+  const priorHourAlloc = computeSubscriptionQuotaAllocation({
     masterSubscriptionQuota: idleQuota,
     devices: members.map(({ id }) => ({ member_id: id, device_id: id, last_seen_at: idleAt, through_at: idleAt })),
     changes: idleChanges,
     buckets: members.map(({ id }) => ({
       member_id: id, device_id: id, model: 'Gemini 4 Carbon', steps: 10,
       bucket_hour_ms: Math.floor((reset - hour) / hour) * hour, input_tokens: 320 * 250_000,
+    })),
+    membersRaw: members,
+    now: idleAt,
+  });
+  assert.equal(priorHourAlloc.quotaWindows.find(w => w.pool === 'gemini-weekly').usd, 0);
+  const idleAlloc = computeSubscriptionQuotaAllocation({
+    masterSubscriptionQuota: idleQuota,
+    devices: members.map(({ id }) => ({ member_id: id, device_id: id, last_seen_at: idleAt, through_at: idleAt })),
+    changes: idleChanges,
+    buckets: members.map(({ id }) => ({
+      member_id: id, device_id: id, model: 'Gemini 4 Carbon', steps: 10,
+      bucket_hour_ms: Math.floor(idleAt / hour) * hour, input_tokens: 320 * 250_000,
     })),
     membersRaw: members,
     now: idleAt,

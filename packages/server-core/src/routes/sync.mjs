@@ -414,6 +414,12 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         sql: 'SELECT device_id FROM member_devices WHERE member_id = ? AND retired_at IS NULL AND device_id != ?',
         params: [member.id, ARCHIVED_DEVICE_ID],
       },
+      {
+        key: 'prevCov',
+        sql: 'SELECT through_at FROM device_sync_coverage WHERE member_id = ? AND device_id = ?',
+        params: [member.id, deviceId],
+        optional: true,
+      },
     ];
     if (clientVersion) {
       preReadSpecs.push({
@@ -1326,8 +1332,37 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         });
       }
     }
+    let coveredWatermarkUpdated = false;
     if (isSubQuotaMode && (masterQuotaUpdated || usageThroughAt !== null)) {
-      await recordCoveredWatermarks(db, todayBoard, { skipPools: flaggedQuotaPools, changes: todayRaw.poolChanges });
+      coveredWatermarkUpdated = Boolean(
+        await recordCoveredWatermarks(db, todayBoard, { skipPools: flaggedQuotaPools, changes: todayRaw.poolChanges }),
+      );
+    }
+    const prevDeviceThroughAt = Number(preReadByKey.prevCov?.[0]?.through_at) || 0;
+    const crossedUnattributedCoverage =
+      isSubQuotaMode &&
+      usageThroughAt !== null &&
+      ['gemini', 'thirdParty'].some((pk) => {
+        const p = todayBoard?.summary?.subscriptionPools?.[pk];
+        const obsAt = Number(p?.observedAt) || 0;
+        return Boolean(
+          p?.available &&
+            obsAt > 0 &&
+            prevDeviceThroughAt < obsAt &&
+            usageThroughAt >= obsAt &&
+            (Number(p.unattributedPct) > 0 || Boolean(p.unattributedSuspected)),
+        );
+      });
+    if (
+      isSubQuotaMode &&
+      (masterQuotaUpdated ||
+        coveredWatermarkUpdated ||
+        crossedUnattributedCoverage ||
+        addedSteps > 0 ||
+        addedTokens > 0 ||
+        addedUsd > 0)
+    ) {
+      await recordWeeklyPoolSnapshots(db, todayBoard, { now });
     }
     if (isSubQuotaMode && (masterQuotaUpdated || addedSteps > 0 || addedTokens > 0 || addedUsd > 0)) {
       await recordWeeklyPoolSnapshots(db, todayBoard, { now });

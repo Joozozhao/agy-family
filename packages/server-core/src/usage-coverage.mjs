@@ -243,20 +243,22 @@ export async function recordCoveredWatermarks(db, board, { skipPools = null, cha
       params: [w.pool, pct, resetAt, obsAt, pct, obsAt, usd, ...(learn ? [row.baseline_json, sample] : []), RESET_TOLERANCE],
     });
   }
-  if (!updates.length) return;
+  if (!updates.length) return false;
   try {
     if (db.batch) await db.batch(updates);
     else for (const { sql, params } of updates) await db.run(sql, params);
+    return true;
   } catch (err) {
     // Ignore only pre-0018 databases before covered_* columns are added.
     if (!/(?:no such column: |no column named )(?:quota_pool_changes\.)?covered_/i.test(String(err?.message || err))) throw err;
+    return false;
   }
 }
 
 export const deviceCoverageSql = `SELECT d.*, c.through_at FROM member_devices d LEFT JOIN device_sync_coverage c
   ON c.member_id=d.member_id AND c.device_id=d.device_id ORDER BY d.last_seen_at DESC`;
 
-export function assessQuotaWindows({ quota, changes, devices, members, buckets, classify, costOf, now, quotasMap = null, quotasByPool = null }) {
+export function assessQuotaWindows({ quota, changes, devices, members, buckets, classify, costOf, displayCostOf = null, now, quotasMap = null, quotasByPool = null }) {
   const byMember = new Map(members.map((m) => [m.id, new Map()]));
   const memberNameById = new Map(members.map((m) => [m.id, String(m.name || m.id).trim() || m.id]));
   for (const d of devices) {
@@ -276,12 +278,29 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
     const pct = fam?.[period + 'Pct'];
     if (pct == null) continue;
     const resetAt = fam[period + 'ResetAt'] || null;
-    const poolRow = changes.find((r) => r.pool === pool && sameReset(r.reset_at, resetAt)) || null;
+    const anyPoolRow = changes.find((r) => r.pool === pool) || null;
+    const poolRow = anyPoolRow && sameReset(anyPoolRow.reset_at, resetAt) ? anyPoolRow : null;
     const change = poolRow && poolRow.remaining_pct === pct ? poolRow : null;
     const observedAt = change?.observed_at || quota.windowObservedAt?.[pool] || quota.observedAt;
     const previousPct = change?.previous_pct ?? null;
     const prevAt = Number(change?.previous_at) || 0;
-    const cycleStartMs = Math.floor(((resetAt || observedAt) - hours * HOUR) / HOUR) * HOUR;
+    const isFullResetless = !resetAt && pct >= 100;
+    const obsTs = Number(observedAt) > 0 ? Math.min(Number(observedAt), now) : 0;
+    const rawExpiredQuotaReset = Number(quota.windowExpiredResetAt?.[pool]) || 0;
+    const expiredQuotaResetAt = rawExpiredQuotaReset > 0 && rawExpiredQuotaReset <= now ? rawExpiredQuotaReset : 0;
+    const rawChangeReset = Number(anyPoolRow?.reset_at) || 0;
+    const expiredChangeResetAt =
+      rawChangeReset > 0 && rawChangeReset <= now && (Number(anyPoolRow?.observed_at) || 0) >= obsTs
+        ? rawChangeReset
+        : 0;
+    const expiredResetAt = Math.max(expiredQuotaResetAt, expiredChangeResetAt);
+    const idleSinceMs = isFullResetless ? Math.max(expiredResetAt, obsTs) : 0;
+    const rollingStartMs = Math.floor((now - hours * HOUR) / HOUR) * HOUR;
+    const idleFloorMs = idleSinceMs > 0 ? Math.floor(idleSinceMs / HOUR) * HOUR : rollingStartMs;
+    const cycleStartMs = isFullResetless
+      ? Math.max(rollingStartMs, idleFloorMs)
+      : Math.floor(((resetAt || observedAt) - hours * HOUR) / HOUR) * HOUR;
+    const bucketEndMs = isFullResetless ? now : Math.min(observedAt, now);
     const rawCoveredAt = poolRow?.covered_at != null && Number.isFinite(Number(poolRow.covered_at)) ? Number(poolRow.covered_at) : null;
     // Allow a preserved 100% pre-start watermark (`covered_pct >= 99.5`) when a rolling 7-day
     // reset timer begins >= 1h after the pool sat idle at 100% (`resetAt != null` already matches this cycle).
@@ -296,9 +315,18 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
     const poolQuotas = quotasByPool?.[family] || quotasMap;
     const usage = new Map();
     const cycleDevicesByMember = new Map();
-    let usd = 0, tokens = 0, steps = 0, matchingActivity = false;
+    let usd = 0, displayUsd = 0, tokens = 0, steps = 0, matchingActivity = false;
     for (const b of buckets) {
-      if (!byMember.has(b.member_id) || b.bucket_hour_ms < cycleStartMs || b.bucket_hour_ms > Math.min(observedAt, now)) continue;
+      if (!byMember.has(b.member_id) || b.bucket_hour_ms < cycleStartMs || b.bucket_hour_ms > bucketEndMs) continue;
+      if (
+        isFullResetless &&
+        b.bucket_hour_ms === idleFloorMs &&
+        b.updated_at != null &&
+        Number.isFinite(Number(b.updated_at))
+      ) {
+        const bUpd = Number(b.updated_at);
+        if ((expiredResetAt > 0 && bUpd <= expiredResetAt) || (obsTs > expiredResetAt && bUpd < obsTs)) continue;
+      }
       if (b.device_id && b.device_id !== ARCHIVED_DEVICE_ID) {
         let devSet = cycleDevicesByMember.get(b.member_id);
         if (!devSet) {
@@ -312,11 +340,13 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
       const s = b.steps || 0;
       const rawUsd = typeof costOf === 'function' ? Number(costOf(b)) : 0;
       const u = Number.isFinite(rawUsd) && rawUsd > 0 ? rawUsd : 0;
-      if (!u && !t && !s) continue;
-      const member = usage.get(b.member_id) || { usd: 0, tokens: 0, steps: 0 };
-      member.usd += u; member.tokens += t; member.steps += s;
+      const rawDisp = typeof displayCostOf === 'function' ? Number(displayCostOf(b)) : u;
+      const du = Number.isFinite(rawDisp) && rawDisp > 0 ? rawDisp : 0;
+      if (!u && !du && !t && !s) continue;
+      const member = usage.get(b.member_id) || { usd: 0, displayUsd: 0, tokens: 0, steps: 0 };
+      member.usd += u; member.displayUsd += du; member.tokens += t; member.steps += s;
       usage.set(b.member_id, member);
-      usd += u; tokens += t; steps += s;
+      usd += u; displayUsd += du; tokens += t; steps += s;
       // Buckets finalized in the same hour as `previous_at` (with `updated_at <= previous_at`) predated the drop;
       // only strictly later hours or buckets updated after `previous_at` count as matching activity (#29).
       const hasFreshUpdate =
@@ -365,8 +395,8 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
       coveredPct, coveredAt, coveredUsd,
       uncoveredMemberIds: reason === 'coverage' ? uncoveredMemberIds : [],
       uncoveredMembers: reason === 'coverage' ? uncoveredMembers : [],
-      usd: Math.round(usd * 10_000) / 10_000, tokens, steps,
-      status: reason ? 'pending' : 'ready', reason }, totals: { usd, tokens, steps }, usage };
+      usd: Math.round(usd * 10_000) / 10_000, displayUsd: Math.round(displayUsd * 10_000) / 10_000, tokens, steps,
+      status: reason ? 'pending' : 'ready', reason }, totals: { usd, displayUsd, tokens, steps }, usage };
   }
   return out;
 }

@@ -1103,6 +1103,7 @@ document.addEventListener('keydown', (e) => {
     if (document.getElementById('adminOverlay')?.classList.contains('open')) {
       pendingAdminTab = '';
       pendingAdminFocus = '';
+      if (typeof resetBatchQuotaEditor === 'function') resetBatchQuotaEditor();
       closeMinClientVerMenu(false);
       document.getElementById('adminOverlay').classList.remove('open');
       syncModalScrollLock();
@@ -1367,6 +1368,9 @@ document.getElementById('langBtn').addEventListener('click', () => {
   if (typeof renderWeeklySnapshotsPanel === 'function' && hasAdminAuth()) {
     renderWeeklySnapshotsPanel();
   }
+  if (typeof renderAdminQuotaSummaryBar === 'function' && hasAdminAuth()) {
+    renderAdminQuotaSummaryBar();
+  }
 });
 document.getElementById('themeBtn').addEventListener('click', () => {
   theme = theme === 'dark' ? 'light' : 'dark';
@@ -1393,6 +1397,7 @@ document.getElementById('adminBtn').addEventListener('click', () => {
 document.getElementById('closeAdmin').addEventListener('click', () => {
   pendingAdminTab = '';
   pendingAdminFocus = '';
+  if (typeof resetBatchQuotaEditor === 'function') resetBatchQuotaEditor();
   closeMinClientVerMenu(false);
   document.getElementById('adminOverlay').classList.remove('open');
   syncModalScrollLock();
@@ -1401,6 +1406,7 @@ document.getElementById('adminOverlay').addEventListener('click', (e) => {
   if (e.target === e.currentTarget) {
     pendingAdminTab = '';
     pendingAdminFocus = '';
+    if (typeof resetBatchQuotaEditor === 'function') resetBatchQuotaEditor();
     closeMinClientVerMenu(false);
     document.getElementById('adminOverlay').classList.remove('open');
     syncModalScrollLock();
@@ -1409,6 +1415,7 @@ document.getElementById('adminOverlay').addEventListener('click', (e) => {
 document.getElementById('adminLockBtn').addEventListener('click', async () => {
   pendingAdminTab = '';
   pendingAdminFocus = '';
+  if (typeof resetBatchQuotaEditor === 'function') resetBatchQuotaEditor();
   adminKey = '';
   const wasCookieAdmin = isAdminSession;
   isAdminSession = false;

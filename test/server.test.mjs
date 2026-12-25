@@ -9294,3 +9294,243 @@ test('reconcileFamilySubscriptionQuota: fresh same-window observation within 2% 
   assert.equal(blocked.masterSubscriptionQuota.gemini.weeklyPct, 30.8);
   assert.equal(blocked.masterSubscriptionQuota.windowObservedAt['gemini-weekly'], olderAt);
 });
+
+test('expired or stale resetless 100% quota windows never pull prior-cycle buckets into 0% member over-quota or swallow first post-reset solo sample', async (t) => {
+  const db = createSqliteAdapter(':memory:');
+  t.after(() => db.close());
+  const hour = 3_600_000;
+  const day = 86_400_000;
+  let now = Date.UTC(2026, 11, 3, 5, 50, 16); // Dec 3 05:50:16Z
+  const alertsSent = [];
+  const app = createApp({
+    db,
+    adminKey: 'exp-key',
+    nowFn: () => now,
+    fetchFn: async (_url, init) => {
+      alertsSent.push(JSON.parse(init.body));
+      return Response.json({ code: 0 });
+    },
+  });
+  const req = (path, { method = 'GET', headers = {}, body } = {}) =>
+    app(
+      new Request(`http://localhost${path}`, {
+        method,
+        headers: { ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...headers },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      }),
+    );
+  const adminHeaders = { 'X-Admin-Key': 'exp-key' };
+  const { hashEmailSha256 } = await import('../packages/core/src/index.mjs');
+
+  await req('/api/admin/settings', {
+    method: 'PATCH',
+    headers: adminHeaders,
+    body: {
+      overQuotaAction: 'auto-lock',
+      webhookUrl: 'https://open.feishu.cn/open-apis/bot/v2/hook/test',
+      webhookType: 'feishu',
+    },
+  });
+
+  // Start xy at 50% and lkj at 50% on Dec 3, then later reallocate xy -> 0% / lkj -> 100%
+  const xy = await (
+    await req('/api/admin/members', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: { name: 'xy', role: 'manager', email: 'xy@gmail.com', quotaPct: 50 },
+    })
+  ).json();
+  const lkj = await (
+    await req('/api/admin/members', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: { name: 'lkj', role: 'member', email: 'lkj@gmail.com', quotaPct: 50 },
+    })
+  ).json();
+  const web = await (
+    await req('/api/admin/members', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: { name: 'webonly', role: 'member', email: 'web@gmail.com', quotaPct: 0 },
+    })
+  ).json();
+  const xyHash = hashEmailSha256('xy@gmail.com');
+  const lkjHash = hashEmailSha256('lkj@gmail.com');
+  const webHash = hashEmailSha256('web@gmail.com');
+
+  const dec3Reset = Date.UTC(2026, 11, 10, 0, 45, 0); // Dec 10 00:45Z
+  const dec2Hour = Date.UTC(2026, 11, 2, 14, 0, 0);
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${xy.token}` },
+    body: {
+      deviceId: 'dev_xy',
+      syncedAt: now,
+      usageThroughAt: now,
+      lookbackDays: 31,
+      odometer: { dbFiles: 1, allTimeSteps: 37, allTimeTokens: 3_135_129 },
+      account: { emailHash: xyHash },
+      buckets: [
+        { hourMs: dec2Hour, source: 'cli', model: 'Gemini 4 Hydrogen', inputTokens: 3_000_000, outputTokens: 135_129, steps: 37 },
+        { hourMs: dec2Hour, source: 'cli', model: 'Claude Opus 5.5', inputTokens: 160_000, outputTokens: 14_005, steps: 1 },
+      ],
+      subscriptionQuota: {
+        emailHash: xyHash,
+        planTier: 'Google AI Pro',
+        observedAt: now,
+        buckets: {
+          'gemini-weekly': { remainingFraction: 0.72, resetTime: new Date(dec3Reset).toISOString() },
+          'gemini-5h': { remainingFraction: 0.85, resetTime: new Date(now + 4 * hour).toISOString() },
+          '3p-weekly': { remainingFraction: 0.84, resetTime: new Date(dec3Reset).toISOString() },
+          '3p-5h': { remainingFraction: 0.84, resetTime: new Date(now + 4 * hour).toISOString() },
+        },
+      },
+    },
+  });
+
+  // Also record a pre-reset boundary-hour bucket for xy at Dec 10 00:10Z (35m BEFORE Dec 10 00:45Z reset)
+  now = Date.UTC(2026, 11, 10, 0, 10, 0);
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${xy.token}` },
+    body: {
+      deviceId: 'dev_xy',
+      syncedAt: now,
+      usageThroughAt: now,
+      lookbackDays: 31,
+      odometer: { dbFiles: 1, allTimeSteps: 40, allTimeTokens: 3_335_129 },
+      account: { emailHash: xyHash },
+      buckets: [
+        { hourMs: Date.UTC(2026, 11, 10, 0, 0, 0), source: 'cli', model: 'Gemini 4 Hydrogen', inputTokens: 200_000, steps: 3 },
+      ],
+    },
+  });
+
+  // Reallocate xy -> 0% and lkj -> 100%
+  const swapRes = await req('/api/admin/members/quotas', {
+    method: 'PUT',
+    headers: adminHeaders,
+    body: {
+      items: [
+        { id: xy.member.id, quotaPct: 0 },
+        { id: lkj.member.id, quotaPct: 100 },
+        { id: web.member.id, quotaPct: 0 },
+      ],
+    },
+  });
+  assert.equal(swapRes.status, 200);
+
+  // 1) 5 minutes AFTER scheduled reset (Dec 10 00:50Z, still no new quota reading):
+  //    both Dec 2 AND Dec 10 00:10 pre-reset boundary-hour buckets must be excluded -> xy is 'ok' (0%)!
+  now = Date.UTC(2026, 11, 10, 0, 50, 0);
+  let board = await (await req('/api/board?period=today')).json();
+  let xyRow = board.members.find((m) => m.id === xy.member.id);
+  assert.equal(xyRow.quotaPct, 0);
+  assert.equal(xyRow.quotaStatus, 'ok', 'pre-reset boundary-hour bucket must not mark 0% member over right after reset');
+  assert.equal(xyRow.quotaUsedPct, 0);
+  assert.equal(xyRow.subscriptionUsage.gemini.memberSteps, 0);
+  assert.equal(board.summary.quotaWindows.find((w) => w.pool === 'gemini-weekly').usd, 0);
+
+  // 2) Resetless 100% observation at Dec 11 10:08Z followed by first Week-2 solo drop must NOT swallow solo sample
+  now = Date.UTC(2026, 11, 11, 10, 8, 24);
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${lkj.token}` },
+    body: {
+      deviceId: 'dev_lkj',
+      syncedAt: now,
+      usageThroughAt: now,
+      lookbackDays: 31,
+      odometer: { dbFiles: 1, allTimeSteps: 1, allTimeTokens: 1_000 },
+      account: { emailHash: lkjHash },
+      buckets: [],
+      subscriptionQuota: {
+        emailHash: lkjHash,
+        planTier: 'Google AI Pro',
+        observedAt: now,
+        buckets: {
+          '3p-weekly': { remainingFraction: 1.0, resetTime: null },
+        },
+      },
+    },
+  });
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${xy.token}` },
+    body: { deviceId: 'dev_xy', syncedAt: now, usageThroughAt: now, lookbackDays: 31, odometer: { dbFiles: 1, allTimeSteps: 40, allTimeTokens: 3_335_129 }, account: { emailHash: xyHash }, buckets: [] },
+  });
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${web.token}` },
+    body: { deviceId: 'dev_web', syncedAt: now, usageThroughAt: now, lookbackDays: 31, odometer: { dbFiles: 1, allTimeSteps: 0, allTimeTokens: 0 }, account: { emailHash: webHash }, buckets: [] },
+  });
+
+  // Lkj performs a clean solo 10% Claude drop 20m later -> solo sample must be captured cleanly (not zeroed by Dec 2 totals!)
+  now += 20 * 60_000;
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${lkj.token}` },
+    body: {
+      deviceId: 'dev_lkj',
+      syncedAt: now,
+      usageThroughAt: now,
+      lookbackDays: 31,
+      odometer: { dbFiles: 1, allTimeSteps: 5, allTimeTokens: 201_000 },
+      account: { emailHash: lkjHash },
+      buckets: [
+        { hourMs: Math.floor(now / hour) * hour, source: 'cli', model: 'Claude Opus 5.5', inputTokens: 200_000, outputTokens: 10_000, steps: 4 },
+      ],
+      subscriptionQuota: {
+        emailHash: lkjHash,
+        planTier: 'Google AI Pro',
+        observedAt: now,
+        buckets: {
+          '3p-weekly': { remainingFraction: 0.9, resetTime: new Date(now + 7 * day).toISOString() },
+        },
+      },
+    },
+  });
+  const soloRows = await db.all("SELECT * FROM quota_solo_samples WHERE pool = 'thirdParty'");
+  assert.equal(soloRows.length, 1, 'first post-reset solo drop must record a solo sample without prior-week baseline subtraction');
+
+  // 3) Advance 13+ days to Dec 24 14:54Z (all stored quota windows expired -> synthesized 100%, xy on mismatch):
+  //    Dec 2 & Dec 10 buckets are >14d old in monthly cycle queryStart, yet xy MUST remain 'ok' with 0 alerts!
+  now = Date.UTC(2026, 11, 24, 14, 54, 57);
+  alertsSent.length = 0;
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${xy.token}` },
+    body: { deviceId: 'dev_xy', syncedAt: now, usageThroughAt: now, lookbackDays: 31, account: { status: 'mismatch' }, buckets: [] },
+  });
+  for (const period of ['today', '30d']) {
+    board = await (await req(`/api/board?period=${period}`)).json();
+    xyRow = board.members.find((m) => m.id === xy.member.id);
+    assert.equal(xyRow.quotaStatus, 'ok', `0% member with 21d-old pre-reset usage must stay ok on period=${period}`);
+    assert.equal(xyRow.quotaUsedPct, 0);
+    assert.equal(xyRow.subscriptionUsage.gemini.status, 'ok');
+    assert.equal(xyRow.subscriptionUsage.gemini.memberUsd, 0);
+    assert.equal(xyRow.subscriptionUsage.gemini.memberSteps, 0);
+    assert.equal(xyRow.subscriptionUsage.thirdParty.status, 'ok');
+  }
+  assert.equal(alertsSent.length, 0, 'stale expired 100% window must never fire a false over-quota webhook');
+
+  // 4) If a 0% member genuinely consumes verified family Gemini tokens TODAY (post-reset), they ARE caught immediately!
+  const webSync = await (
+    await req('/api/sync', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${web.token}` },
+      body: {
+        deviceId: 'dev_web',
+        syncedAt: now,
+        usageThroughAt: now,
+        lookbackDays: 31,
+        odometer: { dbFiles: 1, allTimeSteps: 2, allTimeTokens: 50_000 },
+        account: { emailHash: webHash },
+        buckets: [
+          { hourMs: Math.floor(now / hour) * hour, source: 'cli', model: 'Gemini 4 Hydrogen', inputTokens: 50_000, steps: 2 },
+        ],
+      },
+    })
+  ).json();
+  assert.equal(webSync.member.quotaStatus, 'over', 'fresh post-reset usage by a 0% member must still flag over-quota');
+});

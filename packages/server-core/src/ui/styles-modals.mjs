@@ -2084,9 +2084,9 @@ export const STYLES_MODALS = `  /* Expanded Row 3-Col Sub-Pane */
   @media (min-width: 681px) {
     .wk-snap-pools.is-single .wk-snap-mrow {
       display: grid;
-      grid-template-columns: minmax(110px, 1fr) 124px 88px 164px;
+      grid-template-columns: minmax(96px, 1fr) auto auto auto;
       align-items: center;
-      gap: 10px;
+      gap: 8px 12px;
       padding: 6px 0;
     }
     .wk-snap-pools.is-single .wk-snap-mrow:first-child {

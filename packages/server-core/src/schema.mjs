@@ -208,7 +208,9 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     consumed_pct REAL NOT NULL,
     attributed_consumed_pct REAL NOT NULL,
     unattributed_pct REAL NOT NULL DEFAULT 0,
+    pending_coverage_pct REAL NOT NULL DEFAULT 0,
     total_usd REAL NOT NULL DEFAULT 0,
+    total_weight_usd REAL NOT NULL DEFAULT 0,
     total_tokens INTEGER NOT NULL DEFAULT 0,
     total_steps INTEGER NOT NULL DEFAULT 0,
     member_shares_json TEXT NOT NULL,
@@ -217,7 +219,7 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (pool, cycle_reset_at)
   )`,
-  `CREATE INDEX IF NOT EXISTS idx_weekly_pool_snapshots_pool_reset ON weekly_pool_snapshots (pool, cycle_reset_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_weekly_pool_snapshots_reset ON weekly_pool_snapshots (cycle_reset_at DESC)`,
   `CREATE TABLE IF NOT EXISTS subscription_quotas (
     scope TEXT PRIMARY KEY,
     member_id TEXT,
@@ -568,12 +570,30 @@ export async function pruneStaleRecords(
     },
     { sql: 'DELETE FROM weekly_pool_snapshots WHERE cycle_reset_at < ?', params: [now - weeklySnapshotsTtlMs] },
   ];
+  const weeklySnapStmts = [
+    {
+      sql: 'UPDATE weekly_pool_snapshots SET sealed_at = cycle_reset_at, updated_at = ? WHERE sealed_at IS NULL AND cycle_reset_at <= ?',
+      params: [now, now - 2 * 3_600_000],
+    },
+    { sql: 'DELETE FROM weekly_pool_snapshots WHERE cycle_reset_at < ?', params: [now - weeklySnapshotsTtlMs] },
+  ];
   if (typeof db.batch === 'function') {
     await db.batch(stmts);
   } else {
     for (const s of stmts) {
       await db.run(s.sql, s.params);
     }
+  }
+  try {
+    if (typeof db.batch === 'function') {
+      await db.batch(weeklySnapStmts);
+    } else {
+      for (const s of weeklySnapStmts) {
+        await db.run(s.sql, s.params);
+      }
+    }
+  } catch (err) {
+    if (!/no such table/i.test(String(err?.message || err || ''))) throw err;
   }
   return { ok: true, prunedAt: now };
 }

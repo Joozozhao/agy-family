@@ -9,7 +9,9 @@ CREATE TABLE IF NOT EXISTS weekly_pool_snapshots (
   consumed_pct REAL NOT NULL,
   attributed_consumed_pct REAL NOT NULL,
   unattributed_pct REAL NOT NULL DEFAULT 0,
+  pending_coverage_pct REAL NOT NULL DEFAULT 0,
   total_usd REAL NOT NULL DEFAULT 0,
+  total_weight_usd REAL NOT NULL DEFAULT 0,
   total_tokens INTEGER NOT NULL DEFAULT 0,
   total_steps INTEGER NOT NULL DEFAULT 0,
   member_shares_json TEXT NOT NULL,
@@ -18,4 +20,4 @@ CREATE TABLE IF NOT EXISTS weekly_pool_snapshots (
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (pool, cycle_reset_at)
 );
-CREATE INDEX IF NOT EXISTS idx_weekly_pool_snapshots_pool_reset ON weekly_pool_snapshots (pool, cycle_reset_at DESC);
+CREATE INDEX IF NOT EXISTS idx_weekly_pool_snapshots_reset ON weekly_pool_snapshots (cycle_reset_at DESC);

@@ -221,7 +221,7 @@ export async function buildBoardPayload(
     { sql: 'SELECT * FROM quota_pool_changes', optional: true },
     {
       sql: "SELECT id, pool, mode, drop_pct, remaining_pct, reported_usd, detected_at FROM quota_drop_snapshots WHERE mode IN ('unattributed', 'acute', 'cycle') AND detected_at >= ? ORDER BY detected_at ASC",
-      params: [now - 8 * DAY_MS],
+      params: [now - 15 * DAY_MS],
       optional: true,
     },
     {
@@ -751,6 +751,7 @@ export async function buildBoardPayload(
     outRaw.settings = settings;
     outRaw.membersRaw = membersRaw;
     outRaw.poolChanges = subPoolChanges;
+    outRaw.dropSnapshots = rawSubDropSnapshots;
     outRaw.buckets = buckets;
     outRaw.bucketsRange = { startMs: queryStart, endMs: queryEnd };
     outRaw.capsByMemberId = capsByMemberId;
@@ -1037,7 +1038,7 @@ export async function buildMemberDetailPayload(
     { sql: 'SELECT * FROM quota_pool_changes', optional: true },
     {
       sql: "SELECT id, pool, mode, drop_pct, remaining_pct, reported_usd, detected_at FROM quota_drop_snapshots WHERE mode IN ('unattributed', 'acute', 'cycle') AND detected_at >= ? ORDER BY detected_at ASC",
-      params: [now - 8 * DAY_MS],
+      params: [now - 15 * DAY_MS],
       optional: true,
     },
     {

@@ -3,7 +3,7 @@
 // IMPORTANT: Keep free of `node:*` imports so Cloudflare Workers bundles cleanly.
 
 import { normalizeModelName } from '../../core/src/protobuf.mjs';
-import { runBatchedWrites } from './http-utils.mjs';
+import { ARCHIVED_DEVICE_ID, runBatchedWrites } from './http-utils.mjs';
 import {
   computeBucketCostParts,
   DAY_MS,
@@ -12,9 +12,16 @@ import {
   roundQuotaDisplayPct,
   roundUsd,
 } from './stats/pricing-format.mjs';
-import { classifyQuotaPoolForModel, memberPinnedQuotaPct } from './stats/quota-reconcile.mjs';
+import {
+  classifyQuotaPoolForModel,
+  memberPinnedQuotaPct,
+  resolveMinUnattributedAcuteUsd,
+  resolveMinUnattributedCycleUsd,
+} from './stats/quota-reconcile.mjs';
 
-const RESET_TOLERANCE_MS = 10 * 60_000;
+// Match active weekly cycles across upstream resetAt jitter & gradual multi-day drift (<= 2h),
+// while any real weekly rollover advances resetAt by ~168h (7 days).
+const SAME_CYCLE_WINDOW_MS = 2 * HOUR_MS;
 const POOL_CONFIGS = Object.freeze([
   ['gemini', 'gemini-weekly'],
   ['thirdParty', '3p-weekly'],
@@ -24,12 +31,32 @@ function isNoSuchTableError(err) {
   return /no such table/i.test(String(err?.message || err || ''));
 }
 
+function isSameCycleStillLive(row, board, now) {
+  if (!row || row.sealed_at != null) return false;
+  const poolKey = row.pool;
+  const winId = poolKey === 'gemini' ? 'gemini-weekly' : '3p-weekly';
+  const livePool = board?.summary?.subscriptionPools?.[poolKey] || null;
+  const liveVerified = board?.masterSubscriptionQuota?.windowVerified?.[winId] !== false;
+  const cycleResetAt = Number(row.cycle_reset_at) || 0;
+  const liveResetAt = Number(livePool?.resetAt);
+  return Boolean(
+    livePool?.available &&
+      liveVerified &&
+      Number.isSafeInteger(liveResetAt) &&
+      liveResetAt > now &&
+      Math.abs(liveResetAt - cycleResetAt) <= SAME_CYCLE_WINDOW_MS,
+  );
+}
+
 /**
  * Self-contained pure inverse quota allocator (also serialized via `.toString()` into the browser UI).
  *
  * Rule: mean-reversion carryover around equal share with a per-member floor (default 5%).
- * - Members with `excludedZero: true` (e.g. explicitly pinned `0%` web-only members) stay `0%`
- *   unless all entries are excluded.
+ * - Members with `excludedZero: true` (e.g. explicitly pinned `0%` web-only members) stay `0%`.
+ *   If every entry is `excludedZero: true`, all entries stay `0%`.
+ * - Newly joined members absent during the reference cycle (`neutral: true`) participate at the
+ *   veteran average usage (`u_new = avgVeteranUsed`), receiving an unbiased equal baseline share
+ *   rather than a windfall "quota saver" bonus over members who conserved quota last week.
  * - For N participating members with historical pool usage percentages `u_i >= 0`:
  *     raw_i = (100 / N) + (avg(u) - u_i)
  *   Projected onto `[floorPct, 100]` with sum `100` via iterative Euclidean water-filling so
@@ -41,8 +68,11 @@ export function computeInverseQuotaAllocation(entries = [], minFloorPct = 5) {
   const out = {};
   if (!list.length) return out;
 
-  let participating = list.filter((e) => !e.excludedZero);
-  if (!participating.length) participating = list;
+  const participating = list.filter((e) => !e.excludedZero);
+  if (!participating.length) {
+    for (const e of list) out[e.id] = 0;
+    return out;
+  }
   const partIds = new Set(participating.map((e) => e.id));
   for (const e of list) {
     if (!partIds.has(e.id)) out[e.id] = 0;
@@ -56,7 +86,18 @@ export function computeInverseQuotaAllocation(entries = [], minFloorPct = 5) {
 
   const rawFloor = Number.isFinite(Number(minFloorPct)) ? Math.max(0, Number(minFloorPct)) : 5;
   const floorPct = Math.min(rawFloor, Math.floor(1000 / n) / 10);
+
+  const veterans = participating.filter((e) => !e.neutral);
+  const avgVeteranUsed =
+    veterans.length > 0
+      ? veterans.reduce((s, e) => {
+          const v = Number(e.usedPct);
+          return s + (Number.isFinite(v) && v > 0 ? v : 0);
+        }, 0) / veterans.length
+      : 0;
+
   const cleanUsed = participating.map((e) => {
+    if (e.neutral) return avgVeteranUsed;
     const v = Number(e.usedPct);
     return Number.isFinite(v) && v > 0 ? v : 0;
   });
@@ -132,12 +173,19 @@ function parseMemberSharesJson(raw) {
   }
 }
 
-function parseBaselineUsdPerPct(poolChangeRow) {
+function parseValidatedBaselineUsdPerPct(poolChangeRow, { planTier = '', members = [] } = {}) {
   if (!poolChangeRow?.baseline_json) return null;
   try {
     const parsed = JSON.parse(poolChangeRow.baseline_json);
+    if (Number(parsed?.invalidatedAt) > 0 && !parsed?.usdPerPct) return null;
     const rate = Number(parsed?.usdPerPct);
-    return Number.isFinite(rate) && rate > 0 ? rate : null;
+    if (!Number.isFinite(rate) || rate <= 0) return null;
+    if (planTier && parsed?.planTier && parsed.planTier !== planTier) return null;
+    if (Array.isArray(parsed?.memberIds) && members.length > 0) {
+      const curIds = members.map((m) => m.id).sort();
+      if (JSON.stringify(parsed.memberIds) !== JSON.stringify(curIds)) return null;
+    }
+    return rate;
   } catch {
     return null;
   }
@@ -151,32 +199,6 @@ function computeLocalWeekStartMs(now, timezoneOffsetMin = 480) {
   const d = localNow.getUTCDate();
   const dow = (localNow.getUTCDay() + 6) % 7;
   return Date.UTC(y, m, d - dow, 0, 0, 0) - offsetMs;
-}
-
-/**
- * Determine the 7-day alignment anchor (upper bound) for pre-snapshot weekly bucket rollups.
- * Prefers the earliest active subscription weekly cycle start so historical 7d slices align
- * seamlessly with Google's weekly reset boundary; falls back to local Monday 00:00.
- */
-export function computeWeeklyHistoryAnchorMs({
-  snapshotRows = [],
-  board = null,
-  settings = {},
-  now = Date.now(),
-} = {}) {
-  const snapStarts = (snapshotRows || [])
-    .map((r) => Number(r?.cycle_start_ms))
-    .filter((v) => Number.isFinite(v) && v > 0);
-  if (snapStarts.length > 0) {
-    return Math.min(...snapStarts);
-  }
-  const poolStarts = ['gemini', 'thirdParty']
-    .map((pk) => Number(board?.summary?.subscriptionPools?.[pk]?.cycleStartMs))
-    .filter((v) => Number.isFinite(v) && v > 0);
-  if (poolStarts.length > 0) {
-    return Math.min(...poolStarts);
-  }
-  return computeLocalWeekStartMs(now, settings.timezoneOffsetMin);
 }
 
 /**
@@ -194,8 +216,7 @@ export async function recordWeeklyPoolSnapshots(
     try {
       existingRows =
         (await db.all(
-          'SELECT * FROM weekly_pool_snapshots WHERE sealed_at IS NULL OR cycle_reset_at >= ? ORDER BY cycle_reset_at DESC LIMIT 20',
-          [now - 14 * DAY_MS],
+          'SELECT * FROM weekly_pool_snapshots ORDER BY cycle_reset_at DESC LIMIT 52',
         )) || [];
     } catch (err) {
       if (isNoSuchTableError(err)) {
@@ -207,10 +228,11 @@ export async function recordWeeklyPoolSnapshots(
 
   const stmts = [];
   const justSealedKeys = new Set();
+  const removedKeys = new Set();
   let sealed = 0;
   let updated = 0;
 
-  // Pass 1: seal any unsealed snapshot whose weekly cycle has ended or rolled over.
+  // Pass 1: seal any unsealed snapshot whose weekly cycle has genuinely ended or rolled over.
   for (const row of existingRows) {
     if (!row || row.sealed_at != null) continue;
     const poolKey = row.pool;
@@ -219,21 +241,19 @@ export async function recordWeeklyPoolSnapshots(
     const liveVerified = board?.masterSubscriptionQuota?.windowVerified?.[winId] !== false;
     const cycleResetAt = Number(row.cycle_reset_at) || 0;
     const liveResetAt = Number(livePool?.resetAt);
-    const liveResetIsToleratedFuture = Boolean(
-      livePool?.available &&
-        liveVerified &&
-        Number.isSafeInteger(liveResetAt) &&
-        liveResetAt > now &&
-        liveResetAt >= cycleResetAt &&
-        liveResetAt - cycleResetAt <= RESET_TOLERANCE_MS,
+    const hasLiveReset = Boolean(
+      livePool?.available && liveVerified && Number.isSafeInteger(liveResetAt) && liveResetAt > 0,
     );
-    const expiredByClock = cycleResetAt > 0 && cycleResetAt <= now && !liveResetIsToleratedFuture;
-    const supersededByNewWindow = Boolean(
-      livePool?.available &&
-        liveVerified &&
-        Number.isSafeInteger(livePool.resetAt) &&
-        livePool.resetAt > cycleResetAt + RESET_TOLERANCE_MS,
-    );
+    // Defer clock sealing while a verified live reading reports the same cycle's reset slightly
+    // in the future (within SAME_CYCLE_WINDOW_MS), so late pre-reset activity is never dropped.
+    const sameCycleStillLive = isSameCycleStillLive(row, board, now);
+    const expiredByClock = cycleResetAt > 0 && cycleResetAt <= now && !sameCycleStillLive;
+    const supersededByNewWindow =
+      hasLiveReset && liveResetAt > cycleResetAt + SAME_CYCLE_WINDOW_MS;
+    const abandonedByEarlierAccountSwitch =
+      hasLiveReset &&
+      liveResetAt > now &&
+      liveResetAt < cycleResetAt - SAME_CYCLE_WINDOW_MS;
     const supersededByEarlyFullReset = Boolean(
       livePool?.available &&
         liveVerified &&
@@ -242,6 +262,16 @@ export async function recordWeeklyPoolSnapshots(
         Number(livePool.observedAt) > Number(row.observed_at || 0) &&
         Number(row.consumed_pct || 0) > 0.5,
     );
+
+    if (abandonedByEarlierAccountSwitch) {
+      stmts.push({
+        sql: 'DELETE FROM weekly_pool_snapshots WHERE pool = ? AND cycle_reset_at = ? AND sealed_at IS NULL',
+        params: [poolKey, cycleResetAt],
+      });
+      removedKeys.add(`${poolKey}:${cycleResetAt}`);
+      continue;
+    }
+
     if (expiredByClock || supersededByNewWindow || supersededByEarlyFullReset) {
       const sealAt = expiredByClock ? cycleResetAt : Number(livePool?.observedAt) || now;
       stmts.push({
@@ -253,6 +283,10 @@ export async function recordWeeklyPoolSnapshots(
       justSealedKeys.add(`${poolKey}:${cycleResetAt}`);
       sealed += 1;
     }
+  }
+
+  if (removedKeys.size > 0) {
+    existingRows = existingRows.filter((r) => !removedKeys.has(`${r.pool}:${r.cycle_reset_at}`));
   }
 
   // Pass 2: upsert active pre-reset weekly pool snapshots.
@@ -274,7 +308,7 @@ export async function recordWeeklyPoolSnapshots(
           r &&
           r.pool === poolKey &&
           r.sealed_at != null &&
-          Math.abs(Number(r.cycle_reset_at) - rawResetAt) <= RESET_TOLERANCE_MS,
+          Math.abs(Number(r.cycle_reset_at) - rawResetAt) <= SAME_CYCLE_WINDOW_MS,
       );
       if (sealedMatch) continue;
 
@@ -284,30 +318,35 @@ export async function recordWeeklyPoolSnapshots(
           r.pool === poolKey &&
           r.sealed_at == null &&
           !justSealedKeys.has(`${r.pool}:${r.cycle_reset_at}`) &&
-          Math.abs(Number(r.cycle_reset_at) - rawResetAt) <= RESET_TOLERANCE_MS,
+          Math.abs(Number(r.cycle_reset_at) - rawResetAt) <= SAME_CYCLE_WINDOW_MS,
       );
       const canonicalResetAt = match ? Number(match.cycle_reset_at) : Math.round(rawResetAt);
       const cycleStartMs = Number.isSafeInteger(poolInfo.cycleStartMs)
         ? poolInfo.cycleStartMs
         : Math.floor((canonicalResetAt - 168 * HOUR_MS) / HOUR_MS) * HOUR_MS;
 
-      let totalUsd = 0;
+      let totalDisplayUsd = 0;
+      let totalWeightUsd = 0;
       let totalTokens = 0;
       let totalSteps = 0;
       const perMemberRaw = boardMembers.map((m) => {
         const sp = m.subscriptionUsage?.[poolKey] || null;
-        const usd = roundUsd(sp?.memberUsd || 0);
+        const weightUsd = roundUsd(sp?.memberUsd || 0);
+        const displayUsd = roundUsd(sp?.memberDisplayUsd ?? sp?.memberUsd ?? 0);
         const tokens = Math.max(0, Math.floor(Number(sp?.memberTokens) || 0));
         const steps = Math.max(0, Math.floor(Number(sp?.memberSteps) || 0));
-        totalUsd += usd;
+        totalDisplayUsd += displayUsd;
+        totalWeightUsd += weightUsd;
         totalTokens += tokens;
         totalSteps += steps;
-        return { m, sp, usd, tokens, steps };
+        return { m, sp, displayUsd, weightUsd, tokens, steps };
       });
-      totalUsd = roundUsd(totalUsd);
+      totalDisplayUsd = roundUsd(totalDisplayUsd);
+      totalWeightUsd = roundUsd(totalWeightUsd);
 
-      const basis = totalUsd > 0 ? 'usd' : totalTokens > 0 ? 'tokens' : 'steps';
-      const denom = basis === 'usd' ? totalUsd : basis === 'tokens' ? totalTokens : totalSteps;
+      const basis = totalWeightUsd > 0 ? 'weightUsd' : totalTokens > 0 ? 'tokens' : 'steps';
+      const denom =
+        basis === 'weightUsd' ? totalWeightUsd : basis === 'tokens' ? totalTokens : totalSteps;
       const remainingPct = roundPct(poolInfo.remainingPct);
       const consumedPct = roundPct(
         poolInfo.consumedPct != null ? poolInfo.consumedPct : Math.max(0, 100 - remainingPct),
@@ -316,10 +355,11 @@ export async function recordWeeklyPoolSnapshots(
         Math.max(0, Number(poolInfo.attributedConsumedPct ?? consumedPct) || 0),
       );
       const unattributedPct = roundPct(Math.max(0, Number(poolInfo.unattributedPct) || 0));
-      const obsAt = Number(poolInfo.observedAt) || now;
+      const pendingCoveragePct = roundPct(Math.max(0, Number(poolInfo.pendingCoveragePct) || 0));
+      const rawObsAt = Number(poolInfo.observedAt) || now;
 
-      const memberShares = perMemberRaw.map(({ m, sp, usd, tokens, steps }) => {
-        const val = basis === 'usd' ? usd : basis === 'tokens' ? tokens : steps;
+      const memberShares = perMemberRaw.map(({ m, sp, displayUsd, weightUsd, tokens, steps }) => {
+        const val = basis === 'weightUsd' ? weightUsd : basis === 'tokens' ? tokens : steps;
         const usageSharePct = denom > 0 ? roundPct((val / denom) * 100) : 0;
         const poolUsedPct =
           sp?.memberPoolPct != null
@@ -334,7 +374,8 @@ export async function recordWeeklyPoolSnapshots(
           isAutoQuota: Boolean(sp?.isAutoQuota ?? m.isAutoQuota),
           poolUsedPct,
           usageSharePct,
-          usd,
+          usd: displayUsd,
+          weightUsd,
           tokens,
           steps,
         };
@@ -347,7 +388,9 @@ export async function recordWeeklyPoolSnapshots(
         Number(match.consumed_pct) === consumedPct &&
         Number(match.attributed_consumed_pct) === attributedConsumedPct &&
         Number(match.unattributed_pct || 0) === unattributedPct &&
-        Number(match.total_usd || 0) === totalUsd &&
+        Number(match.pending_coverage_pct || 0) === pendingCoveragePct &&
+        Number(match.total_usd || 0) === totalDisplayUsd &&
+        Number(match.total_weight_usd ?? match.total_usd ?? 0) === totalWeightUsd &&
         Number(match.total_tokens || 0) === totalTokens &&
         Number(match.total_steps || 0) === totalSteps &&
         String(match.plan_tier || '') === planTier &&
@@ -356,17 +399,29 @@ export async function recordWeeklyPoolSnapshots(
         continue;
       }
 
-      // Skip overwriting a newer observation with a stale replay.
-      if (match && obsAt < Number(match.observed_at || 0)) {
+      // Allow monotonic pool drops or newly synced usage to advance even when the reconciled
+      // low-water quota winner carries a slightly older peer `windowObservedAt` (#51 / P2-2),
+      // while still rejecting genuine stale replays.
+      const prevObsAt = match ? Number(match.observed_at || 0) : 0;
+      const hasMonotonicProgress =
+        !match ||
+        remainingPct < Number(match.remaining_pct) - 1e-6 ||
+        pendingCoveragePct < Number(match.pending_coverage_pct || 0) - 1e-6 ||
+        attributedConsumedPct > Number(match.attributed_consumed_pct || 0) + 1e-6 ||
+        totalTokens > Number(match.total_tokens || 0) ||
+        totalSteps > Number(match.total_steps || 0);
+      if (match && rawObsAt < prevObsAt && !hasMonotonicProgress) {
         continue;
       }
+      const effectiveObsAt = match ? Math.max(rawObsAt, prevObsAt) : rawObsAt;
 
       stmts.push({
         sql: `INSERT INTO weekly_pool_snapshots (
                 pool, cycle_reset_at, cycle_start_ms, plan_tier, remaining_pct, consumed_pct,
-                attributed_consumed_pct, unattributed_pct, total_usd, total_tokens, total_steps,
+                attributed_consumed_pct, unattributed_pct, pending_coverage_pct,
+                total_usd, total_weight_usd, total_tokens, total_steps,
                 member_shares_json, observed_at, sealed_at, updated_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
               ON CONFLICT (pool, cycle_reset_at) DO UPDATE SET
                 cycle_start_ms = excluded.cycle_start_ms,
                 plan_tier = excluded.plan_tier,
@@ -374,7 +429,9 @@ export async function recordWeeklyPoolSnapshots(
                 consumed_pct = excluded.consumed_pct,
                 attributed_consumed_pct = excluded.attributed_consumed_pct,
                 unattributed_pct = excluded.unattributed_pct,
+                pending_coverage_pct = excluded.pending_coverage_pct,
                 total_usd = excluded.total_usd,
+                total_weight_usd = excluded.total_weight_usd,
                 total_tokens = excluded.total_tokens,
                 total_steps = excluded.total_steps,
                 member_shares_json = excluded.member_shares_json,
@@ -391,11 +448,13 @@ export async function recordWeeklyPoolSnapshots(
           consumedPct,
           attributedConsumedPct,
           unattributedPct,
-          totalUsd,
+          pendingCoveragePct,
+          totalDisplayUsd,
+          totalWeightUsd,
           totalTokens,
           totalSteps,
           memberSharesJson,
-          obsAt,
+          effectiveObsAt,
           now,
         ],
       });
@@ -409,11 +468,13 @@ export async function recordWeeklyPoolSnapshots(
         consumed_pct: consumedPct,
         attributed_consumed_pct: attributedConsumedPct,
         unattributed_pct: unattributedPct,
-        total_usd: totalUsd,
+        pending_coverage_pct: pendingCoveragePct,
+        total_usd: totalDisplayUsd,
+        total_weight_usd: totalWeightUsd,
         total_tokens: totalTokens,
         total_steps: totalSteps,
         member_shares_json: memberSharesJson,
-        observed_at: obsAt,
+        observed_at: effectiveObsAt,
         sealed_at: null,
         updated_at: now,
       };
@@ -443,7 +504,7 @@ export async function recordWeeklyPoolSnapshots(
 
 function aggregatePoolBucketsInWindow({
   buckets = [],
-  activeIdSet,
+  memberIdSet = null,
   poolKey = null,
   startMs,
   endMs,
@@ -451,8 +512,11 @@ function aggregatePoolBucketsInWindow({
   settings = {},
 }) {
   const byMember = new Map();
-  let totalUsd = 0;
+  const cycleDevicesByMember = new Map();
+  let totalDisplayUsd = 0;
+  let totalWeightUsd = 0;
   let totalTokens = 0;
+  let totalRawTokens = 0;
   let totalSteps = 0;
   const resetHourFloor =
     strictResetCapMs != null && Number.isFinite(strictResetCapMs)
@@ -460,11 +524,15 @@ function aggregatePoolBucketsInWindow({
       : null;
 
   for (const b of buckets || []) {
-    if (!b || !activeIdSet.has(b.member_id)) continue;
+    if (!b || !b.member_id) continue;
+    if (memberIdSet && !memberIdSet.has(b.member_id)) continue;
     const h = Number(b.bucket_hour_ms);
     if (!Number.isFinite(h) || h < startMs) continue;
     if (resetHourFloor != null) {
       if (h > resetHourFloor) continue;
+      // When resetAt sits mid-hour (e.g. 14:37), Week 2's cycleStartMs floors to 14:00; only keep
+      // the boundary hour in Week 1 if it was already synced before strictResetCapMs so post-reset
+      // activity in 14:37..14:59 belongs exclusively to Week 2.
       if (h === resetHourFloor) {
         if (strictResetCapMs === resetHourFloor) continue;
         const upd = Number(b.updated_at);
@@ -473,6 +541,14 @@ function aggregatePoolBucketsInWindow({
     } else if (h >= endMs) {
       continue;
     }
+    if (b.device_id && b.device_id !== ARCHIVED_DEVICE_ID) {
+      let dSet = cycleDevicesByMember.get(b.member_id);
+      if (!dSet) {
+        dSet = new Set();
+        cycleDevicesByMember.set(b.member_id, dSet);
+      }
+      dSet.add(b.device_id);
+    }
     if (poolKey !== null && classifyQuotaPoolForModel(normalizeModelName(b.model)) !== poolKey) {
       continue;
     }
@@ -480,32 +556,188 @@ function aggregatePoolBucketsInWindow({
       (Number(b.input_tokens) || 0) +
       (Number(b.output_tokens) || 0) +
       (Number(b.cache_read_tokens) || 0);
+    const thinkingTokens = Number(b.thinking_tokens) || 0;
+    const rawTokens = tokens + thinkingTokens;
     const steps = Number(b.steps) || 0;
-    const rawUsd = Number(computeBucketCostParts(b, settings).rawQuotaWeightUsd) || 0;
-    const usd = Number.isFinite(rawUsd) && rawUsd > 0 ? rawUsd : 0;
-    if (!usd && !tokens && !steps) continue;
-    const cur = byMember.get(b.member_id) || { usd: 0, tokens: 0, steps: 0 };
-    cur.usd += usd;
+    const costParts = computeBucketCostParts(b, settings);
+    const dispUsd = Number.isFinite(Number(costParts.usd)) && Number(costParts.usd) > 0 ? Number(costParts.usd) : 0;
+    const wUsd =
+      Number.isFinite(Number(costParts.rawQuotaWeightUsd)) && Number(costParts.rawQuotaWeightUsd) > 0
+        ? Number(costParts.rawQuotaWeightUsd)
+        : 0;
+    if (!wUsd && !dispUsd && !rawTokens && !steps) continue;
+    const cur = byMember.get(b.member_id) || { displayUsd: 0, weightUsd: 0, tokens: 0, rawTokens: 0, steps: 0 };
+    cur.displayUsd += dispUsd;
+    cur.weightUsd += wUsd;
     cur.tokens += tokens;
+    cur.rawTokens += rawTokens;
     cur.steps += steps;
     byMember.set(b.member_id, cur);
-    totalUsd += usd;
+    totalDisplayUsd += dispUsd;
+    totalWeightUsd += wUsd;
     totalTokens += tokens;
+    totalRawTokens += rawTokens;
     totalSteps += steps;
   }
 
   return {
     byMember,
-    totalUsd: roundUsd(totalUsd),
+    cycleDevicesByMember,
+    totalDisplayUsd: roundUsd(totalDisplayUsd),
+    totalWeightUsd: roundUsd(totalWeightUsd),
     totalTokens,
+    totalRawTokens,
     totalSteps,
   };
+}
+
+function areAllCycleParticipantsCoveredPastReset({
+  members = [],
+  memberMetaById = new Map(),
+  devices = [],
+  cycleDevicesByMember = new Map(),
+  usageByMember = new Map(),
+  storedById = new Map(),
+  poolKey,
+  cycleStartMs,
+  cycleResetAt,
+}) {
+  if (!Array.isArray(devices) || devices.length === 0) return false;
+  const participantIds = new Set([
+    ...members.map((m) => m.id),
+    ...storedById.keys(),
+    ...usageByMember.keys(),
+  ]);
+  const activeMemberById = new Map(members.map((m) => [m.id, m]));
+  const knownByMember = new Map(Array.from(participantIds, (id) => [id, new Map()]));
+  for (const d of devices) {
+    const known = knownByMember.get(d?.member_id);
+    if (!known || !d.device_id || d.device_id === ARCHIVED_DEVICE_ID) continue;
+    const throughAt = Number(d.through_at ?? d.usageThroughAt) || 0;
+    const rawSeen = d.last_seen_at ?? d.lastSeenAt;
+    const lastSeenAt = rawSeen != null && Number.isFinite(Number(rawSeen)) && Number(rawSeen) > 0 ? Number(rawSeen) : null;
+    const rawRetired = d.retired_at ?? d.retiredAt;
+    const retiredAt = rawRetired != null && Number.isFinite(Number(rawRetired)) && Number(rawRetired) > 0 ? Number(rawRetired) : null;
+    known.set(d.device_id, { throughAt, lastSeenAt, retiredAt });
+  }
+
+  let expected = 0;
+  let covered = 0;
+  for (const mid of participantIds) {
+    const activeRow = activeMemberById.get(mid) || null;
+    const meta = memberMetaById.get(mid) || null;
+    const stored = storedById.get(mid) || null;
+    const createdAt = Number(activeRow?.created_at ?? meta?.createdAt) || 0;
+    if (createdAt >= cycleResetAt && !usageByMember.has(mid) && !stored) {
+      continue;
+    }
+    const pinnedZero =
+      (activeRow ? memberPinnedQuotaPct(activeRow, poolKey) === 0 : false) ||
+      stored?.quotaPct === 0;
+    if (pinnedZero && !usageByMember.has(mid)) continue;
+    expected += 1;
+    const known = knownByMember.get(mid) || new Map();
+    const cycleUsed = cycleDevicesByMember.get(mid) || new Set();
+    const relevant = [];
+    for (const [devId, devMeta] of known.entries()) {
+      if (devMeta.retiredAt !== null) continue;
+      const activeInCycle =
+        devMeta.lastSeenAt === null ||
+        devMeta.lastSeenAt >= cycleStartMs ||
+        devMeta.throughAt >= cycleStartMs ||
+        cycleUsed.has(devId);
+      if (activeInCycle) relevant.push(devMeta.throughAt);
+    }
+    for (const devId of cycleUsed) {
+      if (!known.has(devId)) relevant.push(0);
+    }
+    if (relevant.length > 0 && relevant.every((at) => at >= cycleResetAt)) {
+      covered += 1;
+    }
+  }
+  return expected > 0 && covered === expected;
+}
+
+function computeSealedDropSnapshotsUnattributedPct({
+  dropSnapshots = [],
+  poolKey,
+  planTier,
+  consumedPct,
+  remainingPct,
+  cycleStartMs,
+  cycleEndTs,
+  empiricalRate,
+  hasEmpiricalRate = false,
+  addedWeightUsd = 0,
+}) {
+  if (!Array.isArray(dropSnapshots) || !dropSnapshots.length || !(consumedPct > 0)) return 0;
+  const isUltra = /\bultra\b/i.test(String(planTier || ''));
+  const intervals = [];
+  for (const dSnap of dropSnapshots) {
+    if (!dSnap || dSnap.pool !== poolKey) continue;
+    const isVerifiedUnattr = dSnap.mode === 'unattributed';
+    const isAcute = dSnap.mode === 'acute';
+    if (!isVerifiedUnattr && !isAcute) continue;
+    const detectedAt = Number(dSnap.detected_at) || 0;
+    const dropPct = Number(dSnap.drop_pct) || 0;
+    const remPct = Number(dSnap.remaining_pct);
+    if (!(dropPct > 0) || !Number.isFinite(remPct)) continue;
+    if (detectedAt < cycleStartMs || detectedAt > cycleEndTs + 60_000) continue;
+    if (remPct < remainingPct - 0.5) continue;
+
+    const snapReportedUsd = Math.max(0, Number(dSnap.reported_usd) || 0);
+    const effectiveWindowUsd = roundUsd(snapReportedUsd + Math.max(0, Number(addedWeightUsd) || 0));
+
+    if (isVerifiedUnattr) {
+      if (effectiveWindowUsd > 0) continue;
+      const lo = Math.max(remainingPct, remPct);
+      const hi = Math.min(100, remPct + dropPct);
+      if (hi > lo) intervals.push([lo, hi]);
+      continue;
+    }
+    if (effectiveWindowUsd <= 0) {
+      const lo = Math.max(remainingPct, remPct);
+      const hi = Math.min(100, remPct + dropPct);
+      if (hi > lo) intervals.push([lo, hi]);
+      continue;
+    }
+    if (!isUltra && !hasEmpiricalRate) continue;
+    const minExplainUsd = resolveMinUnattributedAcuteUsd(planTier, poolKey, dropPct);
+    if (effectiveWindowUsd >= minExplainUsd) continue;
+    if (hasEmpiricalRate && !isUltra && effectiveWindowUsd >= dropPct * empiricalRate * 0.25) continue;
+    const explainRate = Math.max(minExplainUsd / dropPct, empiricalRate * 0.6);
+    const explainableDrop = explainRate > 0 ? Math.min(dropPct, effectiveWindowUsd / explainRate) : 0;
+    const gapDrop = roundPct(Math.max(0, dropPct - explainableDrop));
+    if (gapDrop >= 1) {
+      const lo = Math.max(remainingPct, remPct);
+      const hi = Math.min(100, remPct + gapDrop);
+      if (hi > lo) intervals.push([lo, hi]);
+    }
+  }
+  if (!intervals.length) return 0;
+  intervals.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged = [];
+  let [curLo, curHi] = intervals[0];
+  for (let i = 1; i < intervals.length; i++) {
+    const [lo, hi] = intervals[i];
+    if (lo <= curHi + 1e-6) {
+      if (hi > curHi) curHi = hi;
+    } else {
+      merged.push([curLo, curHi]);
+      curLo = lo;
+      curHi = hi;
+    }
+  }
+  merged.push([curLo, curHi]);
+  const mergedSum = merged.reduce((sum, [lo, hi]) => sum + (hi - lo), 0);
+  return roundPct(Math.min(consumedPct, Math.max(0, mergedSum)));
 }
 
 function buildEmptyPoolHistory() {
   return {
     available: false,
     kind: null,
+    isRelativeOnly: false,
     cycleStartMs: null,
     cycleResetAt: null,
     sealedAt: null,
@@ -522,22 +754,25 @@ function buildEmptyPoolHistory() {
 
 /**
  * Build normalized `quotaHistory` payload for `GET /api/admin/overview` containing:
- * - `periods.previous`: most recent sealed pre-reset weekly snapshots per pool (reconciled with
- *   any late offline pre-reset bucket backfills), with Day-1 7-day bucket fallback if no sealed
+ * - `periods.previous`: most recent sealed pre-reset weekly snapshots per pool (reconciled safely
+ *   with late offline pre-reset bucket backfills while preserving `#30` `pending_coverage_pct`
+ *   isolation and `#50` display-USD separation), with Day-1 7-day bucket fallback if no sealed
  *   snapshot has rolled over yet.
  * - `periods.current`: live in-progress cycle per pool.
  * - `defaultPeriod`: `'previous'` | `'current'` | `null`.
- * - `recentCycles`: compact summary of recent sealed weekly pool snapshots.
+ * - `recentCycles` & `episodes`: archive of live + sealed weekly snapshots (plus at most 1 Day-1
+ *   7-day fallback episode when no sealed snapshots exist yet — zero 84-day D1 table scans).
  */
 export function buildAdminQuotaHistory({
   snapshotRows = [],
   allMembers = null,
   activeMembers = [],
+  devices = [],
   board = null,
   buckets = [],
-  historicalWeekRows = [],
-  historicalAnchorMs = null,
+  bucketsStartMs = null,
   poolChanges = [],
+  dropSnapshots = [],
   settings = {},
   now = Date.now(),
 } = {}) {
@@ -552,16 +787,36 @@ export function buildAdminQuotaHistory({
       color: m.color || '#64748b',
       active: m.active === undefined ? true : Boolean(m.active),
       role: m.role === 'manager' ? 'manager' : 'member',
+      createdAt: Number(m.created_at) || 0,
     });
   }
   const isExcludedZero = (m, scopeKey) =>
     memberPinnedQuotaPct(m, scopeKey === 'total' ? null : scopeKey) === 0;
 
-  const suggestForScope = (scopeKey, byMemberMap) =>
+  const isNewcomerAfterCycle = (m, cycleEndMs, byMemberMap, storedById = null) => {
+    if (!cycleEndMs || !Number.isFinite(cycleEndMs)) return false;
+    if (storedById && storedById.has(m.id)) return false;
+    const createdAt = Number(m?.created_at ?? memberMetaById.get(m?.id)?.createdAt) || 0;
+    if (!(createdAt >= cycleEndMs)) return false;
+    const hasPreExistingMember =
+      (storedById && storedById.size > 0) ||
+      Array.from(memberMetaById.values()).some(
+        (meta) => meta.id !== m.id && meta.createdAt > 0 && meta.createdAt < cycleEndMs,
+      );
+    if (!hasPreExistingMember) return false;
+    const entry = byMemberMap?.[m.id];
+    if (entry && (Number(entry.poolUsedPct) > 0 || Number(entry.tokens) > 0 || Number(entry.steps) > 0 || Number(entry.usd) > 0)) {
+      return false;
+    }
+    return true;
+  };
+
+  const suggestForScope = (scopeKey, byMemberMap, { cycleEndMs = null, storedById = null } = {}) =>
     computeInverseQuotaAllocation(
       members.map((m) => ({
         id: m.id,
         excludedZero: isExcludedZero(m, scopeKey),
+        neutral: isNewcomerAfterCycle(m, cycleEndMs, byMemberMap, storedById),
         usedPct: Number(byMemberMap?.[m.id]?.poolUsedPct ?? 0),
       })),
       5,
@@ -573,12 +828,14 @@ export function buildAdminQuotaHistory({
     for (const m of members) {
       seen.add(m.id);
       const entry = byMemberMap?.[m.id] || {};
+      if (entry.neutral) continue;
       const meta = memberMetaById.get(m.id) || {};
       out.push({
         id: m.id,
         name: meta.name || m.name || m.id,
         color: meta.color || m.color || '#64748b',
         active: true,
+        neutral: Boolean(entry.neutral),
         poolUsedPct: roundPct(Number(entry.poolUsedPct) || 0),
         usageSharePct: roundPct(Number(entry.usageSharePct) || 0),
         prevQuotaPct: entry.prevQuotaPct ?? null,
@@ -601,6 +858,7 @@ export function buildAdminQuotaHistory({
         name: meta?.name || ex.name || ex.id,
         color: meta?.color || '#94a3b8',
         active: Boolean(meta?.active),
+        neutral: false,
         poolUsedPct,
         usageSharePct: roundPct(Number(ex.usageSharePct) || 0),
         prevQuotaPct: ex.quotaPct ?? ex.prevQuotaPct ?? null,
@@ -620,91 +878,290 @@ export function buildAdminQuotaHistory({
   };
 
   const sealedRows = (snapshotRows || [])
-    .filter((r) => r && (r.sealed_at != null || Number(r.cycle_reset_at) <= now))
+    .filter(
+      (r) =>
+        r &&
+        (r.sealed_at != null ||
+          (Number(r.cycle_reset_at) <= now && !isSameCycleStillLive(r, board, now))),
+    )
     .sort((a, b) => Number(b.cycle_reset_at || 0) - Number(a.cycle_reset_at || 0));
 
   const buildPoolFromSealedRow = (snap, poolKey, { allowLateBackfill = false } = {}) => {
     if (!snap) return buildEmptyPoolHistory();
+    const winId = poolKey === 'gemini' ? 'gemini-weekly' : '3p-weekly';
     const storedShares = parseMemberSharesJson(snap.member_shares_json);
     const storedById = new Map(storedShares.map((s) => [s.id, s]));
     const cycleStartMs = Number(snap.cycle_start_ms) || 0;
     const cycleResetAt = Number(snap.cycle_reset_at) || 0;
-    const liveAgg =
-      allowLateBackfill && cycleStartMs > 0 && cycleResetAt > cycleStartMs
-        ? aggregatePoolBucketsInWindow({
-            buckets,
-            activeIdSet,
-            poolKey,
-            startMs: cycleStartMs,
-            endMs: cycleResetAt,
-            strictResetCapMs: cycleResetAt,
-            settings,
-          })
-        : { byMember: new Map(), totalUsd: 0, totalTokens: 0, totalSteps: 0 };
+    const planTier = String(snap.plan_tier || board?.masterSubscriptionQuota?.planTier || '');
 
-    const snapTotalUsd = roundUsd(snap.total_usd || 0);
+    // Guard against truncated bucket arrays (>15d old) and aggregate across ALL known members
+    // (including paused/deactivated members) so a deactivated member's Week 1 burn is never
+    // redistributed onto active members or double-counted.
+    const allKnownIds = new Set([...memberMetaById.keys(), ...storedById.keys()]);
+    const bucketsCoverFullCycle =
+      bucketsStartMs == null || !Number.isFinite(Number(bucketsStartMs)) || cycleStartMs >= Number(bucketsStartMs);
+    const canBackfill =
+      allowLateBackfill &&
+      bucketsCoverFullCycle &&
+      cycleStartMs > 0 &&
+      cycleResetAt > cycleStartMs;
+
+    const liveAgg = canBackfill
+      ? aggregatePoolBucketsInWindow({
+          buckets,
+          memberIdSet: allKnownIds.size > 0 ? allKnownIds : null,
+          poolKey,
+          startMs: cycleStartMs,
+          endMs: cycleResetAt,
+          strictResetCapMs: cycleResetAt,
+          settings,
+        })
+      : {
+          byMember: new Map(),
+          cycleDevicesByMember: new Map(),
+          totalDisplayUsd: 0,
+          totalWeightUsd: 0,
+          totalTokens: 0,
+          totalRawTokens: 0,
+          totalSteps: 0,
+        };
+
+    const snapTotalDisplayUsd = roundUsd(snap.total_usd || 0);
+    const snapTotalWeightUsd = roundUsd(snap.total_weight_usd ?? snap.total_usd ?? 0);
     const snapTotalTokens = Number(snap.total_tokens) || 0;
     const snapTotalSteps = Number(snap.total_steps) || 0;
-    const hasLateBackfill =
-      allowLateBackfill &&
-      (liveAgg.totalUsd > snapTotalUsd + 1e-4 ||
-        liveAgg.totalTokens > snapTotalTokens ||
-        liveAgg.totalSteps > snapTotalSteps);
+    // Detect late backfills strictly by monotonic token/step growth (never USD alone),
+    // so editing `quotaMultipliers` or `customPricing` never rewrites sealed snapshots (#50).
+    const hasTokenOrStepBackfill =
+      canBackfill &&
+      (liveAgg.totalTokens > snapTotalTokens ||
+        liveAgg.totalSteps > snapTotalSteps ||
+        (snapTotalTokens === 0 && snapTotalSteps === 0 && liveAgg.totalRawTokens > 0));
 
     const consumedPct = roundPct(Math.max(0, Number(snap.consumed_pct) || 0));
     const unattributedPct = roundPct(Math.max(0, Number(snap.unattributed_pct) || 0));
+    const pendingCoveragePct = roundPct(Math.max(0, Number(snap.pending_coverage_pct) || 0));
     const baseAttributed = roundPct(Math.max(0, Number(snap.attributed_consumed_pct) || 0));
-    const effectiveAttributedPct = hasLateBackfill
-      ? roundPct(Math.max(baseAttributed, Math.max(0, consumedPct - unattributedPct)))
-      : baseAttributed;
+    const heldBackPct = roundPct(Math.max(0, consumedPct - baseAttributed));
+
+    let effectiveAttributedPct = baseAttributed;
+    let reconciledById = null;
+    let reconciledTotalDisplayUsd = snapTotalDisplayUsd;
+    let reconciledTotalWeightUsd = snapTotalWeightUsd;
+    let hasReconciliationChange = hasTokenOrStepBackfill;
+
+    if (canBackfill && (hasTokenOrStepBackfill || (pendingCoveragePct > 0 && heldBackPct > 0))) {
+      reconciledById = new Map();
+      reconciledTotalDisplayUsd = 0;
+      reconciledTotalWeightUsd = 0;
+      let addedWeightUsd = 0;
+      const allReconcileIds = new Set([
+        ...members.map((m) => m.id),
+        ...liveAgg.byMember.keys(),
+        ...storedById.keys(),
+      ]);
+      for (const mid of allReconcileIds) {
+        const cur = liveAgg.byMember.get(mid) || { displayUsd: 0, weightUsd: 0, tokens: 0, steps: 0 };
+        const prevMeta = storedById.get(mid) || null;
+        const prevTokens = Math.max(0, Math.floor(Number(prevMeta?.tokens) || 0));
+        const prevSteps = Math.max(0, Math.floor(Number(prevMeta?.steps) || 0));
+        const prevDisp = roundUsd(Number(prevMeta?.usd) || 0);
+        const prevWeight = roundUsd(Number(prevMeta?.weightUsd ?? prevMeta?.usd) || 0);
+        const memberGrew = cur.tokens > prevTokens || cur.steps > prevSteps;
+        let effDisp = prevDisp;
+        let effWeight = prevWeight;
+        if (memberGrew) {
+          effDisp = Math.max(prevDisp, roundUsd(cur.displayUsd));
+          if (prevTokens > 0 && prevDisp > 0 && cur.displayUsd >= prevDisp) {
+            const avgCurMult = cur.displayUsd > 0 ? cur.weightUsd / cur.displayUsd : 1;
+            effWeight = roundUsd(prevWeight + Math.max(0, cur.displayUsd - prevDisp) * avgCurMult);
+          } else {
+            effWeight = Math.max(prevWeight, roundUsd(cur.weightUsd));
+          }
+          addedWeightUsd += Math.max(0, effWeight - prevWeight);
+        }
+        const effTokens = Math.max(prevTokens, cur.tokens);
+        const effSteps = Math.max(prevSteps, cur.steps);
+        reconciledById.set(mid, {
+          displayUsd: effDisp,
+          weightUsd: effWeight,
+          tokens: effTokens,
+          steps: effSteps,
+        });
+        reconciledTotalDisplayUsd += effDisp;
+        reconciledTotalWeightUsd += effWeight;
+      }
+      reconciledTotalDisplayUsd = roundUsd(reconciledTotalDisplayUsd);
+      reconciledTotalWeightUsd = roundUsd(reconciledTotalWeightUsd);
+
+      if (heldBackPct > 0) {
+        const poolChangeRow = (poolChanges || []).find((r) => r && r.pool === winId) || null;
+        const baselineRate = parseValidatedBaselineUsdPerPct(poolChangeRow, { planTier, members });
+        const refPct = Math.max(20, consumedPct);
+        const empiricalRate =
+          baseAttributed >= 5 && snapTotalWeightUsd > 0
+            ? snapTotalWeightUsd / baseAttributed
+            : baselineRate || resolveMinUnattributedCycleUsd(planTier, poolKey, refPct) / refPct;
+        const explainRate = Math.max(1e-6, empiricalRate * 0.6);
+
+        let unlockedFromPending =
+          pendingCoveragePct > 0 && addedWeightUsd > 0
+            ? Math.min(pendingCoveragePct, addedWeightUsd / explainRate)
+            : 0;
+        if (pendingCoveragePct > 0) {
+          const allCovered = areAllCycleParticipantsCoveredPastReset({
+            members,
+            memberMetaById,
+            devices,
+            cycleDevicesByMember: liveAgg.cycleDevicesByMember,
+            usageByMember: liveAgg.byMember,
+            storedById,
+            poolKey,
+            cycleStartMs,
+            cycleResetAt,
+          });
+          if (allCovered) {
+            const hasEmpiricalRate = baseAttributed >= 5 && snapTotalWeightUsd > 0;
+            const dropUnattrPct = computeSealedDropSnapshotsUnattributedPct({
+              dropSnapshots,
+              poolKey,
+              planTier,
+              consumedPct,
+              remainingPct: roundPct(Number(snap.remaining_pct) || 0),
+              cycleStartMs,
+              cycleEndTs: Math.max(Number(snap.observed_at) || 0, cycleResetAt),
+              empiricalRate,
+              hasEmpiricalRate,
+              addedWeightUsd,
+            });
+            const effectiveUnattrPct = Math.max(unattributedPct, dropUnattrPct);
+            const nonUnattrConsumed = Math.max(0, consumedPct - effectiveUnattrPct);
+            const minFullExplainUsd = resolveMinUnattributedCycleUsd(
+              planTier,
+              poolKey,
+              nonUnattrConsumed,
+            );
+            const isUltraTier = /\bultra\b/i.test(String(planTier || ''));
+            let reportingCount = 0;
+            let positiveShareCount = 0;
+            for (const [mid, rec] of reconciledById.entries()) {
+              if ((rec.weightUsd || 0) > 0 || (rec.tokens || 0) > 0 || (rec.steps || 0) > 0) {
+                reportingCount += 1;
+              }
+              if (storedById.get(mid)?.quotaPct !== 0) positiveShareCount += 1;
+            }
+            const singleReporterUltraMismatch =
+              isUltraTier &&
+              positiveShareCount >= 2 &&
+              reportingCount <= 1 &&
+              nonUnattrConsumed >= 20 &&
+              reconciledTotalWeightUsd < minFullExplainUsd;
+            if (!singleReporterUltraMismatch && reconciledTotalWeightUsd >= minFullExplainUsd) {
+              const maxPendingUnlockable = Math.max(
+                0,
+                Math.min(pendingCoveragePct, nonUnattrConsumed - baseAttributed),
+              );
+              unlockedFromPending = Math.max(unlockedFromPending, maxPendingUnlockable);
+            }
+          }
+        }
+        const excessAddedWeight = Math.max(0, addedWeightUsd - unlockedFromPending * empiricalRate);
+        const unlockedFromUnattr =
+          unattributedPct > 0 && excessAddedWeight > 0
+            ? Math.min(unattributedPct, excessAddedWeight / Math.max(1e-6, empiricalRate))
+            : 0;
+        const unlocked = Math.min(heldBackPct, unlockedFromPending + unlockedFromUnattr);
+        if (unlocked > 1e-6) {
+          effectiveAttributedPct = roundPct(Math.min(consumedPct, baseAttributed + unlocked));
+          hasReconciliationChange = true;
+        }
+      }
+    }
 
     const byMember = {};
-    if (hasLateBackfill) {
+    let extraForList = storedShares;
+    if (hasReconciliationChange && reconciledById) {
       const basis =
-        liveAgg.totalUsd > 0 ? 'usd' : liveAgg.totalTokens > 0 ? 'tokens' : 'steps';
+        reconciledTotalWeightUsd > 0
+          ? 'weightUsd'
+          : liveAgg.totalTokens > 0
+            ? 'tokens'
+            : 'steps';
       const denom =
-        basis === 'usd'
-          ? liveAgg.totalUsd
+        basis === 'weightUsd'
+          ? reconciledTotalWeightUsd
           : basis === 'tokens'
             ? liveAgg.totalTokens
             : liveAgg.totalSteps;
       for (const m of members) {
-        const cur = liveAgg.byMember.get(m.id) || { usd: 0, tokens: 0, steps: 0 };
+        const cur = reconciledById.get(m.id) || { displayUsd: 0, weightUsd: 0, tokens: 0, steps: 0 };
         const prevMeta = storedById.get(m.id) || null;
-        const val = basis === 'usd' ? cur.usd : basis === 'tokens' ? cur.tokens : cur.steps;
+        const val =
+          basis === 'weightUsd' ? cur.weightUsd : basis === 'tokens' ? cur.tokens : cur.steps;
         const weight = denom > 0 ? val / denom : 0;
-        byMember[m.id] = {
+        const entry = {
           poolUsedPct: roundPct(effectiveAttributedPct * weight),
           usageSharePct: roundPct(weight * 100),
-          usd: roundUsd(cur.usd),
+          usd: roundUsd(cur.displayUsd),
           tokens: cur.tokens,
           steps: cur.steps,
           prevQuotaPct: prevMeta?.quotaPct ?? null,
+          neutral: false,
         };
+        entry.neutral = isNewcomerAfterCycle(m, cycleResetAt, { [m.id]: entry }, storedById);
+        byMember[m.id] = entry;
+      }
+      extraForList = [];
+      const extraIds = new Set([...reconciledById.keys(), ...storedById.keys()]);
+      for (const mid of extraIds) {
+        if (activeIdSet.has(mid)) continue;
+        const cur = reconciledById.get(mid) || { displayUsd: 0, weightUsd: 0, tokens: 0, steps: 0 };
+        const prevMeta = storedById.get(mid) || null;
+        const val =
+          basis === 'weightUsd' ? cur.weightUsd : basis === 'tokens' ? cur.tokens : cur.steps;
+        const weight = denom > 0 ? val / denom : 0;
+        extraForList.push({
+          id: mid,
+          name: prevMeta?.name || memberMetaById.get(mid)?.name || mid,
+          quotaPct: prevMeta?.quotaPct ?? null,
+          poolUsedPct: roundPct(effectiveAttributedPct * weight),
+          usageSharePct: roundPct(weight * 100),
+          usd: roundUsd(cur.displayUsd),
+          tokens: cur.tokens,
+          steps: cur.steps,
+        });
       }
     } else {
       for (const m of members) {
         const prev = storedById.get(m.id) || null;
-        byMember[m.id] = {
+        const entry = {
           poolUsedPct: roundPct(Number(prev?.poolUsedPct) || 0),
           usageSharePct: roundPct(Number(prev?.usageSharePct) || 0),
           usd: roundUsd(Number(prev?.usd) || 0),
           tokens: Math.max(0, Math.floor(Number(prev?.tokens) || 0)),
           steps: Math.max(0, Math.floor(Number(prev?.steps) || 0)),
           prevQuotaPct: prev?.quotaPct ?? null,
+          neutral: false,
         };
+        entry.neutral = isNewcomerAfterCycle(m, cycleResetAt, { [m.id]: entry }, storedById);
+        byMember[m.id] = entry;
       }
     }
 
-    const finalTotalUsd = hasLateBackfill ? liveAgg.totalUsd : snapTotalUsd;
-    const finalTotalTokens = hasLateBackfill ? liveAgg.totalTokens : snapTotalTokens;
-    const finalTotalSteps = hasLateBackfill ? liveAgg.totalSteps : snapTotalSteps;
+    const finalTotalUsd = hasReconciliationChange ? reconciledTotalDisplayUsd : snapTotalDisplayUsd;
+    const finalTotalTokens = hasReconciliationChange
+      ? Math.max(snapTotalTokens, liveAgg.totalTokens)
+      : snapTotalTokens;
+    const finalTotalSteps = hasReconciliationChange
+      ? Math.max(snapTotalSteps, liveAgg.totalSteps)
+      : snapTotalSteps;
 
     return {
       available: true,
       kind: 'snapshot',
       isRelativeOnly: false,
-      planTier: String(snap.plan_tier || ''),
+      planTier,
       cycleStartMs,
       cycleResetAt,
       sealedAt: Number(snap.sealed_at) || cycleResetAt,
@@ -715,9 +1172,21 @@ export function buildAdminQuotaHistory({
       totalTokens: finalTotalTokens,
       totalSteps: finalTotalSteps,
       byMember,
-      members: buildOrderedMemberList(byMember, storedShares),
-      suggestedQuotas: suggestForScope(poolKey, byMember),
+      members: buildOrderedMemberList(byMember, extraForList),
+      suggestedQuotas: suggestForScope(poolKey, byMember, { cycleEndMs: cycleResetAt, storedById }),
     };
+  };
+
+  const resolveLiveEmpiricalRate = (poolKey) => {
+    const poolInfo = board?.summary?.subscriptionPools?.[poolKey] || null;
+    const attrPct = Number(poolInfo?.attributedConsumedPct);
+    if (!poolInfo?.available || !Number.isFinite(attrPct) || attrPct < 5) return null;
+    const boardMembers = Array.isArray(board?.members) ? board.members : [];
+    let sumWeightUsd = 0;
+    for (const bm of boardMembers) {
+      sumWeightUsd += Number(bm?.subscriptionUsage?.[poolKey]?.memberUsd) || 0;
+    }
+    return sumWeightUsd > 0 ? sumWeightUsd / attrPct : null;
   };
 
   const buildPreviousPool = (poolKey, winId) => {
@@ -728,104 +1197,157 @@ export function buildAdminQuotaHistory({
 
     // Day-1 fallback: no sealed weekly snapshot exists for this pool yet.
     const livePool = board?.summary?.subscriptionPools?.[poolKey] || null;
+    const planTier = String(board?.masterSubscriptionQuota?.planTier || '');
     const refEndMs =
       livePool?.available && Number.isSafeInteger(livePool.cycleStartMs)
         ? livePool.cycleStartMs
         : computeLocalWeekStartMs(now, settings.timezoneOffsetMin);
     const refStartMs = refEndMs - 7 * DAY_MS;
+    const allKnownIds = new Set(memberMetaById.keys());
     const fallbackAgg = aggregatePoolBucketsInWindow({
       buckets,
-      activeIdSet,
+      memberIdSet: allKnownIds.size > 0 ? allKnownIds : activeIdSet,
       poolKey,
       startMs: refStartMs,
       endMs: refEndMs,
       settings,
     });
     const basis =
-      fallbackAgg.totalUsd > 0 ? 'usd' : fallbackAgg.totalTokens > 0 ? 'tokens' : 'steps';
+      fallbackAgg.totalWeightUsd > 0
+        ? 'weightUsd'
+        : fallbackAgg.totalTokens > 0
+          ? 'tokens'
+          : 'steps';
     const denom =
-      basis === 'usd'
-        ? fallbackAgg.totalUsd
+      basis === 'weightUsd'
+        ? fallbackAgg.totalWeightUsd
         : basis === 'tokens'
           ? fallbackAgg.totalTokens
           : fallbackAgg.totalSteps;
     if (!(denom > 0)) return buildEmptyPoolHistory();
 
     const poolChangeRow = (poolChanges || []).find((r) => r && r.pool === winId) || null;
-    const baselineRate = parseBaselineUsdPerPct(poolChangeRow);
+    const baselineRate =
+      parseValidatedBaselineUsdPerPct(poolChangeRow, { planTier, members }) ||
+      resolveLiveEmpiricalRate(poolKey);
     const poolTotalCredits = Math.max(0, Number(settings.poolTotalCredits) || 0);
     const creditsPerUsd = Math.max(1, Number(settings.creditsPerUsd) || 100);
-    let estConsumedPct = 100;
-    if (baselineRate && fallbackAgg.totalUsd > 0) {
-      estConsumedPct = Math.min(100, roundPct(fallbackAgg.totalUsd / baselineRate));
-    } else if (poolTotalCredits > 0 && fallbackAgg.totalUsd > 0) {
+    let estConsumedPct = 0;
+    let hasMeasuredRate = false;
+    if (baselineRate && fallbackAgg.totalWeightUsd > 0) {
+      hasMeasuredRate = true;
+      estConsumedPct = Math.min(100, roundPct(fallbackAgg.totalWeightUsd / baselineRate));
+    } else if (poolTotalCredits > 0 && fallbackAgg.totalDisplayUsd > 0) {
+      hasMeasuredRate = true;
       estConsumedPct = Math.min(
         100,
-        roundPct(((fallbackAgg.totalUsd * creditsPerUsd) / poolTotalCredits) * 100),
+        roundPct(((fallbackAgg.totalDisplayUsd * creditsPerUsd) / poolTotalCredits) * 100),
       );
+    } else if (fallbackAgg.totalWeightUsd > 0) {
+      // Scale conservatively against the tier's weekly sanity floor so a $0.02 test prompt
+      // never fabricates a 100% pool wipeout or slams a light tester to the 5% floor.
+      const tierFullPoolUsd = Math.max(
+        1.5,
+        resolveMinUnattributedCycleUsd(planTier, poolKey, 100),
+      );
+      estConsumedPct = Math.min(100, roundPct((fallbackAgg.totalWeightUsd / tierFullPoolUsd) * 100));
+    } else if (fallbackAgg.totalTokens > 0) {
+      estConsumedPct = Math.min(100, roundPct((fallbackAgg.totalTokens / 1_000_000) * 100));
+    } else {
+      estConsumedPct = Math.min(100, roundPct((fallbackAgg.totalSteps / 100) * 100));
     }
 
     const byMember = {};
+    const extraForList = [];
     for (const m of members) {
-      const cur = fallbackAgg.byMember.get(m.id) || { usd: 0, tokens: 0, steps: 0 };
-      const val = basis === 'usd' ? cur.usd : basis === 'tokens' ? cur.tokens : cur.steps;
+      const cur = fallbackAgg.byMember.get(m.id) || { displayUsd: 0, weightUsd: 0, tokens: 0, steps: 0 };
+      const val =
+        basis === 'weightUsd' ? cur.weightUsd : basis === 'tokens' ? cur.tokens : cur.steps;
       const weight = denom > 0 ? val / denom : 0;
-      byMember[m.id] = {
+      const entry = {
         poolUsedPct: roundPct(estConsumedPct * weight),
         usageSharePct: roundPct(weight * 100),
-        usd: roundUsd(cur.usd),
+        usd: roundUsd(cur.displayUsd),
         tokens: cur.tokens,
         steps: cur.steps,
         prevQuotaPct: null,
+        neutral: false,
       };
+      entry.neutral = isNewcomerAfterCycle(m, refEndMs, { [m.id]: entry }, null);
+      byMember[m.id] = entry;
+    }
+    for (const [mid, cur] of fallbackAgg.byMember.entries()) {
+      if (activeIdSet.has(mid)) continue;
+      const val =
+        basis === 'weightUsd' ? cur.weightUsd : basis === 'tokens' ? cur.tokens : cur.steps;
+      const weight = denom > 0 ? val / denom : 0;
+      extraForList.push({
+        id: mid,
+        poolUsedPct: roundPct(estConsumedPct * weight),
+        usageSharePct: roundPct(weight * 100),
+        usd: roundUsd(cur.displayUsd),
+        tokens: cur.tokens,
+        steps: cur.steps,
+      });
     }
 
     return {
       available: true,
       kind: 'buckets_7d',
+      isRelativeOnly: !hasMeasuredRate,
       cycleStartMs: refStartMs,
       cycleResetAt: refEndMs,
       sealedAt: refEndMs,
-      remainingPct: roundPct(Math.max(0, 100 - estConsumedPct)),
+      remainingPct: hasMeasuredRate ? roundPct(Math.max(0, 100 - estConsumedPct)) : null,
       consumedPct: estConsumedPct,
       attributedConsumedPct: estConsumedPct,
-      totalUsd: fallbackAgg.totalUsd,
+      totalUsd: fallbackAgg.totalDisplayUsd,
       totalTokens: fallbackAgg.totalTokens,
       totalSteps: fallbackAgg.totalSteps,
       byMember,
-      suggestedQuotas: suggestForScope(poolKey, byMember),
+      members: buildOrderedMemberList(byMember, extraForList),
+      suggestedQuotas: suggestForScope(poolKey, byMember, { cycleEndMs: refEndMs }),
     };
   };
 
-  const combineTotalFromPools = (poolsObj, fallbackAgg = null) => {
-    const activePools = [poolsObj.gemini, poolsObj.thirdParty].filter(
-      (p) =>
-        p &&
-        p.available &&
-        (Number(p.consumedPct) > 0 ||
-          Number(p.totalUsd) > 0 ||
-          Number(p.totalTokens) > 0 ||
-          Number(p.totalSteps) > 0),
+  const combineTotalFromPools = (poolsObj, fallbackAgg = null, { cycleEndMs = null } = {}) => {
+    const availablePools = [poolsObj.gemini, poolsObj.thirdParty].filter(
+      (p) => p && p.available,
     );
-    const anyAvailable = [poolsObj.gemini, poolsObj.thirdParty].some((p) => p && p.available);
+    const measuredPools = availablePools.filter((p) => !p.isRelativeOnly);
+    const activePools = availablePools.filter(
+      (p) =>
+        Number(p.consumedPct) > 0 ||
+        Number(p.totalUsd) > 0 ||
+        Number(p.totalTokens) > 0 ||
+        Number(p.totalSteps) > 0,
+    );
+    const anyAvailable = availablePools.length > 0;
+    const isRelativeOnly = measuredPools.length === 0 && activePools.length > 0;
 
     if (activePools.length > 0) {
+      // Include all available pools (both measured snapshots and scaled buckets_7d rollups,
+      // plus 0%-used sibling subscription pools) so staggered-reset weeks never drop a pool
+      // and moving a second available pool from 0% to 0.1% never creates a 2x cliff.
+      const denomPools = availablePools;
       const byMember = {};
       let sumUsd = 0;
       for (const m of members) {
         const avgPoolUsed =
-          activePools.reduce(
+          denomPools.reduce(
             (s, p) => s + (Number(p.byMember?.[m.id]?.poolUsedPct) || 0),
             0,
-          ) / activePools.length;
+          ) / denomPools.length;
         const mUsd = roundUsd(
-          activePools.reduce((s, p) => s + (Number(p.byMember?.[m.id]?.usd) || 0), 0),
+          denomPools.reduce((s, p) => s + (Number(p.byMember?.[m.id]?.usd) || 0), 0),
         );
+        const allNeutral = denomPools.every((p) => Boolean(p.byMember?.[m.id]?.neutral));
         sumUsd += mUsd;
         byMember[m.id] = {
           poolUsedPct: roundPct(avgPoolUsed),
           usageSharePct: 0,
           usd: mUsd,
+          neutral: allNeutral,
         };
       }
       const totalPoolUsed = Object.values(byMember).reduce((s, x) => s + x.poolUsedPct, 0);
@@ -838,73 +1360,97 @@ export function buildAdminQuotaHistory({
               : 0;
       }
       const avgConsumed = roundPct(
-        activePools.reduce((s, p) => s + (Number(p.attributedConsumedPct ?? p.consumedPct) || 0), 0) /
-          activePools.length,
+        denomPools.reduce((s, p) => s + (Number(p.attributedConsumedPct ?? p.consumedPct) || 0), 0) /
+          denomPools.length,
       );
       return {
         available: true,
+        isRelativeOnly,
         consumedPct: avgConsumed,
         totalUsd: roundUsd(sumUsd),
         byMember,
-        suggestedQuotas: suggestForScope('total', byMember),
+        suggestedQuotas: computeInverseQuotaAllocation(
+          members.map((m) => ({
+            id: m.id,
+            excludedZero: isExcludedZero(m, 'total'),
+            neutral: Boolean(byMember[m.id]?.neutral),
+            usedPct: Number(byMember[m.id]?.poolUsedPct ?? 0),
+          })),
+          5,
+        ),
       };
     }
 
-    if (fallbackAgg && (fallbackAgg.totalUsd > 0 || fallbackAgg.totalTokens > 0 || fallbackAgg.totalSteps > 0)) {
+    if (fallbackAgg && (fallbackAgg.totalWeightUsd > 0 || fallbackAgg.totalTokens > 0 || fallbackAgg.totalSteps > 0)) {
       const basis =
-        fallbackAgg.totalUsd > 0 ? 'usd' : fallbackAgg.totalTokens > 0 ? 'tokens' : 'steps';
+        fallbackAgg.totalWeightUsd > 0
+          ? 'weightUsd'
+          : fallbackAgg.totalTokens > 0
+            ? 'tokens'
+            : 'steps';
       const denom =
-        basis === 'usd'
-          ? fallbackAgg.totalUsd
+        basis === 'weightUsd'
+          ? fallbackAgg.totalWeightUsd
           : basis === 'tokens'
             ? fallbackAgg.totalTokens
             : fallbackAgg.totalSteps;
       const poolTotalCredits = Math.max(0, Number(settings.poolTotalCredits) || 0);
       const creditsPerUsd = Math.max(1, Number(settings.creditsPerUsd) || 100);
-      const estConsumedPct =
-        poolTotalCredits > 0 && fallbackAgg.totalUsd > 0
-          ? Math.min(100, roundPct(((fallbackAgg.totalUsd * creditsPerUsd) / poolTotalCredits) * 100))
-          : 100;
+      const hasCreditsScale = poolTotalCredits > 0 && fallbackAgg.totalDisplayUsd > 0;
+      const estConsumedPct = hasCreditsScale
+        ? Math.min(100, roundPct(((fallbackAgg.totalDisplayUsd * creditsPerUsd) / poolTotalCredits) * 100))
+        : fallbackAgg.totalWeightUsd > 0
+          ? Math.min(100, roundPct((fallbackAgg.totalWeightUsd / 6.0) * 100))
+          : fallbackAgg.totalTokens > 0
+            ? Math.min(100, roundPct((fallbackAgg.totalTokens / 1_000_000) * 100))
+            : Math.min(100, roundPct((fallbackAgg.totalSteps / 100) * 100));
       const byMember = {};
       for (const m of members) {
-        const cur = fallbackAgg.byMember.get(m.id) || { usd: 0, tokens: 0, steps: 0 };
-        const val = basis === 'usd' ? cur.usd : basis === 'tokens' ? cur.tokens : cur.steps;
+        const cur = fallbackAgg.byMember.get(m.id) || { displayUsd: 0, weightUsd: 0, tokens: 0, steps: 0 };
+        const val =
+          basis === 'weightUsd' ? cur.weightUsd : basis === 'tokens' ? cur.tokens : cur.steps;
         const weight = denom > 0 ? val / denom : 0;
-        byMember[m.id] = {
+        const entry = {
           poolUsedPct: roundPct(estConsumedPct * weight),
           usageSharePct: roundPct(weight * 100),
-          usd: roundUsd(cur.usd),
+          usd: roundUsd(cur.displayUsd),
+          neutral: false,
         };
+        entry.neutral = isNewcomerAfterCycle(m, cycleEndMs, { [m.id]: entry }, null);
+        byMember[m.id] = entry;
       }
       return {
         available: true,
+        isRelativeOnly: !hasCreditsScale,
         consumedPct: estConsumedPct,
-        totalUsd: fallbackAgg.totalUsd,
+        totalUsd: fallbackAgg.totalDisplayUsd,
         byMember,
-        suggestedQuotas: suggestForScope('total', byMember),
+        suggestedQuotas: suggestForScope('total', byMember, { cycleEndMs }),
       };
     }
 
     if (anyAvailable) {
       const byMember = {};
       for (const m of members) {
-        byMember[m.id] = { poolUsedPct: 0, usageSharePct: 0, usd: 0 };
+        byMember[m.id] = { poolUsedPct: 0, usageSharePct: 0, usd: 0, neutral: false };
       }
       return {
         available: true,
+        isRelativeOnly: false,
         consumedPct: 0,
         totalUsd: 0,
         byMember,
-        suggestedQuotas: suggestForScope('total', byMember),
+        suggestedQuotas: suggestForScope('total', byMember, { cycleEndMs }),
       };
     }
 
     return {
       available: false,
+      isRelativeOnly: false,
       consumedPct: 0,
       totalUsd: 0,
       byMember: {},
-      suggestedQuotas: suggestForScope('total', {}),
+      suggestedQuotas: suggestForScope('total', {}, { cycleEndMs }),
     };
   };
 
@@ -913,73 +1459,93 @@ export function buildAdminQuotaHistory({
     thirdParty: buildPreviousPool('thirdParty', '3p-weekly'),
   };
   let prevFallbackAll = null;
+  const prevFallbackEndMs = computeLocalWeekStartMs(now, settings.timezoneOffsetMin);
   if (!prevPools.gemini.available && !prevPools.thirdParty.available) {
-    const refEndMs = computeLocalWeekStartMs(now, settings.timezoneOffsetMin);
     prevFallbackAll = aggregatePoolBucketsInWindow({
       buckets,
-      activeIdSet,
+      memberIdSet: activeIdSet,
       poolKey: null,
-      startMs: refEndMs - 7 * DAY_MS,
-      endMs: refEndMs,
+      startMs: prevFallbackEndMs - 7 * DAY_MS,
+      endMs: prevFallbackEndMs,
       settings,
     });
   }
-  const prevTotal = combineTotalFromPools(prevPools, prevFallbackAll);
-  const prevKind =
-    prevPools.gemini.kind === 'snapshot' || prevPools.thirdParty.kind === 'snapshot'
-      ? 'snapshot'
-      : prevTotal.available
-        ? 'buckets_7d'
-        : null;
   const prevStarts = [prevPools.gemini.cycleStartMs, prevPools.thirdParty.cycleStartMs].filter(
     (x) => Number.isFinite(x) && x > 0,
   );
   const prevEnds = [prevPools.gemini.cycleResetAt, prevPools.thirdParty.cycleResetAt].filter(
     (x) => Number.isFinite(x) && x > 0,
   );
+  const prevWindowEndMs = prevEnds.length ? Math.max(...prevEnds) : prevFallbackEndMs;
+  const prevTotal = combineTotalFromPools(prevPools, prevFallbackAll, { cycleEndMs: prevWindowEndMs });
+  const prevKind =
+    prevPools.gemini.kind === 'snapshot' || prevPools.thirdParty.kind === 'snapshot'
+      ? 'snapshot'
+      : prevTotal.available
+        ? 'buckets_7d'
+        : null;
   const previous = {
     available: Boolean(
       prevTotal.available || prevPools.gemini.available || prevPools.thirdParty.available,
     ),
     kind: prevKind,
-    windowStartMs: prevStarts.length ? Math.min(...prevStarts) : null,
-    windowEndMs: prevEnds.length ? Math.max(...prevEnds) : null,
+    windowStartMs: prevStarts.length ? Math.min(...prevStarts) : (prevTotal.available ? prevFallbackEndMs - 7 * DAY_MS : null),
+    windowEndMs: prevEnds.length ? Math.max(...prevEnds) : (prevTotal.available ? prevFallbackEndMs : null),
     pools: prevPools,
     total: prevTotal,
   };
 
   // Current in-progress cycle
-  const buildCurrentPool = (poolKey) => {
+  const hasPoolLiveActivity = (poolKey) => {
     const poolInfo = board?.summary?.subscriptionPools?.[poolKey] || null;
-    if (!poolInfo?.available) return buildEmptyPoolHistory();
+    if (!poolInfo?.available) return false;
+    if (roundPct(Math.max(0, Number(poolInfo.consumedPct) || 0)) > 0) return true;
     const boardMembers = Array.isArray(board?.members) ? board.members : [];
     const boardById = new Map(boardMembers.map((m) => [m.id, m]));
-    let totalUsd = 0;
+    for (const m of members) {
+      const sp = boardById.get(m.id)?.subscriptionUsage?.[poolKey] || null;
+      if ((Number(sp?.memberUsd) || 0) > 0 || (Number(sp?.memberTokens) || 0) > 0 || (Number(sp?.memberSteps) || 0) > 0) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const anyCurrentPoolActive = hasPoolLiveActivity('gemini') || hasPoolLiveActivity('thirdParty');
+
+  const buildCurrentPool = (poolKey) => {
+    const poolInfo = board?.summary?.subscriptionPools?.[poolKey] || null;
+    if (!poolInfo?.available || !anyCurrentPoolActive) return buildEmptyPoolHistory();
+    const boardMembers = Array.isArray(board?.members) ? board.members : [];
+    const boardById = new Map(boardMembers.map((m) => [m.id, m]));
+    let totalDisplayUsd = 0;
+    let totalWeightUsd = 0;
     let totalTokens = 0;
     let totalSteps = 0;
     for (const m of members) {
       const sp = boardById.get(m.id)?.subscriptionUsage?.[poolKey] || null;
-      totalUsd += Number(sp?.memberUsd) || 0;
+      totalWeightUsd += Number(sp?.memberUsd) || 0;
+      totalDisplayUsd += Number(sp?.memberDisplayUsd ?? sp?.memberUsd) || 0;
       totalTokens += Math.max(0, Math.floor(Number(sp?.memberTokens) || 0));
       totalSteps += Math.max(0, Math.floor(Number(sp?.memberSteps) || 0));
     }
-    totalUsd = roundUsd(totalUsd);
+    totalDisplayUsd = roundUsd(totalDisplayUsd);
+    totalWeightUsd = roundUsd(totalWeightUsd);
     const consumedPct = roundPct(Math.max(0, Number(poolInfo.consumedPct) || 0));
     const attributedConsumedPct = roundPct(
       Math.max(0, Number(poolInfo.attributedConsumedPct ?? consumedPct) || 0),
     );
-    const hasActivity = consumedPct > 0 || totalUsd > 0 || totalTokens > 0 || totalSteps > 0;
-    if (!hasActivity) return buildEmptyPoolHistory();
 
-    const basis = totalUsd > 0 ? 'usd' : totalTokens > 0 ? 'tokens' : 'steps';
-    const denom = basis === 'usd' ? totalUsd : basis === 'tokens' ? totalTokens : totalSteps;
+    const basis = totalWeightUsd > 0 ? 'weightUsd' : totalTokens > 0 ? 'tokens' : 'steps';
+    const denom =
+      basis === 'weightUsd' ? totalWeightUsd : basis === 'tokens' ? totalTokens : totalSteps;
     const byMember = {};
     for (const m of members) {
       const sp = boardById.get(m.id)?.subscriptionUsage?.[poolKey] || null;
-      const usd = roundUsd(sp?.memberUsd || 0);
+      const weightUsd = roundUsd(sp?.memberUsd || 0);
+      const displayUsd = roundUsd(sp?.memberDisplayUsd ?? sp?.memberUsd ?? 0);
       const tokens = Math.max(0, Math.floor(Number(sp?.memberTokens) || 0));
       const steps = Math.max(0, Math.floor(Number(sp?.memberSteps) || 0));
-      const val = basis === 'usd' ? usd : basis === 'tokens' ? tokens : steps;
+      const val = basis === 'weightUsd' ? weightUsd : basis === 'tokens' ? tokens : steps;
       const weight = denom > 0 ? val / denom : 0;
       byMember[m.id] = {
         poolUsedPct:
@@ -987,10 +1553,11 @@ export function buildAdminQuotaHistory({
             ? roundPct(sp.memberPoolPct)
             : roundPct(attributedConsumedPct * weight),
         usageSharePct: roundPct(weight * 100),
-        usd,
+        usd: displayUsd,
         tokens,
         steps,
         prevQuotaPct: sp?.quotaPct ?? null,
+        neutral: false,
       };
     }
 
@@ -1004,7 +1571,7 @@ export function buildAdminQuotaHistory({
       remainingPct: roundPct(Number(poolInfo.remainingPct) || 0),
       consumedPct,
       attributedConsumedPct,
-      totalUsd,
+      totalUsd: totalDisplayUsd,
       totalTokens,
       totalSteps,
       byMember,
@@ -1022,7 +1589,7 @@ export function buildAdminQuotaHistory({
     const curWeekStart = computeLocalWeekStartMs(now, settings.timezoneOffsetMin);
     curFallbackAll = aggregatePoolBucketsInWindow({
       buckets,
-      activeIdSet,
+      memberIdSet: activeIdSet,
       poolKey: null,
       startMs: curWeekStart,
       endMs: now + HOUR_MS,
@@ -1040,7 +1607,12 @@ export function buildAdminQuotaHistory({
     available: Boolean(
       curTotal.available || curPools.gemini.available || curPools.thirdParty.available,
     ),
-    kind: curPools.gemini.available || curPools.thirdParty.available ? 'current' : curTotal.available ? 'buckets_7d' : null,
+    kind:
+      curPools.gemini.available || curPools.thirdParty.available
+        ? 'current'
+        : curTotal.available
+          ? 'buckets_7d'
+          : null,
     windowStartMs: curStarts.length ? Math.min(...curStarts) : null,
     windowEndMs: curEnds.length ? Math.max(...curEnds) : null,
     pools: curPools,
@@ -1059,7 +1631,7 @@ export function buildAdminQuotaHistory({
     totalUsd: roundUsd(Number(r.total_usd) || 0),
   }));
 
-  // Build multi-week episodes archive (newest first) for the Settings -> "历史用量快照" viewer.
+  // Build multi-week episodes archive (newest first) for Settings -> "历史用量快照".
   const episodes = [];
   if (current.available) {
     episodes.push({
@@ -1105,184 +1677,39 @@ export function buildAdminQuotaHistory({
         })
       : buildEmptyPoolHistory();
     const epPools = { gemini: gPool, thirdParty: cPool };
-    const epTotal = combineTotalFromPools(epPools, null);
     const starts = [gPool.cycleStartMs, cPool.cycleStartMs].filter((x) => Number.isFinite(x) && x > 0);
     const ends = [gPool.cycleResetAt, cPool.cycleResetAt].filter((x) => Number.isFinite(x) && x > 0);
+    const epEndMs = ends.length ? Math.max(...ends) : ep.anchorResetAt;
+    const epTotal = combineTotalFromPools(epPools, null, { cycleEndMs: epEndMs });
     return {
       id: `snap:${ep.anchorResetAt}`,
       isCurrent: false,
       kind: 'snapshot',
       windowStartMs: starts.length ? Math.min(...starts) : null,
-      windowEndMs: ends.length ? Math.max(...ends) : ep.anchorResetAt,
+      windowEndMs: epEndMs,
       planTier: gPool.planTier || cPool.planTier || '',
       pools: epPools,
       total: epTotal,
     };
   });
 
-  // Synthesize historical 7-day weekly episodes from aggregated usage_buckets for weeks predating snapshots.
-  const bucketEpisodes = [];
-  if (
-    Array.isArray(historicalWeekRows) &&
-    historicalWeekRows.length > 0 &&
-    Number.isFinite(Number(historicalAnchorMs))
-  ) {
-    const anchorMs = Number(historicalAnchorMs);
-    const rowsByWeek = new Map();
-    for (const row of historicalWeekRows) {
-      const wk = Number(row?.weeks_ago);
-      if (!Number.isInteger(wk) || wk < 0 || wk >= 12) continue;
-      let list = rowsByWeek.get(wk);
-      if (!list) {
-        list = [];
-        rowsByWeek.set(wk, list);
-      }
-      list.push(row);
+  if (sealedEpisodes.length > 0) {
+    for (const ep of sealedEpisodes.slice(0, 25)) {
+      episodes.push(ep);
     }
-
-    const poolTotalCredits = Math.max(0, Number(settings.poolTotalCredits) || 0);
-    const creditsPerUsd = Math.max(1, Number(settings.creditsPerUsd) || 100);
-    const baselineByPool = {
-      gemini: parseBaselineUsdPerPct((poolChanges || []).find((r) => r && r.pool === 'gemini-weekly')),
-      thirdParty: parseBaselineUsdPerPct((poolChanges || []).find((r) => r && r.pool === '3p-weekly')),
-    };
-
-    const overlapsSealed = (wStart, wEnd) =>
-      sealedEpisodes.some((ep) => {
-        const s = Number(ep.windowStartMs) || 0;
-        const e = Number(ep.windowEndMs) || 0;
-        if (!(e > s)) return false;
-        const overlap = Math.min(wEnd, e) - Math.max(wStart, s);
-        return overlap >= 24 * HOUR_MS;
-      });
-
-    for (const [wk, wkRows] of Array.from(rowsByWeek.entries()).sort((a, b) => a[0] - b[0])) {
-      const wEnd = anchorMs - wk * 7 * DAY_MS;
-      const wStart = wEnd - 7 * DAY_MS;
-      if (overlapsSealed(wStart, wEnd)) continue;
-
-      const buildBucketWeekPool = (poolKey) => {
-        const perMem = new Map();
-        let totalUsd = 0;
-        let totalTokens = 0;
-        let totalSteps = 0;
-        for (const r of wkRows) {
-          if (!r || !r.member_id) continue;
-          if (poolKey !== null && classifyQuotaPoolForModel(normalizeModelName(r.model)) !== poolKey) {
-            continue;
-          }
-          const tokens =
-            (Number(r.input_tokens) || 0) +
-            (Number(r.output_tokens) || 0) +
-            (Number(r.cache_read_tokens) || 0);
-          const steps = Number(r.steps) || 0;
-          const rawUsd = Number(computeBucketCostParts(r, settings).rawQuotaWeightUsd) || 0;
-          const usd = Number.isFinite(rawUsd) && rawUsd > 0 ? rawUsd : 0;
-          if (!usd && !tokens && !steps) continue;
-          const cur = perMem.get(r.member_id) || { usd: 0, tokens: 0, steps: 0 };
-          cur.usd += usd;
-          cur.tokens += tokens;
-          cur.steps += steps;
-          perMem.set(r.member_id, cur);
-          totalUsd += usd;
-          totalTokens += tokens;
-          totalSteps += steps;
-        }
-        totalUsd = roundUsd(totalUsd);
-        const basis = totalUsd > 0 ? 'usd' : totalTokens > 0 ? 'tokens' : 'steps';
-        const denom = basis === 'usd' ? totalUsd : basis === 'tokens' ? totalTokens : totalSteps;
-        if (!(denom > 0)) return buildEmptyPoolHistory();
-
-        const bRate = poolKey ? baselineByPool[poolKey] : null;
-        let estConsumedPct = null;
-        if (bRate && totalUsd > 0) {
-          estConsumedPct = Math.min(100, roundPct(totalUsd / bRate));
-        } else if (poolTotalCredits > 0 && totalUsd > 0) {
-          estConsumedPct = Math.min(100, roundPct(((totalUsd * creditsPerUsd) / poolTotalCredits) * 100));
-        }
-        const isRelativeOnly = estConsumedPct == null;
-        const scalePct = isRelativeOnly ? 100 : estConsumedPct;
-
-        const byMember = {};
-        const extraStored = [];
-        for (const m of members) {
-          const cur = perMem.get(m.id) || { usd: 0, tokens: 0, steps: 0 };
-          const val = basis === 'usd' ? cur.usd : basis === 'tokens' ? cur.tokens : cur.steps;
-          const weight = denom > 0 ? val / denom : 0;
-          byMember[m.id] = {
-            poolUsedPct: roundPct(scalePct * weight),
-            usageSharePct: roundPct(weight * 100),
-            usd: roundUsd(cur.usd),
-            tokens: cur.tokens,
-            steps: cur.steps,
-            prevQuotaPct: null,
-          };
-        }
-        for (const [mid, cur] of perMem.entries()) {
-          if (activeIdSet.has(mid)) continue;
-          const val = basis === 'usd' ? cur.usd : basis === 'tokens' ? cur.tokens : cur.steps;
-          const weight = denom > 0 ? val / denom : 0;
-          extraStored.push({
-            id: mid,
-            poolUsedPct: roundPct(scalePct * weight),
-            usageSharePct: roundPct(weight * 100),
-            usd: roundUsd(cur.usd),
-            tokens: cur.tokens,
-            steps: cur.steps,
-          });
-        }
-
-        return {
-          available: true,
-          kind: 'buckets_7d',
-          isRelativeOnly,
-          cycleStartMs: wStart,
-          cycleResetAt: wEnd,
-          sealedAt: wEnd,
-          remainingPct: isRelativeOnly ? null : roundPct(Math.max(0, 100 - estConsumedPct)),
-          consumedPct: isRelativeOnly ? 0 : estConsumedPct,
-          attributedConsumedPct: isRelativeOnly ? 0 : estConsumedPct,
-          totalUsd,
-          totalTokens,
-          totalSteps,
-          byMember,
-          members: buildOrderedMemberList(byMember, extraStored),
-          suggestedQuotas: suggestForScope(poolKey || 'total', byMember),
-        };
-      };
-
-      const gPool = buildBucketWeekPool('gemini');
-      const cPool = buildBucketWeekPool('thirdParty');
-      const allFallback = !gPool.available && !cPool.available ? buildBucketWeekPool(null) : null;
-      if (!gPool.available && !cPool.available && !allFallback?.available) continue;
-      const epPools = { gemini: gPool, thirdParty: cPool };
-      const epTotal = allFallback?.available
-        ? {
-            available: true,
-            consumedPct: allFallback.consumedPct,
-            totalUsd: allFallback.totalUsd,
-            byMember: allFallback.byMember,
-            suggestedQuotas: allFallback.suggestedQuotas,
-          }
-        : combineTotalFromPools(epPools, null);
-      bucketEpisodes.push({
-        id: `bk:${wEnd}`,
-        isCurrent: false,
-        kind: 'buckets_7d',
-        windowStartMs: wStart,
-        windowEndMs: wEnd,
-        planTier: '',
-        pools: epPools,
-        total: epTotal,
-      });
-    }
-  }
-
-  const pastEpisodes = [...sealedEpisodes, ...bucketEpisodes].sort(
-    (a, b) => Number(b.windowEndMs || 0) - Number(a.windowEndMs || 0),
-  );
-  for (const ep of pastEpisodes.slice(0, 25)) {
-    episodes.push(ep);
+  } else if (previous.available && previous.kind === 'buckets_7d') {
+    // Day-1 upgrade convenience: surface the single prior 7-day rollup already computed in memory
+    // from the loaded 15d bucket window without scanning multi-month historical D1 tables.
+    episodes.push({
+      id: `bk:${previous.windowEndMs || now}`,
+      isCurrent: false,
+      kind: 'buckets_7d',
+      windowStartMs: previous.windowStartMs,
+      windowEndMs: previous.windowEndMs,
+      planTier: '',
+      pools: prevPools,
+      total: prevTotal,
+    });
   }
 
   return {

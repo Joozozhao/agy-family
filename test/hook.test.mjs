@@ -2561,3 +2561,122 @@ test('#53: statusline fast-path runs chained command in parallel, resolves direc
   assert.equal(partialSkip.unchangedSkipped, true, 'partial-window tick must still short-circuit for dual-pool users');
   assert.equal(partialSkip.quota?.buckets?.['3p-weekly']?.remainingFraction, 0.88);
 });
+
+test('offline null-until auto-quota / auto-cap locks expire after 24h unreachable while manual admin locks stay fail-closed', async () => {
+  const { hashEmailSha256 } = await import('../packages/core/src/index.mjs');
+  const home = mkdtempSync(join(tmpdir(), 'agf-hook-'));
+  try {
+    const emailHash = hashEmailSha256('lkj@example.com');
+    const cfgDir = join(home, '.config', 'agy-family');
+    mkdirSync(cfgDir, { recursive: true });
+    const cfg = {
+      url: 'https://family.example.com',
+      token: 'tok-lkj',
+      memberId: 'mem_lkj',
+      expectedEmailHash: emailHash,
+    };
+    writeFileSync(join(cfgDir, 'client.json'), JSON.stringify(cfg), 'utf8');
+
+    const t0 = Date.UTC(2026, 11, 17, 2, 12, 58);
+    const offlineFetch = async () => {
+      throw new Error('connect ETIMEDOUT workers.dev');
+    };
+
+    // 1. Null-until auto-quota lock < 24h old while offline stays enforced
+    writeFileSync(
+      join(cfgDir, 'lock-state.json'),
+      JSON.stringify({
+        url: cfg.url,
+        memberId: cfg.memberId,
+        checkedAt: t0,
+        syncedAt: t0,
+        serverSyncedAt: t0,
+        lock: { locked: true, source: 'auto-quota', mode: 'auto', until: null },
+      }),
+      'utf8',
+    );
+    const within24h = await handlePreInvocation(
+      { invocationNum: 0, lastUserInput: 'hello', modelName: 'gemini-4-hydrogen', userEmail: 'lkj@example.com' },
+      { home, now: t0 + 12 * 3_600_000, fetchFn: offlineFetch },
+    );
+    assert.equal(within24h.terminationBehavior, 'terminate', 'fresh (<24h) offline auto-quota lock must still block');
+
+    // 2. Null-until auto-quota / auto-cap lock > 24h old while offline expires locally instead of bricking forever
+    const after7d = await handlePreInvocation(
+      { invocationNum: 0, lastUserInput: 'hello', modelName: 'gemini-4-hydrogen', userEmail: 'lkj@example.com' },
+      { home, now: t0 + 7 * 86_400_000, fetchFn: offlineFetch },
+    );
+    assert.deepEqual(after7d, {}, '7-day-stale offline null-until auto-quota lock must fail open after 24h');
+
+    // 2b. HTTP 404 (res.unsupported) on Turn 1 (past 30s error backoff) must NOT refresh checkedAt and re-lock Turn 2!
+    let calls404 = 0;
+    const fetch404 = async () => {
+      calls404++;
+      return new Response('Not Found', { status: 404 });
+    };
+    const turn1On404 = await handlePreInvocation(
+      { invocationNum: 0, lastUserInput: 'hello', modelName: 'gemini-4-hydrogen', userEmail: 'lkj@example.com' },
+      { home, now: t0 + 7 * 86_400_000 + 35_000, fetchFn: fetch404 },
+    );
+    assert.deepEqual(turn1On404, {});
+    assert.equal(calls404, 1, 'Turn 1 past 30s error backoff must hit fetch404');
+    const turn2On404 = await handlePreInvocation(
+      { invocationNum: 0, lastUserInput: 'hello again', modelName: 'gemini-4-hydrogen', userEmail: 'lkj@example.com' },
+      { home, now: t0 + 7 * 86_400_000 + 40_000, fetchFn: fetch404 },
+    );
+    assert.deepEqual(turn2On404, {}, 'HTTP 404 unsupported backoff must not refresh checkedAt and re-brick Turn 2');
+    assert.equal(calls404, 1, 'Turn 2 within 10m unsupported backoff must not re-fetch');
+    // Reset unsupportedAt before testing immediate reconnect re-lock below
+    writeFileSync(
+      join(cfgDir, 'lock-state.json'),
+      JSON.stringify({
+        url: cfg.url,
+        memberId: cfg.memberId,
+        checkedAt: t0,
+        syncedAt: t0,
+        serverSyncedAt: t0,
+        lock: { locked: true, source: 'auto-quota', mode: 'auto', until: null },
+      }),
+      'utf8',
+    );
+
+    // 3. When network recovers and server still reports locked: true, PreInvocation immediately re-locks!
+    const reconnectedLocked = await handlePreInvocation(
+      { invocationNum: 0, lastUserInput: 'hello', modelName: 'gemini-4-hydrogen', userEmail: 'lkj@example.com' },
+      {
+        home,
+        now: t0 + 7 * 86_400_000 + 70_000,
+        fetchFn: async () =>
+          Response.json({
+            ok: true,
+            checkedAt: t0 + 7 * 86_400_000 + 70_000,
+            memberId: cfg.memberId,
+            role: 'member',
+            lock: { locked: true, source: 'auto-cap', mode: 'auto', until: null },
+          }),
+      },
+    );
+    assert.equal(reconnectedLocked.terminationBehavior, 'terminate', 'live server auto-cap lock must immediately re-engage on reconnect');
+
+    // 4. Explicit admin manual lock (`source: 'manual'`, `until: null`) NEVER expires offline even after 7 days!
+    writeFileSync(
+      join(cfgDir, 'lock-state.json'),
+      JSON.stringify({
+        url: cfg.url,
+        memberId: cfg.memberId,
+        checkedAt: t0,
+        syncedAt: t0,
+        serverSyncedAt: t0,
+        lock: { locked: true, source: 'manual', mode: 'locked', reason: '管理员暂停', until: null },
+      }),
+      'utf8',
+    );
+    const manualAfter7d = await handlePreInvocation(
+      { invocationNum: 0, lastUserInput: 'hello', modelName: 'gemini-4-hydrogen', userEmail: 'lkj@example.com' },
+      { home, now: t0 + 7 * 86_400_000, fetchFn: offlineFetch },
+    );
+    assert.equal(manualAfter7d.terminationBehavior, 'terminate', 'manual admin lock must remain fail-closed indefinitely while offline');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});

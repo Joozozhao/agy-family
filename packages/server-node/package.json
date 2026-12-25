@@ -1,6 +1,6 @@
 {
   "name": "@agy-family/server-node",
-  "version": "0.7.24",
+  "version": "0.7.25",
   "type": "module",
   "description": "Zero-dependency Node.js (>=22.13) + built-in SQLite self-hosted server for Docker and local hosts.",
   "main": "src/server.mjs",

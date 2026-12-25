@@ -336,8 +336,6 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     });
     const historyBucketsStartMs = now - 15 * 86_400_000;
     const overviewBucketsStartMs = Number(overviewRaw.bucketsRange?.startMs) || now;
-    const histAnchorMs = computeWeeklyHistoryAnchorMs({ board: overviewBoard, settings, now });
-    const histLookbackStartMs = histAnchorMs - 12 * 7 * 86_400_000;
     const overviewBatchStmts = [
       { sql: 'SELECT id, balance, note, recorded_at FROM credit_snapshots ORDER BY recorded_at DESC LIMIT 20', optional: true },
       { sql: 'SELECT alert_key, kind, summary, sent_at FROM alert_log ORDER BY sent_at DESC LIMIT 20', optional: true },
@@ -351,23 +349,6 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       },
       {
         sql: 'SELECT * FROM weekly_pool_snapshots ORDER BY cycle_reset_at DESC LIMIT 52',
-        optional: true,
-      },
-      {
-        sql: `SELECT
-                CAST((? - bucket_hour_ms - 1) / 604800000 AS INTEGER) AS weeks_ago,
-                member_id,
-                model,
-                SUM(input_tokens) AS input_tokens,
-                SUM(output_tokens) AS output_tokens,
-                SUM(cache_read_tokens) AS cache_read_tokens,
-                SUM(thinking_tokens) AS thinking_tokens,
-                SUM(steps) AS steps,
-                SUM(est_usd) AS est_usd
-              FROM usage_buckets
-              WHERE bucket_hour_ms >= ? AND bucket_hour_ms < ?
-              GROUP BY weeks_ago, member_id, model`,
-        params: [histAnchorMs, histLookbackStartMs, histAnchorMs],
         optional: true,
       },
     ];
@@ -385,25 +366,29 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       integrityEvents,
       activeVersionBlockedRows,
       weeklySnapshotRows,
-      historicalWeekRows,
       olderHistoryBuckets,
     ] = await runBatchRead(db, overviewBatchStmts);
     const weeklySnapRes = await recordWeeklyPoolSnapshots(db, overviewBoard, {
       now,
       preloadedRows: weeklySnapshotRows,
     });
-    const historyBuckets = needOlderHistoryBuckets && Array.isArray(olderHistoryBuckets) && olderHistoryBuckets.length > 0
+    const hasOlderLoaded = needOlderHistoryBuckets && Array.isArray(olderHistoryBuckets);
+    const historyBuckets = hasOlderLoaded && olderHistoryBuckets.length > 0
       ? [...olderHistoryBuckets, ...(overviewRaw.buckets || [])]
       : (overviewRaw.buckets || []);
+    const effectiveBucketsStartMs = hasOlderLoaded
+      ? Math.min(historyBucketsStartMs, overviewBucketsStartMs)
+      : overviewBucketsStartMs;
     const quotaHistory = buildAdminQuotaHistory({
       snapshotRows: weeklySnapRes.rows,
       allMembers: membersRows,
       activeMembers: activeMemberRows,
+      devices: deviceRows,
       board: overviewBoard,
       buckets: historyBuckets,
-      historicalWeekRows,
-      historicalAnchorMs: histAnchorMs,
+      bucketsStartMs: effectiveBucketsStartMs,
       poolChanges: overviewRaw.poolChanges || [],
+      dropSnapshots: overviewRaw.dropSnapshots || [],
       settings,
       now,
     });

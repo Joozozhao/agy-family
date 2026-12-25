@@ -376,7 +376,16 @@ export async function maybeRecordSoloQuotaSamples({
     if (!Number.isFinite(nextPct)) continue;
     const nextResetAt = p.next?.weeklyResetAt ? Number(p.next.weeklyResetAt) : null;
     const nextObs = Number(nextMasterQuota.windowObservedAt?.[p.winKey] || nextMasterQuota.observedAt || nextMasterQuota.updatedAt || now);
-    const cycleStartMs = Math.floor(((nextResetAt || nextObs) - 7 * DAY_MS) / HOUR_MS) * HOUR_MS;
+    const isFullResetless = !nextResetAt && nextPct >= 100;
+    const obsTs = nextObs > 0 ? Math.min(nextObs, now) : 0;
+    const rawExpiredReset = Number(nextMasterQuota.windowExpiredResetAt?.[p.winKey]) || 0;
+    const expiredResetAt = rawExpiredReset > 0 && rawExpiredReset <= now ? rawExpiredReset : 0;
+    const idleSinceMs = isFullResetless ? Math.max(expiredResetAt, obsTs) : 0;
+    const rollingStartMs = Math.floor((now - 7 * DAY_MS) / HOUR_MS) * HOUR_MS;
+    const idleFloorMs = idleSinceMs > 0 ? Math.floor(idleSinceMs / HOUR_MS) * HOUR_MS : rollingStartMs;
+    const cycleStartMs = isFullResetless
+      ? Math.max(rollingStartMs, idleFloorMs)
+      : Math.floor(((nextResetAt || nextObs) - 7 * DAY_MS) / HOUR_MS) * HOUR_MS;
 
     const canReusePreloaded =
       Array.isArray(preloadedBuckets) &&
@@ -386,12 +395,21 @@ export async function maybeRecordSoloQuotaSamples({
     const cycleRows = canReusePreloaded
       ? preloadedBuckets.filter((r) => r.bucket_hour_ms >= cycleStartMs && r.bucket_hour_ms <= now + HOUR_MS)
       : (await db.all(
-          'SELECT member_id, model, input_tokens, output_tokens, cache_read_tokens, steps, est_usd FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?',
+          'SELECT member_id, bucket_hour_ms, model, input_tokens, output_tokens, cache_read_tokens, steps, est_usd, updated_at FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?',
           [cycleStartMs, now + HOUR_MS],
         )) || [];
     const curTotals = {};
     for (const r of cycleRows) {
       if (!activeIdSet.has(r.member_id)) continue;
+      if (
+        isFullResetless &&
+        r.bucket_hour_ms === idleFloorMs &&
+        r.updated_at != null &&
+        Number.isFinite(Number(r.updated_at))
+      ) {
+        const rUpd = Number(r.updated_at);
+        if ((expiredResetAt > 0 && rUpd <= expiredResetAt) || (obsTs > expiredResetAt && rUpd < obsTs)) continue;
+      }
       if (classifyQuotaPoolForModel(normalizeModelName(r.model)) !== p.key) continue;
       const usd = computeBucketQuotaWeightUsdServer(r, settings);
       const tok =
@@ -405,6 +423,7 @@ export async function maybeRecordSoloQuotaSamples({
       curTotals[r.member_id].steps += st;
     }
 
+    const baselineObs = isFullResetless ? Math.max(nextObs, expiredResetAt) : nextObs;
     const queueBaselineSave = () => {
       baselineWriteStmts.push({
         sql: `INSERT INTO quota_solo_baselines (pool, remaining_pct, reset_at, observed_at, member_totals_json, updated_at)
@@ -415,7 +434,7 @@ export async function maybeRecordSoloQuotaSamples({
            observed_at = excluded.observed_at,
            member_totals_json = excluded.member_totals_json,
            updated_at = excluded.updated_at`,
-        params: [p.key, nextPct, nextResetAt, nextObs, JSON.stringify(curTotals), now],
+        params: [p.key, nextPct, nextResetAt, baselineObs, JSON.stringify(curTotals), now],
       });
     };
 
@@ -431,7 +450,7 @@ export async function maybeRecordSoloQuotaSamples({
     const sameCycle =
       (baseReset && nextResetAt && Math.abs(baseReset - nextResetAt) <= 15 * 60_000) ||
       (basePct >= 99.5 && !baseReset && nextResetAt && nextResetAt > now) ||
-      (!baseReset && !nextResetAt && nextObs >= baseObs && nextObs - baseObs < 7 * DAY_MS);
+      (!baseReset && !nextResetAt && baselineObs >= baseObs && baselineObs - baseObs < 7 * DAY_MS);
 
     if (!sameCycle || nextPct > basePct + 0.5) {
       queueBaselineSave();

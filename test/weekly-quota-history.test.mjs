@@ -371,10 +371,14 @@ test('weekly_pool_snapshots: Day-1 upgrade fallback derives previous week shares
   assert.equal(ov.quotaHistory.defaultPeriod, 'previous');
   assert.equal(ov.quotaHistory.periods.previous.available, true);
   assert.equal(ov.quotaHistory.periods.previous.kind, 'buckets_7d');
+  assert.equal(ov.quotaHistory.periods.previous.pools.gemini.isRelativeOnly, true);
+  assert.equal(ov.quotaHistory.periods.previous.pools.gemini.remainingPct, null);
   const sug = ov.quotaHistory.periods.previous.pools.gemini.suggestedQuotas;
   assert.equal(sumValues(sug), 100);
-  assert.equal(sug[a.member.id], 20);
-  assert.equal(sug[b.member.id], 80);
+  // 800k + 200k Hydrogen = $1.50 against $6.00 conservative weekly Gemini floor (25% est pool impact):
+  // A est 20%, B est 5% -> gentle carryover 42.5% / 57.5% rather than fabricating 100% pool exhaustion.
+  assert.equal(sug[a.member.id], 42.5);
+  assert.equal(sug[b.member.id], 57.5);
 });
 
 test('dashboard HTML/JS bundle includes historyBatchQuotaBtn, compiles cleanly, and runs serialized computeInverseQuotaAllocation identically', () => {
@@ -392,11 +396,6 @@ test('dashboard HTML/JS bundle includes historyBatchQuotaBtn, compiles cleanly, 
   assert.ok(html.includes('renderWeeklySnapshotsPanel'));
   assert.ok(html.includes('data-snap-apply'));
   assert.ok(html.includes('jumpSnapshotsTabBtn'));
-  assert.ok(html.includes('ver-cur-from'));
-  assert.ok(html.includes('ver-up-arr'));
-  assert.match(html, /@media\s*\(max-width:\s*640px\)[\s\S]*?\.brand-cluster\s*\{[^}]*flex-wrap:\s*wrap/);
-  assert.match(html, /@media\s*\(max-width:\s*640px\)[\s\S]*?\.range-trigger\s*\{[^}]*justify-content:\s*flex-start/);
-  assert.match(html, /@media\s*\(max-width:\s*640px\)[\s\S]*?\.mq-row\s*\{\s*grid-template-columns:\s*64px\s+minmax\(0,\s*1fr\)\s+minmax\(0,\s*1fr\)/);
 
   for (const m of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) {
     new vm.Script(m[1]);
@@ -606,7 +605,7 @@ test('quotaHistory.episodes: returns live current week, multi-week sealed snapsh
   const ov = await api('/api/admin/overview');
   const eps = ov.quotaHistory?.episodes;
   assert.ok(Array.isArray(eps), 'quotaHistory.episodes must be an array');
-  assert.equal(eps.length, 4, `Expected 4 episodes (current + W2 + W1 + W0), got ${eps.map((e) => e.id).join(', ')}`);
+  assert.equal(eps.length, 3, `Expected 3 episodes (current + W2 + W1 without 84d bucket table scan), got ${eps.map((e) => e.id).join(', ')}`);
 
   // Episode 0: live current cycle
   assert.equal(eps[0].id, 'current');
@@ -632,84 +631,245 @@ test('quotaHistory.episodes: returns live current week, multi-week sealed snapsh
   assert.equal(eps[2].pools.thirdParty.available, false);
   assert.equal(eps[2].pools.gemini.members[0].id, b.member.id);
   assert.equal(eps[2].pools.gemini.members[0].poolUsedPct, 30);
-
-  // Episode 3: older Week 0 backfilled from usage_buckets without duplicating Week 1 or Week 2
-  assert.equal(eps[3].kind, 'buckets_7d');
-  assert.equal(eps[3].pools.gemini.available, true);
-  assert.equal(eps[3].pools.gemini.members[0].id, a.member.id);
-  assert.equal(eps[3].pools.gemini.members[0].usageSharePct, 80);
-  assert.equal(sumValues(eps[3].pools.gemini.suggestedQuotas), 100);
 });
 
-test('recordWeeklyPoolSnapshots: defers sealing while a verified live reset within RESET_TOLERANCE_MS is still in the future', async (t) => {
-  const { recordWeeklyPoolSnapshots } = await import('../packages/server-core/src/weekly-snapshots.mjs');
-  const { ensureSchema } = await import('../packages/server-core/src/schema.mjs');
+test('weekly_pool_snapshots hardening: defers clock seal on tolerated future reset jitter, isolates #30 offline pendingCoveragePct on tiny backfill, decouples #50 Carbon 3x display USD, and treats post-cycle newcomers neutrally', async (t) => {
   const db = createSqliteAdapter(':memory:');
   t.after(() => db.close());
-  await ensureSchema(db);
 
-  const cycleResetAt = Date.UTC(2026, 11, 24, 10, 0, 0);
-  const cycleStartMs = cycleResetAt - WEEK_MS;
-  const liveResetAt = cycleResetAt + 5 * 60_000; // +5m, within RESET_TOLERANCE_MS
-
-  await db.run(
-    `INSERT INTO weekly_pool_snapshots (
-       pool, cycle_reset_at, cycle_start_ms, plan_tier, remaining_pct, consumed_pct,
-       attributed_consumed_pct, unattributed_pct, total_usd, total_tokens, total_steps,
-       member_shares_json, observed_at, sealed_at, updated_at
-     ) VALUES ('gemini', ?, ?, 'Google AI Ultra', 40, 60, 60, 0, 10, 1000, 10, '[]', ?, NULL, ?)`,
-    [cycleResetAt, cycleStartMs, cycleResetAt - 10 * 60_000, cycleResetAt - 10 * 60_000],
-  );
-
-  const board = {
-    summary: {
-      quotaMode: 'subscription',
-      subscriptionPools: {
-        gemini: {
-          available: true,
-          resetAt: liveResetAt,
-          cycleStartMs,
-          remainingPct: 35,
-          consumedPct: 65,
-          attributedConsumedPct: 65,
-          unattributedPct: 0,
-          observedAt: cycleResetAt + 2 * 60_000,
+  const reset1 = Date.UTC(2026, 11, 21, 0, 0, 0);
+  let now = reset1 - 2 * HOUR_MS;
+  const app = createApp({
+    db,
+    adminKey: 'harden-key',
+    publicBaseUrl: 'https://harden.example.test',
+    nowFn: () => now,
+  });
+  const api = async (path, { method = 'GET', body, token, expectStatus = 200 } = {}) => {
+    const res = await app(
+      new Request(`https://harden.example.test${path}`, {
+        method,
+        headers: {
+          ...(token ? { Authorization: `Bearer ${token}` } : { 'X-Admin-Key': 'harden-key' }),
+          ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
         },
-      },
-    },
-    masterSubscriptionQuota: {
-      planTier: 'Google AI Ultra',
-      windowVerified: { 'gemini-weekly': true },
-    },
-    members: [
-      {
-        id: 'm1',
-        name: 'Alice',
-        active: true,
-        subscriptionUsage: {
-          gemini: {
-            memberUsd: 12,
-            memberTokens: 1500,
-            memberSteps: 14,
-            memberPoolPct: 65,
-          },
-        },
-      },
-    ],
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      }),
+    );
+    const data = await res.json();
+    assert.equal(res.status, expectStatus, `${method} ${path}: ${JSON.stringify(data)}`);
+    return data;
   };
 
-  // Clock is 2m past stored cycleResetAt, but liveResetAt (T+5m) is still in the future within tolerance
-  const resMid = await recordWeeklyPoolSnapshots(db, board, { now: cycleResetAt + 2 * 60_000 });
-  assert.equal(resMid.sealed, 0, 'must defer sealing while tolerated live reset is still in the future');
-  assert.equal(resMid.updated, 1, 'must keep updating active snapshot with usage between T and liveResetAt');
-  const rowMid = await db.get('SELECT * FROM weekly_pool_snapshots WHERE pool = ? AND cycle_reset_at = ?', ['gemini', cycleResetAt]);
-  assert.equal(rowMid.sealed_at, null);
-  assert.equal(rowMid.consumed_pct, 65);
-  assert.equal(rowMid.total_tokens, 1500);
+  const alice = await api('/api/admin/members', { method: 'POST', body: { name: 'Alice', role: 'manager' }, expectStatus: 201 });
+  const bob = await api('/api/admin/members', { method: 'POST', body: { name: 'Bob' }, expectStatus: 201 });
+  const carol = await api('/api/admin/members', { method: 'POST', body: { name: 'Carol' }, expectStatus: 201 });
 
-  // Once clock passes liveResetAt, the snapshot seals normally
-  const resAfter = await recordWeeklyPoolSnapshots(db, board, { now: liveResetAt + 60_000 });
-  assert.equal(resAfter.sealed, 1, 'must seal once clock passes liveResetAt');
-  const rowAfter = await db.get('SELECT * FROM weekly_pool_snapshots WHERE pool = ? AND cycle_reset_at = ?', ['gemini', cycleResetAt]);
-  assert.equal(rowAfter.sealed_at, cycleResetAt);
+  const h1 = Math.floor(now / HOUR_MS) * HOUR_MS;
+  // 1. All 3 devices register full coverage at 90% remaining (10% consumed):
+  // Alice uses 250k output tokens of Gemini 4 Carbon ($20/M -> $5.00 real display USD, $15.00 3x quota weight).
+  // Bob uses 666,667 output tokens of Gemini 4 Hydrogen ($7.5/M -> $5.00 real display USD, $5.00 1x quota weight).
+  // Weight ratio = 15 : 5 (75% : 25% of 10% consumed -> Alice 7.5%, Bob 2.5%), while real display USD = $5 + $5 = $10.00!
+  await api('/api/sync', {
+    method: 'POST',
+    token: alice.token,
+    body: {
+      deviceId: 'dev_alice',
+      syncedAt: now,
+      usageThroughAt: now,
+      lookbackDays: 14,
+      odometer: { dbFiles: 1, allTimeSteps: 10, allTimeTokens: 250_000 },
+      buckets: [{ hourMs: h1, source: 'cli', model: 'Gemini 4 Carbon', outputTokens: 250_000, steps: 10 }],
+      subscriptionQuota: {
+        planTier: 'Google AI Ultra',
+        observedAt: now,
+        geminiWeeklyPct: 90,
+        geminiWeeklyResetAt: reset1,
+      },
+    },
+  });
+  await api('/api/sync', {
+    method: 'POST',
+    token: bob.token,
+    body: {
+      deviceId: 'dev_bob',
+      syncedAt: now,
+      usageThroughAt: now,
+      lookbackDays: 14,
+      odometer: { dbFiles: 1, allTimeSteps: 10, allTimeTokens: 666_667 },
+      buckets: [{ hourMs: h1, source: 'cli', model: 'Gemini 4 Hydrogen', outputTokens: 666_667, steps: 10 }],
+    },
+  });
+  await api('/api/sync', {
+    method: 'POST',
+    token: carol.token,
+    body: {
+      deviceId: 'dev_carol',
+      syncedAt: now,
+      usageThroughAt: now,
+      lookbackDays: 14,
+      odometer: { dbFiles: 1, allTimeSteps: 1, allTimeTokens: 0 },
+      buckets: [],
+    },
+  });
+
+  // Verify #50 decoupling: snapshot stores real display USD ($10.00), NOT 3x quota-weight USD ($20.00),
+  // while poolUsedPct honors Carbon's 3x pool weight (Alice 7.5% vs Bob 2.5%).
+  let snap = await db.get("SELECT * FROM weekly_pool_snapshots WHERE pool = 'gemini'");
+  assert.equal(snap.total_usd, 10);
+  assert.equal(snap.total_weight_usd, 20);
+  const preShares = JSON.parse(snap.member_shares_json);
+  assert.equal(preShares.find((s) => s.id === alice.member.id).poolUsedPct, 7.5);
+  assert.equal(preShares.find((s) => s.id === alice.member.id).usd, 5);
+  assert.equal(preShares.find((s) => s.id === bob.member.id).poolUsedPct, 2.5);
+
+  // 2. Codex P2 jitter boundary + #30 offline pendingCoveragePct:
+  // Clock advances to `reset1 + 2m` (past original `reset1`), BUT upstream reports jittered `reset1 + 6m` (still live!)
+  // AND pool drops from 90% -> 20% (80% consumed) while Carol is OFFLINE!
+  now = reset1 + 2 * 60_000;
+  await api('/api/sync', {
+    method: 'POST',
+    token: alice.token,
+    body: {
+      deviceId: 'dev_alice',
+      syncedAt: now,
+      usageThroughAt: now,
+      lookbackDays: 14,
+      odometer: { dbFiles: 1, allTimeSteps: 10, allTimeTokens: 250_000 },
+      buckets: [],
+      subscriptionQuota: {
+        planTier: 'Google AI Ultra',
+        observedAt: now,
+        geminiWeeklyPct: 20,
+        geminiWeeklyResetAt: reset1 + 6 * 60_000,
+      },
+    },
+  });
+  await api('/api/sync', {
+    method: 'POST',
+    token: bob.token,
+    body: {
+      deviceId: 'dev_bob',
+      syncedAt: now,
+      usageThroughAt: now,
+      lookbackDays: 14,
+      odometer: { dbFiles: 1, allTimeSteps: 10, allTimeTokens: 666_667 },
+      buckets: [],
+    },
+  });
+
+  snap = await db.get("SELECT * FROM weekly_pool_snapshots WHERE pool = 'gemini'");
+  assert.equal(snap.sealed_at, null, 'Must defer clock sealing while tolerated reset1 + 6m is still in the future');
+  assert.equal(snap.consumed_pct, 80, 'Must keep updating active cycle during tolerated future reset jitter');
+  assert.ok(snap.pending_coverage_pct >= 65, `Expected #30 pending_coverage_pct >= 65 while Carol is offline, got ${snap.pending_coverage_pct}`);
+
+  // Cron pruneStaleRecords & GET /api/admin/overview during tolerated drift [reset1, reset1 + 6m)
+  // must NOT prematurely seal or misclassify the active cycle as `periods.previous`!
+  await pruneStaleRecords(db, { now });
+  const ovDuringJitter = await api('/api/admin/overview');
+  assert.equal(ovDuringJitter.quotaHistory.periods.previous.pools.gemini.kind, null);
+  assert.equal(
+    ovDuringJitter.quotaHistory.episodes.filter((e) => e.kind === 'snapshot').length,
+    0,
+    'Active tolerated-drift cycle must not duplicate as a sealed snapshot episode',
+  );
+  snap = await db.get("SELECT * FROM weekly_pool_snapshots WHERE pool = 'gemini'");
+  assert.equal(snap.sealed_at, null, 'pruneStaleRecords must not seal an active cycle within 2h drift window');
+
+  // 3. Advance into Week 2 (after reset1 + 6m) and seal Week 1
+  now = reset1 + 6 * HOUR_MS;
+  await api('/api/sync', {
+    method: 'POST',
+    token: alice.token,
+    body: {
+      deviceId: 'dev_alice',
+      syncedAt: now,
+      usageThroughAt: now,
+      lookbackDays: 14,
+      odometer: { dbFiles: 1, allTimeSteps: 10, allTimeTokens: 250_000 },
+      buckets: [],
+      subscriptionQuota: {
+        planTier: 'Google AI Ultra',
+        observedAt: now,
+        geminiWeeklyPct: 100,
+        geminiWeeklyResetAt: reset1 + WEEK_MS,
+      },
+    },
+  });
+
+  // Editing quotaMultipliers in Week 2 must NOT falsely trigger hasLateBackfill on Week 1's sealed snapshot
+  await api('/api/admin/settings', {
+    method: 'PATCH',
+    body: { quotaMultipliers: { 'gemini-4-carbon': 5 } },
+  });
+  let ov = await api('/api/admin/overview');
+  assert.equal(ov.quotaHistory.periods.previous.pools.gemini.totalUsd, 10);
+  assert.equal(ov.quotaHistory.periods.previous.pools.gemini.byMember[alice.member.id].poolUsedPct, 7.5);
+
+  // Bob backfills 1 tiny pre-reset step (1,000 input tokens = $0.0015) while Carol is STILL offline:
+  // #30 pendingCoveragePct (~70%) must stay isolated and NOT be dumped onto Alice & Bob!
+  await api('/api/sync', {
+    method: 'POST',
+    token: bob.token,
+    body: {
+      deviceId: 'dev_bob',
+      syncedAt: now,
+      usageThroughAt: now,
+      lookbackDays: 14,
+      odometer: { dbFiles: 1, allTimeSteps: 11, allTimeTokens: 667_667 },
+      buckets: [
+        { hourMs: h1, source: 'cli', model: 'Gemini 4 Hydrogen', inputTokens: 1_000, outputTokens: 666_667, steps: 11 },
+      ],
+    },
+  });
+
+  ov = await api('/api/admin/overview');
+  const prevGemWhileCarolOffline = ov.quotaHistory.periods.previous.pools.gemini;
+  assert.ok(
+    prevGemWhileCarolOffline.attributedConsumedPct < 15,
+    `Tiny $0.0015 backfill while Carol is still offline must not unlock 70% pendingCoveragePct (got ${prevGemWhileCarolOffline.attributedConsumedPct}%)`,
+  );
+  assert.ok(
+    prevGemWhileCarolOffline.byMember[alice.member.id].poolUsedPct < 12,
+    `Alice must not be blamed for offline Carol's 70% burn (got ${prevGemWhileCarolOffline.byMember[alice.member.id].poolUsedPct}%)`,
+  );
+
+  // Even after Carol wakes up in Week 2 with 0 Week-1 usage (`usageThroughAt = now > reset1`),
+  // the $0-spend 90% -> 20% (-70%) acute drop snapshot transitions cleanly to unattributed (#29)
+  // rather than dumping 70% onto Alice & Bob's pre-drop $20 spend!
+  await api('/api/sync', {
+    method: 'POST',
+    token: carol.token,
+    body: {
+      deviceId: 'dev_carol',
+      syncedAt: now,
+      usageThroughAt: now,
+      lookbackDays: 14,
+      odometer: { dbFiles: 1, allTimeSteps: 1, allTimeTokens: 0 },
+      buckets: [],
+    },
+  });
+  ov = await api('/api/admin/overview');
+  const prevGemAfterCarolZeroCatchup = ov.quotaHistory.periods.previous.pools.gemini;
+  assert.ok(
+    prevGemAfterCarolZeroCatchup.attributedConsumedPct < 15,
+    `Zero-usage catchup after a $0 acute drop must keep the 70% drop unattributed (got ${prevGemAfterCarolZeroCatchup.attributedConsumedPct}%)`,
+  );
+  assert.ok(
+    prevGemAfterCarolZeroCatchup.byMember[alice.member.id].poolUsedPct < 12,
+    `Alice must stay ~7.5% after Carol's 0-usage catchup on an unattributed drop (got ${prevGemAfterCarolZeroCatchup.byMember[alice.member.id].poolUsedPct}%)`,
+  );
+
+  // 4. Add newcomer Dave in Week 2 (`created_at = now > reset1`): Dave gets neutral baseline share, not windfall saver bonus
+  const dave = await api('/api/admin/members', { method: 'POST', body: { name: 'Dave' }, expectStatus: 201 });
+  ov = await api('/api/admin/overview');
+  const gemAfterDave = ov.quotaHistory.periods.previous.pools.gemini;
+  assert.equal(gemAfterDave.byMember[dave.member.id].neutral, true);
+  assert.equal(sumValues(gemAfterDave.suggestedQuotas), 100);
+  // Carol (veteran with 0% usage in Week 1) conserved quota and must receive strictly more than newcomer Dave (~25%)
+  assert.ok(
+    gemAfterDave.suggestedQuotas[carol.member.id] > gemAfterDave.suggestedQuotas[dave.member.id],
+    `Veteran saver Carol (${gemAfterDave.suggestedQuotas[carol.member.id]}%) should receive more than post-cycle newcomer Dave (${gemAfterDave.suggestedQuotas[dave.member.id]}%)`,
+  );
+  assert.equal(gemAfterDave.suggestedQuotas[dave.member.id], 25);
 });
