@@ -163,6 +163,490 @@ export function computeInverseQuotaAllocation(entries = [], minFloorPct = 5) {
   return out;
 }
 
+/**
+ * Self-contained pure monthly true-share aggregator across weekly quota episodes
+ * (also serialized via `.toString()` into the browser UI for instant client-side recalculation).
+ *
+ * Formula (`mode === 'ratio'`, default `geminiWeight = 6` so `1% Gemini = 6 × 1% Claude`,
+ * corresponding to ~85.7% : 14.3% full-pool capacity/scarcity equivalence on Ultra 20x):
+ *   Score_i = K * sum_w(GeminiPoolUsedPct_{i,w}) + sum_w(ClaudePoolUsedPct_{i,w})
+ *   Share_i = Score_i / sum_j(Score_j)   (rounded to exact 100.0% via Largest-Remainder)
+ *
+ * In `mode === 'weight_usd'`, `Score_i = sum_w(weightUsd_{i,w})` (quota-multiplier-weighted USD,
+ * falling back cleanly to display USD -> pool ratio -> tokens -> steps when needed).
+ *
+ * Weekly episodes are attributed to calendar months (`YYYY-MM` in `timezoneOffsetMin`) by their
+ * 7-day cycle midpoint `(startMs + endMs) / 2`, so every cycle belongs deterministically to the
+ * month containing the majority (>= 84h) of its window and never shifts months on reset/sealing.
+ */
+export function computeMonthlyPoolShares(episodes = [], opts = {}) {
+  const HALF_WEEK_MS = 3.5 * 86_400_000;
+  const r1 = (n) => Math.round((Number(n) || 0) * 10) / 10;
+  const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+
+  const cleanMode = opts && opts.mode === 'weight_usd' ? 'weight_usd' : 'ratio';
+  const rawK = Number(opts?.geminiWeight);
+  const k =
+    Number.isFinite(rawK) && rawK > 0
+      ? Math.min(100, Math.max(0.1, Math.round(rawK * 100) / 100))
+      : 6;
+  const tzMin = Number.isFinite(Number(opts?.timezoneOffsetMin))
+    ? Number(opts.timezoneOffsetMin)
+    : 480;
+  const tzOffMs = tzMin * 60_000;
+  const rawPlanCost = Number(opts?.monthlyPlanCost);
+  const planCost = Number.isFinite(rawPlanCost) && rawPlanCost > 0 ? rawPlanCost : 0;
+  const fallbackNow =
+    Number.isFinite(Number(opts?.now)) && Number(opts.now) > 0 ? Number(opts.now) : Date.now();
+  const activeInput = Array.isArray(opts?.activeMembers) ? opts.activeMembers : [];
+
+  const activeCatalog = [];
+  const catalogById = new Map();
+  for (const m of activeInput) {
+    if (!m || !m.id) continue;
+    const isAct = m.active === undefined ? true : Boolean(m.active);
+    const rawQ = m.quota_pct !== undefined ? m.quota_pct : m.quotaPct;
+    const isAuto = Boolean(m.is_auto_quota ?? m.isAutoQuota ?? (rawQ === null || rawQ === undefined));
+    const isZeroQuota = !isAuto && rawQ !== null && rawQ !== undefined && Number(rawQ) === 0;
+    const meta = {
+      id: m.id,
+      name: m.name || m.id,
+      color: m.color || '#64748b',
+      active: isAct,
+      createdAt: Number(m.created_at ?? m.createdAt) || 0,
+      isZeroQuota,
+    };
+    catalogById.set(m.id, meta);
+    if (isAct) activeCatalog.push(meta);
+  }
+
+  const extractPoolEntries = (poolObj) => {
+    const map = new Map();
+    if (!poolObj || typeof poolObj !== 'object') return map;
+    if (poolObj.byMember && typeof poolObj.byMember === 'object') {
+      for (const [mid, entry] of Object.entries(poolObj.byMember)) {
+        if (!mid || !entry) continue;
+        const cat = catalogById.get(mid);
+        map.set(mid, {
+          id: mid,
+          name: entry.name || cat?.name || mid,
+          color: entry.color || cat?.color || '#64748b',
+          active: entry.active !== undefined ? Boolean(entry.active) : Boolean(cat?.active),
+          neutral: Boolean(entry.neutral),
+          prevQuotaPct: entry.prevQuotaPct ?? null,
+          poolUsedPct: Math.max(0, Number(entry.poolUsedPct) || 0),
+          usageSharePct: Math.max(0, Number(entry.usageSharePct) || 0),
+          usd: Math.max(0, Number(entry.usd) || 0),
+          weightUsd: Math.max(0, Number(entry.weightUsd ?? entry.usd) || 0),
+          tokens: Math.max(0, Math.floor(Number(entry.tokens) || 0)),
+          steps: Math.max(0, Math.floor(Number(entry.steps) || 0)),
+        });
+      }
+    }
+    if (Array.isArray(poolObj.members)) {
+      for (const mr of poolObj.members) {
+        if (!mr || !mr.id) continue;
+        const prev = map.get(mr.id);
+        const cat = catalogById.get(mr.id);
+        map.set(mr.id, {
+          id: mr.id,
+          name: mr.name || prev?.name || cat?.name || mr.id,
+          color: mr.color || prev?.color || cat?.color || '#94a3b8',
+          active:
+            mr.active !== undefined
+              ? Boolean(mr.active)
+              : prev
+                ? prev.active
+                : Boolean(cat?.active),
+          neutral: mr.neutral !== undefined ? Boolean(mr.neutral) : Boolean(prev?.neutral),
+          prevQuotaPct: mr.prevQuotaPct ?? prev?.prevQuotaPct ?? null,
+          poolUsedPct: Math.max(0, Number(mr.poolUsedPct ?? prev?.poolUsedPct) || 0),
+          usageSharePct: Math.max(0, Number(mr.usageSharePct ?? prev?.usageSharePct) || 0),
+          usd: Math.max(0, Number(mr.usd ?? prev?.usd) || 0),
+          weightUsd: Math.max(0, Number(mr.weightUsd ?? prev?.weightUsd ?? mr.usd ?? prev?.usd) || 0),
+          tokens: Math.max(0, Math.floor(Number(mr.tokens ?? prev?.tokens) || 0)),
+          steps: Math.max(0, Math.floor(Number(mr.steps ?? prev?.steps) || 0)),
+        });
+      }
+    }
+    return map;
+  };
+
+  const monthBuckets = new Map();
+  const seenEpisodeIds = new Set();
+  const epList = Array.isArray(episodes) ? episodes : [];
+
+  for (let idx = 0; idx < epList.length; idx++) {
+    const ep = epList[idx];
+    if (!ep || typeof ep !== 'object') continue;
+    const gAvail = Boolean(ep.pools?.gemini?.available);
+    const cAvail = Boolean(ep.pools?.thirdParty?.available);
+    const tAvail = Boolean(ep.total?.available);
+    if (!gAvail && !cAvail && !tAvail) continue;
+
+    const epKey = ep.id ? String(ep.id) : `ep:${idx}`;
+    if (seenEpisodeIds.has(epKey)) continue;
+    seenEpisodeIds.add(epKey);
+
+    const starts = [
+      Number(ep.windowStartMs),
+      Number(ep.pools?.gemini?.cycleStartMs),
+      Number(ep.pools?.thirdParty?.cycleStartMs),
+    ].filter((v) => Number.isFinite(v) && v > 0);
+    const ends = [
+      Number(ep.windowEndMs),
+      Number(ep.pools?.gemini?.cycleResetAt),
+      Number(ep.pools?.thirdParty?.cycleResetAt),
+    ].filter((v) => Number.isFinite(v) && v > 0);
+
+    const startMs = starts.length ? Math.min(...starts) : null;
+    const endMs = ends.length ? Math.max(...ends) : null;
+    const anchorMs =
+      startMs && endMs && endMs > startMs
+        ? Math.floor((startMs + endMs) / 2)
+        : endMs
+          ? Math.floor(endMs - HALF_WEEK_MS)
+          : startMs || (ep.isCurrent ? fallbackNow : null);
+    if (!anchorMs) continue;
+
+    const localDt = new Date(anchorMs + tzOffMs);
+    if (Number.isNaN(localDt.getTime())) continue;
+    const year = localDt.getUTCFullYear();
+    const month = localDt.getUTCMonth() + 1;
+    const monthKey = year + '-' + String(month).padStart(2, '0');
+
+    let grp = monthBuckets.get(monthKey);
+    if (!grp) {
+      grp = { monthKey, year, month, episodes: [] };
+      monthBuckets.set(monthKey, grp);
+    }
+    grp.episodes.push({ ep, startMs, endMs, gAvail, cAvail, tAvail });
+  }
+
+  const sortedGroups = Array.from(monthBuckets.values()).sort((a, b) =>
+    b.monthKey.localeCompare(a.monthKey),
+  );
+
+  const months = sortedGroups.map((grp) => {
+    let windowStartMs = null;
+    let windowEndMs = null;
+    let sealedCount = 0;
+    let hasCurrent = false;
+    let hasBucketFallback = false;
+    let planTier = '';
+    let geminiAvailableWeeks = 0;
+    let claudeAvailableWeeks = 0;
+    let geminiPoolConsumedRaw = 0;
+    let geminiAttributedRaw = 0;
+    let claudePoolConsumedRaw = 0;
+    let claudeAttributedRaw = 0;
+
+    for (const item of grp.episodes) {
+      const { ep, startMs, endMs, gAvail, cAvail } = item;
+      if (startMs && (windowStartMs === null || startMs < windowStartMs)) windowStartMs = startMs;
+      if (endMs && (windowEndMs === null || endMs > windowEndMs)) windowEndMs = endMs;
+      if (ep.isCurrent) hasCurrent = true;
+      else if (ep.kind === 'snapshot') sealedCount += 1;
+      if (
+        ep.kind === 'buckets_7d' ||
+        Boolean(ep.pools?.gemini?.isRelativeOnly) ||
+        Boolean(ep.pools?.thirdParty?.isRelativeOnly)
+      ) {
+        hasBucketFallback = true;
+      }
+      if (!planTier && ep.planTier) planTier = String(ep.planTier);
+      if (gAvail) {
+        geminiAvailableWeeks += 1;
+        const gp = ep.pools.gemini;
+        geminiPoolConsumedRaw += Math.max(0, Number(gp.consumedPct) || 0);
+        geminiAttributedRaw += Math.max(0, Number(gp.attributedConsumedPct ?? gp.consumedPct) || 0);
+      }
+      if (cAvail) {
+        claudeAvailableWeeks += 1;
+        const cp = ep.pools.thirdParty;
+        claudePoolConsumedRaw += Math.max(0, Number(cp.consumedPct) || 0);
+        claudeAttributedRaw += Math.max(0, Number(cp.attributedConsumedPct ?? cp.consumedPct) || 0);
+      }
+    }
+
+    const hasPreExistingBeforeMonthEnd =
+      windowEndMs !== null &&
+      activeCatalog.some((m) => m.createdAt > 0 && m.createdAt < windowEndMs);
+
+    const memberAcc = new Map();
+    const ensureAcc = (id, seedMeta) => {
+      let acc = memberAcc.get(id);
+      if (!acc) {
+        const cat = catalogById.get(id);
+        acc = {
+          id,
+          name: seedMeta?.name || cat?.name || id,
+          color: seedMeta?.color || cat?.color || '#64748b',
+          active: seedMeta?.active !== undefined ? Boolean(seedMeta.active) : Boolean(cat?.active),
+          isZeroQuota: Boolean(cat?.isZeroQuota),
+          sawNonNeutral: false,
+          sawNeutral: false,
+          sawZeroPin: false,
+          sawNonZeroPin: false,
+          geminiUsedRaw: 0,
+          claudeUsedRaw: 0,
+          fallbackPoolRaw: 0,
+          usdRaw: 0,
+          weightUsdRaw: 0,
+          tokens: 0,
+          steps: 0,
+        };
+        memberAcc.set(id, acc);
+      } else {
+        if (seedMeta?.name && (!acc.name || acc.name === acc.id)) acc.name = seedMeta.name;
+        if (seedMeta?.color && acc.color === '#94a3b8') acc.color = seedMeta.color;
+      }
+      return acc;
+    };
+
+    const hasPositiveUsage = (entry) =>
+      entry.poolUsedPct > 0 ||
+      entry.weightUsd > 0 ||
+      entry.usd > 0 ||
+      entry.tokens > 0 ||
+      entry.steps > 0;
+
+    for (const item of grp.episodes) {
+      const { ep, gAvail, cAvail, tAvail } = item;
+      if (gAvail || cAvail) {
+        if (gAvail) {
+          for (const [mid, entry] of extractPoolEntries(ep.pools.gemini)) {
+            const isSeededActive = catalogById.get(mid)?.active === true;
+            if (!isSeededActive && !hasPositiveUsage(entry) && !memberAcc.has(mid)) continue;
+            const acc = ensureAcc(mid, entry);
+            if (entry.neutral) acc.sawNeutral = true;
+            else acc.sawNonNeutral = true;
+            if (entry.prevQuotaPct !== null && entry.prevQuotaPct !== undefined) {
+              if (Number(entry.prevQuotaPct) === 0) acc.sawZeroPin = true;
+              else acc.sawNonZeroPin = true;
+            }
+            acc.geminiUsedRaw += entry.poolUsedPct;
+            acc.usdRaw += entry.usd;
+            acc.weightUsdRaw += entry.weightUsd;
+            acc.tokens += entry.tokens;
+            acc.steps += entry.steps;
+          }
+        }
+        if (cAvail) {
+          for (const [mid, entry] of extractPoolEntries(ep.pools.thirdParty)) {
+            const isSeededActive = catalogById.get(mid)?.active === true;
+            if (!isSeededActive && !hasPositiveUsage(entry) && !memberAcc.has(mid)) continue;
+            const acc = ensureAcc(mid, entry);
+            if (entry.neutral) acc.sawNeutral = true;
+            else acc.sawNonNeutral = true;
+            if (entry.prevQuotaPct !== null && entry.prevQuotaPct !== undefined) {
+              if (Number(entry.prevQuotaPct) === 0) acc.sawZeroPin = true;
+              else acc.sawNonZeroPin = true;
+            }
+            acc.claudeUsedRaw += entry.poolUsedPct;
+            acc.usdRaw += entry.usd;
+            acc.weightUsdRaw += entry.weightUsd;
+            acc.tokens += entry.tokens;
+            acc.steps += entry.steps;
+          }
+        }
+      } else if (tAvail) {
+        for (const [mid, entry] of extractPoolEntries(ep.total)) {
+          const isSeededActive = catalogById.get(mid)?.active === true;
+          if (!isSeededActive && !hasPositiveUsage(entry) && !memberAcc.has(mid)) continue;
+          const acc = ensureAcc(mid, entry);
+          if (entry.neutral) acc.sawNeutral = true;
+          else acc.sawNonNeutral = true;
+          acc.fallbackPoolRaw += entry.poolUsedPct;
+          acc.usdRaw += entry.usd;
+          acc.weightUsdRaw += entry.weightUsd;
+          acc.tokens += entry.tokens;
+          acc.steps += entry.steps;
+        }
+      }
+    }
+
+    for (const meta of activeCatalog) {
+      const existing = memberAcc.get(meta.id);
+      if (!existing) {
+        const joinedAfterMonth =
+          hasPreExistingBeforeMonthEnd &&
+          windowEndMs !== null &&
+          meta.createdAt >= windowEndMs;
+        if (!joinedAfterMonth) {
+          const acc = ensureAcc(meta.id, meta);
+          acc.sawNonNeutral = true;
+        }
+      }
+    }
+
+    const filteredAccs = Array.from(memberAcc.values()).filter((acc) => {
+      const anyUse =
+        acc.geminiUsedRaw > 0 ||
+        acc.claudeUsedRaw > 0 ||
+        acc.fallbackPoolRaw > 0 ||
+        acc.weightUsdRaw > 0 ||
+        acc.usdRaw > 0 ||
+        acc.tokens > 0 ||
+        acc.steps > 0;
+      if (anyUse) return true;
+      if (!acc.active) return false;
+      if (acc.sawNeutral && !acc.sawNonNeutral) return false;
+      return true;
+    });
+
+    const sumGeminiRaw = filteredAccs.reduce((s, a) => s + a.geminiUsedRaw, 0);
+    const sumClaudeRaw = filteredAccs.reduce((s, a) => s + a.claudeUsedRaw, 0);
+    const sumFallbackRaw = filteredAccs.reduce((s, a) => s + a.fallbackPoolRaw, 0);
+    const sumWeightUsdRaw = filteredAccs.reduce((s, a) => s + a.weightUsdRaw, 0);
+    const sumUsdRaw = filteredAccs.reduce((s, a) => s + a.usdRaw, 0);
+    const sumTokens = filteredAccs.reduce((s, a) => s + a.tokens, 0);
+    const sumSteps = filteredAccs.reduce((s, a) => s + a.steps, 0);
+    const sumRatioRaw = filteredAccs.reduce((s, a) => s + (k * a.geminiUsedRaw + a.claudeUsedRaw), 0);
+
+    let effectiveBasis = 'empty';
+    if (cleanMode === 'ratio') {
+      if (sumRatioRaw > 0) effectiveBasis = 'pool_ratio';
+      else if (sumFallbackRaw > 0) effectiveBasis = 'fallback_pool';
+      else if (sumWeightUsdRaw > 0) effectiveBasis = 'weight_usd';
+      else if (sumUsdRaw > 0) effectiveBasis = 'usd';
+      else if (sumTokens > 0) effectiveBasis = 'tokens';
+      else if (sumSteps > 0) effectiveBasis = 'steps';
+    } else {
+      if (sumWeightUsdRaw > 0) effectiveBasis = 'weight_usd';
+      else if (sumUsdRaw > 0) effectiveBasis = 'usd';
+      else if (sumRatioRaw > 0) effectiveBasis = 'pool_ratio';
+      else if (sumFallbackRaw > 0) effectiveBasis = 'fallback_pool';
+      else if (sumTokens > 0) effectiveBasis = 'tokens';
+      else if (sumSteps > 0) effectiveBasis = 'steps';
+    }
+
+    const scored = filteredAccs.map((acc, idx) => {
+      let rawScore = 0;
+      if (effectiveBasis === 'pool_ratio') rawScore = k * acc.geminiUsedRaw + acc.claudeUsedRaw;
+      else if (effectiveBasis === 'fallback_pool') rawScore = acc.fallbackPoolRaw;
+      else if (effectiveBasis === 'weight_usd') rawScore = acc.weightUsdRaw;
+      else if (effectiveBasis === 'usd') rawScore = acc.usdRaw;
+      else if (effectiveBasis === 'tokens') rawScore = acc.tokens;
+      else if (effectiveBasis === 'steps') rawScore = acc.steps;
+      return { acc, idx, rawScore };
+    });
+
+    const totalScore = scored.reduce((s, x) => s + x.rawScore, 0);
+    const tenthsById = new Map();
+    if (totalScore > 0) {
+      const positives = scored
+        .filter((x) => x.rawScore > 0)
+        .map((x) => {
+          const exact = (x.rawScore / totalScore) * 1000;
+          const fl = Math.max(0, Math.floor(exact + 1e-9));
+          return { ...x, fl, frac: exact - fl };
+        });
+      let rem = 1000 - positives.reduce((s, p) => s + p.fl, 0);
+      if (rem > 0) {
+        const order = positives
+          .slice()
+          .sort(
+            (a, b) =>
+              b.frac - a.frac ||
+              b.rawScore - a.rawScore ||
+              b.acc.weightUsdRaw - a.acc.weightUsdRaw ||
+              a.idx - b.idx,
+          );
+        for (let i = 0; i < order.length && rem > 0; i++) {
+          order[i].fl += 1;
+          rem -= 1;
+        }
+      } else if (rem < 0) {
+        while (rem < 0) {
+          const elig = positives
+            .filter((p) => p.fl > 0)
+            .sort((a, b) => a.frac - b.frac || a.rawScore - b.rawScore || b.idx - a.idx);
+          if (!elig.length) break;
+          elig[0].fl -= 1;
+          rem += 1;
+        }
+      }
+      for (const p of positives) {
+        tenthsById.set(p.acc.id, p.fl);
+      }
+    }
+
+    const membersOut = scored.map(({ acc, rawScore }) => {
+      const tenths = tenthsById.get(acc.id) || 0;
+      const combinedSharePct = Math.round(tenths) / 10;
+      const exactSharePct = totalScore > 0 ? (rawScore / totalScore) * 100 : 0;
+      const isZeroPin = acc.isZeroQuota || (acc.sawZeroPin && !acc.sawNonZeroPin);
+      return {
+        id: acc.id,
+        name: acc.name,
+        color: acc.color,
+        active: acc.active,
+        isZeroQuota: isZeroPin,
+        geminiUsedPct: r1(acc.geminiUsedRaw),
+        claudeUsedPct: r1(acc.claudeUsedRaw),
+        geminiSharePct: sumGeminiRaw > 0 ? r1((acc.geminiUsedRaw / sumGeminiRaw) * 100) : 0,
+        claudeSharePct: sumClaudeRaw > 0 ? r1((acc.claudeUsedRaw / sumClaudeRaw) * 100) : 0,
+        combinedSharePct,
+        exactSharePct: Math.round(exactSharePct * 100) / 100,
+        rawScore: Math.round(rawScore * 100) / 100,
+        usd: r2(acc.usdRaw),
+        weightUsd: r2(acc.weightUsdRaw),
+        tokens: acc.tokens,
+        steps: acc.steps,
+        planCostShare:
+          planCost > 0 && totalScore > 0 ? r2((planCost * rawScore) / totalScore) : null,
+      };
+    });
+
+    membersOut.sort(
+      (a, b) =>
+        b.combinedSharePct - a.combinedSharePct ||
+        b.rawScore - a.rawScore ||
+        b.weightUsd - a.weightUsd ||
+        b.usd - a.usd ||
+        b.tokens - a.tokens ||
+        String(a.name).localeCompare(String(b.name)),
+    );
+
+    return {
+      monthKey: grp.monthKey,
+      year: grp.year,
+      month: grp.month,
+      cycleCount: grp.episodes.length,
+      sealedCount,
+      hasCurrent,
+      hasBucketFallback,
+      planTier,
+      windowStartMs,
+      windowEndMs,
+      effectiveBasis,
+      geminiAvailableWeeks,
+      claudeAvailableWeeks,
+      geminiPoolConsumedPct: r1(geminiPoolConsumedRaw),
+      geminiAttributedPct: r1(Math.max(geminiAttributedRaw, sumGeminiRaw)),
+      claudePoolConsumedPct: r1(claudePoolConsumedRaw),
+      claudeAttributedPct: r1(Math.max(claudeAttributedRaw, sumClaudeRaw)),
+      totalUsd: r2(sumUsdRaw),
+      totalWeightUsd: r2(sumWeightUsdRaw),
+      totalTokens: sumTokens,
+      totalSteps: sumSteps,
+      members: membersOut,
+    };
+  });
+
+  const fullPoolGeminiSharePct = r1((k / (k + 1)) * 100);
+  const fullPoolClaudeSharePct = r1(100 - fullPoolGeminiSharePct);
+
+  return {
+    mode: cleanMode,
+    geminiWeight: k,
+    fullPoolGeminiSharePct,
+    fullPoolClaudeSharePct,
+    months,
+  };
+}
+
 function parseMemberSharesJson(raw) {
   if (!raw || typeof raw !== 'string') return [];
   try {
@@ -756,6 +1240,7 @@ function buildEmptyPoolHistory() {
     consumedPct: 0,
     attributedConsumedPct: 0,
     totalUsd: 0,
+    totalWeightUsd: 0,
     totalTokens: 0,
     totalSteps: 0,
     byMember: {},
@@ -851,6 +1336,7 @@ export function buildAdminQuotaHistory({
         usageSharePct: roundPct(Number(entry.usageSharePct) || 0),
         prevQuotaPct: entry.prevQuotaPct ?? null,
         usd: roundUsd(Number(entry.usd) || 0),
+        weightUsd: roundUsd(Number(entry.weightUsd ?? entry.usd) || 0),
         tokens: Math.max(0, Math.floor(Number(entry.tokens) || 0)),
         steps: Math.max(0, Math.floor(Number(entry.steps) || 0)),
       });
@@ -858,10 +1344,11 @@ export function buildAdminQuotaHistory({
     for (const ex of extraStored || []) {
       if (!ex || !ex.id || seen.has(ex.id)) continue;
       const usd = roundUsd(Number(ex.usd) || 0);
+      const weightUsd = roundUsd(Number(ex.weightUsd ?? ex.usd) || 0);
       const tokens = Math.max(0, Math.floor(Number(ex.tokens) || 0));
       const steps = Math.max(0, Math.floor(Number(ex.steps) || 0));
       const poolUsedPct = roundPct(Number(ex.poolUsedPct) || 0);
-      if (!(usd > 0 || tokens > 0 || steps > 0 || poolUsedPct > 0)) continue;
+      if (!(usd > 0 || weightUsd > 0 || tokens > 0 || steps > 0 || poolUsedPct > 0)) continue;
       seen.add(ex.id);
       const meta = memberMetaById.get(ex.id) || null;
       out.push({
@@ -874,6 +1361,7 @@ export function buildAdminQuotaHistory({
         usageSharePct: roundPct(Number(ex.usageSharePct) || 0),
         prevQuotaPct: ex.quotaPct ?? ex.prevQuotaPct ?? null,
         usd,
+        weightUsd,
         tokens,
         steps,
       });
@@ -1115,6 +1603,7 @@ export function buildAdminQuotaHistory({
           poolUsedPct: roundPct(effectiveAttributedPct * weight),
           usageSharePct: roundPct(weight * 100),
           usd: roundUsd(cur.displayUsd),
+          weightUsd: roundUsd(cur.weightUsd),
           tokens: cur.tokens,
           steps: cur.steps,
           prevQuotaPct: prevMeta?.quotaPct ?? null,
@@ -1139,6 +1628,7 @@ export function buildAdminQuotaHistory({
           poolUsedPct: roundPct(effectiveAttributedPct * weight),
           usageSharePct: roundPct(weight * 100),
           usd: roundUsd(cur.displayUsd),
+          weightUsd: roundUsd(cur.weightUsd),
           tokens: cur.tokens,
           steps: cur.steps,
         });
@@ -1150,6 +1640,7 @@ export function buildAdminQuotaHistory({
           poolUsedPct: roundPct(Number(prev?.poolUsedPct) || 0),
           usageSharePct: roundPct(Number(prev?.usageSharePct) || 0),
           usd: roundUsd(Number(prev?.usd) || 0),
+          weightUsd: roundUsd(Number(prev?.weightUsd ?? prev?.usd) || 0),
           tokens: Math.max(0, Math.floor(Number(prev?.tokens) || 0)),
           steps: Math.max(0, Math.floor(Number(prev?.steps) || 0)),
           prevQuotaPct: prev?.quotaPct ?? null,
@@ -1161,6 +1652,7 @@ export function buildAdminQuotaHistory({
     }
 
     const finalTotalUsd = hasReconciliationChange ? reconciledTotalDisplayUsd : snapTotalDisplayUsd;
+    const finalTotalWeightUsd = hasReconciliationChange ? reconciledTotalWeightUsd : snapTotalWeightUsd;
     const finalTotalTokens = hasReconciliationChange
       ? Math.max(snapTotalTokens, liveAgg.totalTokens)
       : snapTotalTokens;
@@ -1180,6 +1672,7 @@ export function buildAdminQuotaHistory({
       consumedPct,
       attributedConsumedPct: effectiveAttributedPct,
       totalUsd: finalTotalUsd,
+      totalWeightUsd: finalTotalWeightUsd,
       totalTokens: finalTotalTokens,
       totalSteps: finalTotalSteps,
       byMember,
@@ -1279,6 +1772,7 @@ export function buildAdminQuotaHistory({
         poolUsedPct: roundPct(estConsumedPct * weight),
         usageSharePct: roundPct(weight * 100),
         usd: roundUsd(cur.displayUsd),
+        weightUsd: roundUsd(cur.weightUsd),
         tokens: cur.tokens,
         steps: cur.steps,
         prevQuotaPct: null,
@@ -1297,6 +1791,7 @@ export function buildAdminQuotaHistory({
         poolUsedPct: roundPct(estConsumedPct * weight),
         usageSharePct: roundPct(weight * 100),
         usd: roundUsd(cur.displayUsd),
+        weightUsd: roundUsd(cur.weightUsd),
         tokens: cur.tokens,
         steps: cur.steps,
       });
@@ -1313,6 +1808,7 @@ export function buildAdminQuotaHistory({
       consumedPct: estConsumedPct,
       attributedConsumedPct: estConsumedPct,
       totalUsd: fallbackAgg.totalDisplayUsd,
+      totalWeightUsd: fallbackAgg.totalWeightUsd,
       totalTokens: fallbackAgg.totalTokens,
       totalSteps: fallbackAgg.totalSteps,
       byMember,
@@ -1343,6 +1839,7 @@ export function buildAdminQuotaHistory({
       const denomPools = availablePools;
       const byMember = {};
       let sumUsd = 0;
+      let sumWeightUsd = 0;
       for (const m of members) {
         const avgPoolUsed =
           denomPools.reduce(
@@ -1352,12 +1849,30 @@ export function buildAdminQuotaHistory({
         const mUsd = roundUsd(
           denomPools.reduce((s, p) => s + (Number(p.byMember?.[m.id]?.usd) || 0), 0),
         );
+        const mWeightUsd = roundUsd(
+          denomPools.reduce(
+            (s, p) => s + (Number(p.byMember?.[m.id]?.weightUsd ?? p.byMember?.[m.id]?.usd) || 0),
+            0,
+          ),
+        );
+        const mTokens = denomPools.reduce(
+          (s, p) => s + Math.max(0, Math.floor(Number(p.byMember?.[m.id]?.tokens) || 0)),
+          0,
+        );
+        const mSteps = denomPools.reduce(
+          (s, p) => s + Math.max(0, Math.floor(Number(p.byMember?.[m.id]?.steps) || 0)),
+          0,
+        );
         const allNeutral = denomPools.every((p) => Boolean(p.byMember?.[m.id]?.neutral));
         sumUsd += mUsd;
+        sumWeightUsd += mWeightUsd;
         byMember[m.id] = {
           poolUsedPct: roundPct(avgPoolUsed),
           usageSharePct: 0,
           usd: mUsd,
+          weightUsd: mWeightUsd,
+          tokens: mTokens,
+          steps: mSteps,
           neutral: allNeutral,
         };
       }
@@ -1379,6 +1894,7 @@ export function buildAdminQuotaHistory({
         isRelativeOnly,
         consumedPct: avgConsumed,
         totalUsd: roundUsd(sumUsd),
+        totalWeightUsd: roundUsd(sumWeightUsd),
         byMember,
         suggestedQuotas: computeInverseQuotaAllocation(
           members.map((m) => ({
@@ -1425,6 +1941,9 @@ export function buildAdminQuotaHistory({
           poolUsedPct: roundPct(estConsumedPct * weight),
           usageSharePct: roundPct(weight * 100),
           usd: roundUsd(cur.displayUsd),
+          weightUsd: roundUsd(cur.weightUsd),
+          tokens: cur.tokens,
+          steps: cur.steps,
           neutral: false,
         };
         entry.neutral = isNewcomerAfterCycle(m, cycleEndMs, { [m.id]: entry }, null);
@@ -1435,6 +1954,7 @@ export function buildAdminQuotaHistory({
         isRelativeOnly: !hasCreditsScale,
         consumedPct: estConsumedPct,
         totalUsd: fallbackAgg.totalDisplayUsd,
+        totalWeightUsd: fallbackAgg.totalWeightUsd,
         byMember,
         suggestedQuotas: suggestForScope('total', byMember, { cycleEndMs }),
       };
@@ -1565,6 +2085,7 @@ export function buildAdminQuotaHistory({
             : roundPct(attributedConsumedPct * weight),
         usageSharePct: roundPct(weight * 100),
         usd: displayUsd,
+        weightUsd,
         tokens,
         steps,
         prevQuotaPct: sp?.quotaPct ?? null,
@@ -1583,6 +2104,7 @@ export function buildAdminQuotaHistory({
       consumedPct,
       attributedConsumedPct,
       totalUsd: totalDisplayUsd,
+      totalWeightUsd,
       totalTokens,
       totalSteps,
       byMember,
@@ -1596,13 +2118,14 @@ export function buildAdminQuotaHistory({
     thirdParty: buildCurrentPool('thirdParty'),
   };
   let curFallbackAll = null;
+  let curFallbackWeekStart = null;
   if (!curPools.gemini.available && !curPools.thirdParty.available) {
-    const curWeekStart = computeLocalWeekStartMs(now, settings.timezoneOffsetMin);
+    curFallbackWeekStart = computeLocalWeekStartMs(now, settings.timezoneOffsetMin);
     curFallbackAll = aggregatePoolBucketsInWindow({
       buckets,
       memberIdSet: activeIdSet,
       poolKey: null,
-      startMs: curWeekStart,
+      startMs: curFallbackWeekStart,
       endMs: now + HOUR_MS,
       settings,
     });
@@ -1624,8 +2147,16 @@ export function buildAdminQuotaHistory({
         : curTotal.available
           ? 'buckets_7d'
           : null,
-    windowStartMs: curStarts.length ? Math.min(...curStarts) : null,
-    windowEndMs: curEnds.length ? Math.max(...curEnds) : null,
+    windowStartMs: curStarts.length
+      ? Math.min(...curStarts)
+      : curTotal.available
+        ? curFallbackWeekStart
+        : null,
+    windowEndMs: curEnds.length
+      ? Math.max(...curEnds)
+      : curTotal.available && curFallbackWeekStart
+        ? curFallbackWeekStart + 7 * DAY_MS
+        : null,
     pools: curPools,
     total: curTotal,
   };

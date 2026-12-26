@@ -4,7 +4,10 @@ import { SERVER_VERSION } from '../http-utils.mjs';
 import { renderVersionReports } from './version-recovery.mjs';
 import { safeVersion } from '../../../core/src/version-recovery.mjs';
 import { formatPendingWindow } from '../../../core/src/quota-display.mjs';
-import { computeInverseQuotaAllocation } from '../weekly-snapshots.mjs';
+import {
+  computeInverseQuotaAllocation,
+  computeMonthlyPoolShares,
+} from '../weekly-snapshots.mjs';
 
 export function renderScriptCore({ serverVersion = SERVER_VERSION } = {}) {
   return `const __name = (target) => target;
@@ -23,6 +26,7 @@ document.addEventListener('click', async (event) => {
 });
 const formatPendingWindow = ${formatPendingWindow.toString()};
 const computeInverseQuotaAllocation = ${computeInverseQuotaAllocation.toString()};
+const computeMonthlyPoolShares = ${computeMonthlyPoolShares.toString()};
 const I18N = {
   zh: {
     today: '今日', week: '近 7 天', cycle: '本周期', days30: '30 天',
@@ -253,6 +257,14 @@ let latestInviteUri = '';
 let adminMembersCache = [];
 let adminQuotaHistory = null;
 let adminSnapshotPoolFilter = 'all';
+let adminSnapshotViewMode = localStorage.getItem('agf_snap_view') === 'monthly' ? 'monthly' : 'weekly';
+let adminMonthlyGcMode = localStorage.getItem('agf_monthly_gc_mode') === 'weight_usd' ? 'weight_usd' : 'ratio';
+let adminMonthlyGcWeight = (() => {
+  const v = Number(localStorage.getItem('agf_monthly_gc_k'));
+  return Number.isFinite(v) && v >= 0.1 && v <= 100 ? Math.round(v * 100) / 100 : 6;
+})();
+let adminMonthlyPlanCost = 0;
+let adminMonthlyPlanCurrency = 'USD';
 let adminPricingTable = [];
 let adminCustomPricing = {};
 let adminQuotaMultipliers = {};

@@ -456,18 +456,22 @@ export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER
           </div>
         </div>
 
-        <!-- Tab 2b: Weekly Usage Snapshots -->
+        <!-- Tab 2b: Weekly Usage Snapshots & Monthly True Shares -->
         <div class="tab-pane" id="pane-snapshots">
           <div class="wk-snap-top">
             <div class="wk-snap-top-left">
-              <div class="sec-h" data-i18n="snapshotsHead" style="margin:0">每周池用量快照</div>
+              <div class="sec-h" id="adminSnapshotsHeading" data-i18n="snapshotsHead" style="margin:0">每周池用量快照</div>
               <span class="ntag ntag-gray mono" id="adminSnapshotsCount" style="display:none"></span>
             </div>
-            <div id="adminSnapshotsPoolTabs"></div>
+            <div class="wk-snap-top-right">
+              <div id="adminSnapshotsViewTabs"></div>
+              <div id="adminSnapshotsPoolTabs"></div>
+            </div>
           </div>
-          <div class="wk-snap-intro" data-i18n="snapshotsIntro">
+          <div class="wk-snap-intro" id="adminSnapshotsIntro" data-i18n="snapshotsIntro">
             系统在每次周额度重置前自动封存 Gemini 与 Claude 各池成员消耗比例；可回看每周明细，或任选一周一键反向生成配额。
           </div>
+          <div id="adminMonthlyWeightBar" class="mo-weight-bar" style="display:none"></div>
           <div id="adminSnapshotsList" class="wk-snap-list"></div>
         </div>
 

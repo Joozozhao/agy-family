@@ -199,6 +199,8 @@ async function loadAdmin() {
 
   adminMembersCache = data.members || [];
   adminQuotaHistory = data.quotaHistory || null;
+  adminMonthlyPlanCost = Number(data.settings?.monthlyPlanCost) || 0;
+  adminMonthlyPlanCurrency = data.settings?.monthlyPlanCurrency || 'USD';
   if (batchQuotaOpen) {
     const curSig = computeBatchBaselineSig(getBatchActiveMembers());
     if (curSig !== batchDraftBaselineSig) {
@@ -2698,13 +2700,271 @@ function fmtSnapWindowRange(startMs, endMs, tzMin) {
   return b || a || (lang === 'zh' ? '近期周期' : 'Recent cycle');
 }
 
-function renderWeeklySnapshotsPanel() {
-  const tabsEl = document.getElementById('adminSnapshotsPoolTabs');
+function fmtMonthlyDateSpan(startMs, endMs, tzMin) {
+  const off = (Number.isFinite(Number(tzMin)) ? Number(tzMin) : boardTzOffsetMin) * 60_000;
+  const p = (n) => String(n).padStart(2, '0');
+  const fmtMd = (ms, withYear) => {
+    if (!ms || !Number.isFinite(Number(ms))) return '';
+    const d = new Date(Number(ms) + off);
+    if (Number.isNaN(d.getTime())) return '';
+    return (withYear ? d.getUTCFullYear() + '/' : '') + p(d.getUTCMonth() + 1) + '/' + p(d.getUTCDate());
+  };
+  const dStart = startMs ? new Date(Number(startMs) + off) : null;
+  const dEnd = endMs ? new Date(Number(endMs) + off) : null;
+  const crossYear = Boolean(dStart && dEnd && dStart.getUTCFullYear() !== dEnd.getUTCFullYear());
+  const a = fmtMd(startMs, crossYear);
+  const b = fmtMd(endMs, crossYear);
+  if (a && b) return a + ' – ' + b;
+  return b || a || '';
+}
+
+function syncMonthlyWeightBarUi(monthlyRes, opts = {}) {
+  const barEl = document.getElementById('adminMonthlyWeightBar');
+  if (!barEl) return;
+  const zh = lang === 'zh';
+  const presets = [
+    { key: '6', k: 6, zh: 'G:C = 6:1 推荐', en: 'G:C = 6:1 (Rec)', tipZh: '满池约 85:15，兼顾 Gemini 算力容量与 Claude 稀缺性', tipEn: '~85:15 full-pool eq., balancing capacity & Claude scarcity' },
+    { key: '4', k: 4, zh: 'G:C = 4:1', en: 'G:C = 4:1', tipZh: '满池 80:20，赋予 Claude 更高稀缺权重', tipEn: '80:20 full-pool eq., higher Claude scarcity weight' },
+    { key: '10', k: 10, zh: 'G:C = 10:1', en: 'G:C = 10:1', tipZh: '满池约 91:9，更接近真实 Token 容量比', tipEn: '~91:9 full-pool eq., closer to raw token capacity' },
+    { key: 'weight_usd', k: null, zh: '实测加权美金', en: 'Weighted USD', tipZh: '按模型额度倍率加权费用直算，不额外给 Claude 稀缺溢价', tipEn: 'Direct quota-multiplier-weighted USD without scarcity premium' },
+  ];
+  const isPresetActive = (pr) => {
+    if (pr.key === 'weight_usd') return adminMonthlyGcMode === 'weight_usd';
+    return adminMonthlyGcMode === 'ratio' && Math.abs(Number(adminMonthlyGcWeight) - pr.k) < 1e-6;
+  };
+  const eqTxt = adminMonthlyGcMode === 'weight_usd'
+    ? (zh ? '按模型额度倍率加权费用直算' : 'Direct quota-weighted USD')
+    : (zh
+        ? '满池折合 G ' + monthlyRes.fullPoolGeminiSharePct + '% : C ' + monthlyRes.fullPoolClaudeSharePct + '%'
+        : 'Full-pool eq. G ' + monthlyRes.fullPoolGeminiSharePct + '% : C ' + monthlyRes.fullPoolClaudeSharePct + '%');
+
+  const existingInput = barEl.querySelector('#monthlyCustomKInput');
+  if (opts.preserveInput && existingInput) {
+    barEl.querySelectorAll('button[data-mo-preset]').forEach((btn) => {
+      const pKey = btn.getAttribute('data-mo-preset');
+      const pr = presets.find((x) => x.key === pKey);
+      btn.classList.toggle('is-active', Boolean(pr && isPresetActive(pr)));
+    });
+    const customWrap = barEl.querySelector('.mo-custom-k');
+    if (customWrap) customWrap.classList.toggle('is-dim', adminMonthlyGcMode === 'weight_usd');
+    const hintEl = barEl.querySelector('#monthlyWeightEqHint');
+    if (hintEl) hintEl.textContent = eqTxt;
+    return;
+  }
+
+  barEl.innerHTML =
+    '<div class="mo-weight-left">' +
+      '<span class="mo-weight-lbl">' + esc(zh ? '池折算权重' : 'Pool weight') + '</span>' +
+      '<span class="quota-scope-tabs" role="tablist">' +
+        presets.map((pr) =>
+          '<button type="button" class="quota-scope-tab' + (isPresetActive(pr) ? ' is-active' : '') + '" data-mo-preset="' + pr.key + '" title="' + esc(zh ? pr.tipZh : pr.tipEn) + '">' +
+            esc(zh ? pr.zh : pr.en) +
+          '</button>',
+        ).join('') +
+      '</span>' +
+    '</div>' +
+    '<div class="mo-weight-right">' +
+      '<label class="mo-custom-k mono' + (adminMonthlyGcMode === 'weight_usd' ? ' is-dim' : '') + '" title="' + esc(zh ? '自定义 1% Gemini 周池相当于多少倍 1% Claude 周池（0.5 – 50）' : 'Custom equivalence: 1% Gemini weekly pool = K × 1% Claude weekly pool') + '">' +
+        '<span>1% G =</span>' +
+        '<input type="number" id="monthlyCustomKInput" class="mono mo-k-input" min="0.5" max="50" step="0.5" value="' + esc(String(adminMonthlyGcWeight)) + '" aria-label="' + esc(zh ? 'Gemini 与 Claude 池折算系数 K' : 'Gemini to Claude pool weight K') + '" />' +
+        '<span>× 1% C</span>' +
+      '</label>' +
+      '<span class="mo-eq-hint mono" id="monthlyWeightEqHint">' + esc(eqTxt) + '</span>' +
+    '</div>';
+}
+
+function renderMonthlySnapshotsView(episodes, opts = {}) {
   const listEl = document.getElementById('adminSnapshotsList');
   const countEl = document.getElementById('adminSnapshotsCount');
+  const barEl = document.getElementById('adminMonthlyWeightBar');
   if (!listEl) return;
 
   const zh = lang === 'zh';
+  const monthlyRes = computeMonthlyPoolShares(episodes, {
+    mode: adminMonthlyGcMode,
+    geminiWeight: adminMonthlyGcWeight,
+    timezoneOffsetMin: boardTzOffsetMin,
+    activeMembers: adminMembersCache || [],
+    monthlyPlanCost: adminMonthlyPlanCost,
+  });
+
+  if (barEl) {
+    barEl.style.display = 'flex';
+    syncMonthlyWeightBarUi(monthlyRes, opts);
+  }
+
+  const months = Array.isArray(monthlyRes.months) ? monthlyRes.months : [];
+  if (countEl) {
+    if (months.length > 0) {
+      countEl.style.display = 'inline-flex';
+      countEl.textContent = zh ? '共 ' + months.length + ' 个月' : months.length + ' mo' + (months.length > 1 ? 's' : '');
+    } else {
+      countEl.style.display = 'none';
+    }
+  }
+
+  if (!months.length) {
+    listEl.innerHTML =
+      '<div class="wk-snap-empty">' +
+        esc(zh
+          ? '暂无可汇总的月度数据。成员同步用量与订阅额度后，系统将自动按周封存并在此汇总每人每月的真实综合占比。'
+          : 'No monthly data yet. Once weekly usage snapshots are recorded, monthly member true shares appear here automatically.') +
+      '</div>';
+    return;
+  }
+
+  listEl.innerHTML = months.map((mo) => {
+    const monthTitle = zh
+      ? mo.year + ' 年 ' + String(mo.month).padStart(2, '0') + ' 月'
+      : new Date(Date.UTC(mo.year, mo.month - 1, 1)).toLocaleString('en-US', { month: 'short', year: 'numeric', timeZone: 'UTC' });
+    const spanTxt = fmtMonthlyDateSpan(mo.windowStartMs, mo.windowEndMs, boardTzOffsetMin);
+    const cycleBadge = '<span class="ntag ntag-gray mono">' +
+      esc(zh ? '含 ' + mo.cycleCount + ' 周' + (spanTxt ? ' · ' + spanTxt : '') : mo.cycleCount + ' wk' + (mo.cycleCount > 1 ? 's' : '') + (spanTxt ? ' · ' + spanTxt : '')) +
+      '</span>';
+    const statusBadge = mo.hasCurrent
+      ? '<span class="ntag ntag-good">' + esc(zh ? '含本周实时' : 'Includes live wk') + '</span>'
+      : '<span class="ntag ntag-ver">' + esc(zh ? '已封存月度' : 'Sealed month') + '</span>';
+    const fallbackBadge = mo.hasBucketFallback
+      ? '<span class="ntag ntag-gray">' + esc(zh ? '含账单回溯周' : 'Includes 7d rollup') + '</span>'
+      : '';
+    const tierBadge = mo.planTier ? '<span class="mq-tier-pill">' + esc(mo.planTier) + '</span>' : '';
+
+    const summaryChips = [];
+    if (mo.geminiAvailableWeeks > 0 || mo.geminiPoolConsumedPct > 0) {
+      summaryChips.push((zh ? 'Gemini 累计 ' : 'Gemini sum ') + mo.geminiPoolConsumedPct + '%');
+    }
+    if (mo.claudeAvailableWeeks > 0 || mo.claudePoolConsumedPct > 0) {
+      summaryChips.push((zh ? 'Claude 累计 ' : 'Claude sum ') + mo.claudePoolConsumedPct + '%');
+    }
+    if (mo.totalUsd > 0) {
+      summaryChips.push(fmtUsd(mo.totalUsd));
+    }
+    const summaryRightHtml = summaryChips.length > 0
+      ? '<div class="mo-card-totals mono">' + summaryChips.map((c) => '<span class="wk-snap-chip">' + esc(c) + '</span>').join('<span class="wk-snap-sep">·</span>') + '</div>'
+      : '';
+
+    let segSum = 0;
+    const segsHtml = (mo.members || []).map((mr) => {
+      const w = Number(mr.combinedSharePct) || 0;
+      if (!(w > 0)) return '';
+      const clamped = Math.max(0, Math.min(100 - segSum, w));
+      segSum += clamped;
+      const tip = mr.name + ' ' + mr.combinedSharePct.toFixed(1) + '% (G ' + mr.geminiUsedPct + '% · C ' + mr.claudeUsedPct + '%)';
+      return '<div class="quota-budget-seg" style="width:' + roundQuota1(clamped) + '%;background:' + esc(mr.color || 'var(--primary)') + '" title="' + esc(tip) + '"></div>';
+    }).join('');
+
+    const rowsHtml = (mo.members || []).map((mr, idx) => {
+      const hasAny = mr.rawScore > 0 || mr.geminiUsedPct > 0 || mr.claudeUsedPct > 0 || mr.usd > 0 || mr.tokens > 0 || mr.steps > 0;
+      const shareStr = mr.rawScore > 0 && mr.combinedSharePct < 0.1
+        ? '<0.1%'
+        : mr.combinedSharePct.toFixed(1) + '%';
+      const barPct = mr.rawScore > 0 ? Math.max(1.5, Math.min(100, mr.combinedSharePct)) : 0;
+      const inactiveTag = !mr.active ? '<span class="ntag ntag-gray">' + esc(zh ? '已停用' : 'inactive') + '</span>' : '';
+      const zeroTag = mr.isZeroQuota ? '<span class="ntag ntag-gray">0%</span>' : '';
+
+      const gSub = mr.geminiUsedPct > 0
+        ? (zh ? '（占G ' + mr.geminiSharePct + '%）' : ' (' + mr.geminiSharePct + '% G)')
+        : '';
+      const cSub = mr.claudeUsedPct > 0
+        ? (zh ? '（占C ' + mr.claudeSharePct + '%）' : ' (' + mr.claudeSharePct + '% C)')
+        : '';
+      const gPill = '<span class="mo-pool-pill' + (mr.geminiUsedPct > 0 ? '' : ' is-idle') + '">' +
+        esc((zh ? 'G 累计 ' : 'G ') + mr.geminiUsedPct + '%' + gSub) +
+      '</span>';
+      const cPill = '<span class="mo-pool-pill' + (mr.claudeUsedPct > 0 ? ' is-claude' : ' is-idle') + '">' +
+        esc((zh ? 'C 累计 ' : 'C ') + mr.claudeUsedPct + '%' + cSub) +
+      '</span>';
+
+      const detailParts = [];
+      if (mr.planCostShare !== null && mr.planCostShare > 0) {
+        detailParts.push((zh ? '分摊 ' : 'Split ') + fmtMoney(mr.planCostShare, adminMonthlyPlanCurrency));
+      }
+      if (mr.usd > 0 || mr.tokens > 0 || mr.steps > 0) {
+        detailParts.push((zh ? '参考 ' : 'Ref ') + fmtUsd(mr.usd));
+        detailParts.push(fmtTok(mr.tokens));
+        detailParts.push(mr.steps + (zh ? ' 轮' : ' st'));
+      } else if (!hasAny) {
+        detailParts.push(zh ? '无消耗' : 'idle');
+      }
+
+      return '<div class="mo-mrow' + (hasAny ? '' : ' is-idle') + '">' +
+        '<div class="mo-mcol-who">' +
+          '<span class="mo-rank mono">' + (idx + 1) + '</span>' +
+          '<span class="dot" style="width:8px;height:8px;background:' + esc(mr.color || 'var(--primary)') + ';flex-shrink:0"></span>' +
+          '<span class="wk-snap-mname-txt">' + esc(mr.name) + '</span>' +
+          inactiveTag + zeroTag +
+        '</div>' +
+        '<div class="mo-mcol-pools mono">' + gPill + cPill + '</div>' +
+        '<div class="mo-mcol-meta mono">' + esc(detailParts.join(' · ')) + '</div>' +
+        '<div class="mo-mcol-share mono">' +
+          '<div class="mo-mini-track"><div class="mo-mini-fill" style="width:' + barPct + '%;background:' + esc(mr.color || 'var(--primary)') + '"></div></div>' +
+          '<strong class="mo-share-val">' + esc(shareStr) + '</strong>' +
+        '</div>' +
+      '</div>';
+    }).join('');
+
+    return '<div class="wk-snap-card mo-snap-card' + (mo.hasCurrent ? ' is-current' : '') + '">' +
+      '<div class="wk-snap-card-head">' +
+        '<div class="wk-snap-card-title-grp">' +
+          '<span class="wk-snap-range mono">' + esc(monthTitle) + '</span>' +
+          cycleBadge +
+          statusBadge +
+          fallbackBadge +
+          tierBadge +
+        '</div>' +
+        summaryRightHtml +
+      '</div>' +
+      '<div class="quota-budget-track wk-snap-bar">' + segsHtml + '</div>' +
+      '<div class="mo-member-list">' + rowsHtml + '</div>' +
+    '</div>';
+  }).join('');
+}
+
+function renderWeeklySnapshotsPanel(opts = {}) {
+  const viewTabsEl = document.getElementById('adminSnapshotsViewTabs');
+  const tabsEl = document.getElementById('adminSnapshotsPoolTabs');
+  const listEl = document.getElementById('adminSnapshotsList');
+  const countEl = document.getElementById('adminSnapshotsCount');
+  const headEl = document.getElementById('adminSnapshotsHeading');
+  const introEl = document.getElementById('adminSnapshotsIntro');
+  const weightBarEl = document.getElementById('adminMonthlyWeightBar');
+  if (!listEl) return;
+
+  const zh = lang === 'zh';
+  const viewTabs = [
+    { key: 'weekly', zh: '按周快照', en: 'Weekly' },
+    { key: 'monthly', zh: '按月汇总', en: 'Monthly' },
+  ];
+  if (viewTabsEl) {
+    viewTabsEl.innerHTML =
+      '<span class="quota-scope-tabs" role="tablist">' +
+        viewTabs.map((vt) =>
+          '<button type="button" class="quota-scope-tab' + (adminSnapshotViewMode === vt.key ? ' is-active' : '') + '" data-snap-view="' + vt.key + '">' +
+            esc(zh ? vt.zh : vt.en) +
+          '</button>',
+        ).join('') +
+      '</span>';
+  }
+
+  const episodes = Array.isArray(adminQuotaHistory?.episodes) ? adminQuotaHistory.episodes : [];
+
+  if (adminSnapshotViewMode === 'monthly') {
+    if (headEl) headEl.textContent = zh ? '月度成员真实占比' : 'Monthly member true shares';
+    if (introEl) {
+      introEl.textContent = zh
+        ? '按各周周期中点归属自然月，累计每人消耗的 Gemini 与 Claude 周池百分比并折算月度真实占比：综合得分 = K × Gemini% + Claude%（既避免 Claude 小池高占比喧宾夺主，又体现其稀缺价值）。'
+        : 'Groups weekly cycles into calendar months by cycle midpoint and combines cumulative Gemini & Claude pool % via Score = K × Gemini% + Claude% (balancing pool capacity with Claude scarcity).';
+    }
+    if (tabsEl) tabsEl.style.display = 'none';
+    renderMonthlySnapshotsView(episodes, opts);
+    return;
+  }
+
+  if (headEl) headEl.textContent = t('snapshotsHead');
+  if (introEl) introEl.textContent = t('snapshotsIntro');
+  if (weightBarEl) weightBarEl.style.display = 'none';
+  if (tabsEl) tabsEl.style.display = '';
+
   const filterTabs = [
     { key: 'all', zh: '双池总览', en: 'All pools' },
     { key: 'gemini', zh: 'Gemini 池', en: 'Gemini' },
@@ -2721,7 +2981,6 @@ function renderWeeklySnapshotsPanel() {
       '</span>';
   }
 
-  const episodes = Array.isArray(adminQuotaHistory?.episodes) ? adminQuotaHistory.episodes : [];
   if (countEl) {
     if (episodes.length > 0) {
       countEl.style.display = 'inline-flex';
@@ -2906,6 +3165,52 @@ function renderWeeklySnapshotsPanel() {
     '</div>';
   }).join('');
 }
+
+document.getElementById('adminSnapshotsViewTabs')?.addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-snap-view]');
+  if (!btn) return;
+  const next = btn.getAttribute('data-snap-view') === 'monthly' ? 'monthly' : 'weekly';
+  if (next !== adminSnapshotViewMode) {
+    adminSnapshotViewMode = next;
+    try { localStorage.setItem('agf_snap_view', next); } catch {}
+    renderWeeklySnapshotsPanel();
+  }
+});
+
+document.getElementById('adminMonthlyWeightBar')?.addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-mo-preset]');
+  if (!btn) return;
+  const preset = btn.getAttribute('data-mo-preset') || '6';
+  if (preset === 'weight_usd') {
+    adminMonthlyGcMode = 'weight_usd';
+    try { localStorage.setItem('agf_monthly_gc_mode', 'weight_usd'); } catch {}
+  } else {
+    const nextK = Number(preset);
+    if (Number.isFinite(nextK) && nextK > 0) {
+      adminMonthlyGcMode = 'ratio';
+      adminMonthlyGcWeight = nextK;
+      try {
+        localStorage.setItem('agf_monthly_gc_mode', 'ratio');
+        localStorage.setItem('agf_monthly_gc_k', String(nextK));
+      } catch {}
+    }
+  }
+  renderWeeklySnapshotsPanel();
+});
+
+document.getElementById('adminMonthlyWeightBar')?.addEventListener('input', (e) => {
+  const inp = e.target.closest('#monthlyCustomKInput');
+  if (!inp) return;
+  const raw = Number(inp.value);
+  if (!Number.isFinite(raw) || raw < 0.1 || raw > 100) return;
+  adminMonthlyGcMode = 'ratio';
+  adminMonthlyGcWeight = Math.round(raw * 100) / 100;
+  try {
+    localStorage.setItem('agf_monthly_gc_mode', 'ratio');
+    localStorage.setItem('agf_monthly_gc_k', String(adminMonthlyGcWeight));
+  } catch {}
+  renderWeeklySnapshotsPanel({ preserveInput: true });
+});
 
 document.getElementById('adminSnapshotsPoolTabs')?.addEventListener('click', (e) => {
   const btn = e.target.closest('button[data-snap-pool]');
