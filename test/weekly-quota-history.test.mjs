@@ -1036,6 +1036,22 @@ test('computeMonthlyPoolShares: balances Gemini & Claude capacity/scarcity acros
   assert.equal(novById.old_tom.active, false);
   assert.equal(novById.sakura, undefined, 'Post-month newcomer marked neutral across all November pools should be omitted');
 
+  // 3b. Paid billing day (`billingDay: 16`): groups Nov 16-23 and Dec 7-14 into [11/16, 12/16),
+  // while Dec 28 - Jan 4 belongs to [12/16, 01/16).
+  const resDay16 = computeMonthlyPoolShares(episodes, {
+    mode: 'ratio',
+    geminiWeight: 6,
+    billingDay: 16,
+    timezoneOffsetMin: 480,
+    activeMembers,
+  });
+  assert.equal(resDay16.billingDay, 16);
+  assert.equal(resDay16.months.length, 2);
+  assert.equal(resDay16.months[0].monthKey, '2026-12-16');
+  assert.equal(resDay16.months[0].cycleCount, 1);
+  assert.equal(resDay16.months[1].monthKey, '2026-11-16');
+  assert.equal(resDay16.months[1].cycleCount, 2);
+
   // 4. Verify dashboard HTML/JS bundle includes monthly UI controls, zero text-overflow: ellipsis, and identical serialized function
   const html = renderDashboardHtml({ boardTitle: 'Monthly Share UI Test' });
   const js = renderDashboardJs();
@@ -1045,6 +1061,10 @@ test('computeMonthlyPoolShares: balances Gemini & Claude capacity/scarcity acros
   assert.ok(js.includes('data-snap-view'));
   assert.ok(js.includes('data-mo-preset'));
   assert.ok(js.includes('monthlyCustomKInput'));
+  assert.ok(js.includes('monthlyBillingDayInput'));
+  assert.ok(js.includes('fmtBillingCycleWindow'));
+  assert.ok(!js.includes('ep.planTier ? \'<span class="mq-tier-pill">'));
+  assert.ok(!js.includes('mo.planTier ? \'<span class="mq-tier-pill">'));
 
   for (const m of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) {
     new vm.Script(m[1]);

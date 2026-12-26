@@ -175,14 +175,20 @@ export function computeInverseQuotaAllocation(entries = [], minFloorPct = 5) {
  * In `mode === 'weight_usd'`, `Score_i = sum_w(weightUsd_{i,w})` (quota-multiplier-weighted USD,
  * falling back cleanly to display USD -> pool ratio -> tokens -> steps when needed).
  *
- * Weekly episodes are attributed to calendar months (`YYYY-MM` in `timezoneOffsetMin`) by their
- * 7-day cycle midpoint `(startMs + endMs) / 2`, so every cycle belongs deterministically to the
- * month containing the majority (>= 84h) of its window and never shifts months on reset/sealing.
+ * Weekly episodes are attributed to monthly paid billing cycles (`[MM/DD, next MM/DD)` in
+ * `timezoneOffsetMin`, anchored on `billingDay` / `cycleResetDay` 1..31) by their 7-day cycle
+ * midpoint `(startMs + endMs) / 2`, so every cycle belongs deterministically to the billing month
+ * containing the majority (>= 84h) of its window and never shifts periods on reset/sealing.
  */
 export function computeMonthlyPoolShares(episodes = [], opts = {}) {
   const HALF_WEEK_MS = 3.5 * 86_400_000;
   const r1 = (n) => Math.round((Number(n) || 0) * 10) / 10;
   const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const clampDay = (year, month0, targetDay) => {
+    const maxD = new Date(Date.UTC(year, month0 + 1, 0)).getUTCDate();
+    return Math.min(Math.max(1, targetDay), maxD);
+  };
 
   const cleanMode = opts && opts.mode === 'weight_usd' ? 'weight_usd' : 'ratio';
   const rawK = Number(opts?.geminiWeight);
@@ -190,6 +196,11 @@ export function computeMonthlyPoolShares(episodes = [], opts = {}) {
     Number.isFinite(rawK) && rawK > 0
       ? Math.min(100, Math.max(0.1, Math.round(rawK * 100) / 100))
       : 6;
+  const rawBillingDay = Number(opts?.billingDay ?? opts?.cycleResetDay);
+  const billingDay =
+    Number.isFinite(rawBillingDay) && rawBillingDay >= 1
+      ? Math.min(31, Math.max(1, Math.floor(rawBillingDay)))
+      : 1;
   const tzMin = Number.isFinite(Number(opts?.timezoneOffsetMin))
     ? Number(opts.timezoneOffsetMin)
     : 480;
@@ -311,20 +322,42 @@ export function computeMonthlyPoolShares(episodes = [], opts = {}) {
 
     const localDt = new Date(anchorMs + tzOffMs);
     if (Number.isNaN(localDt.getTime())) continue;
-    const year = localDt.getUTCFullYear();
-    const month = localDt.getUTCMonth() + 1;
-    const monthKey = year + '-' + String(month).padStart(2, '0');
+    const ay = localDt.getUTCFullYear();
+    const am = localDt.getUTCMonth();
+    const ad = localDt.getUTCDate();
+    const thisStartDay = clampDay(ay, am, billingDay);
+    let cy = ay;
+    let cm = am;
+    if (ad < thisStartDay) {
+      cm -= 1;
+      if (cm < 0) {
+        cm = 11;
+        cy -= 1;
+      }
+    }
+    const startDay = clampDay(cy, cm, billingDay);
+    const ny = cm === 11 ? cy + 1 : cy;
+    const nm = (cm + 1) % 12;
+    const nextDay = clampDay(ny, nm, billingDay);
+    const billingStartMs = Date.UTC(cy, cm, startDay, 0, 0, 0) - tzOffMs;
+    const billingEndMs = Date.UTC(ny, nm, nextDay, 0, 0, 0) - tzOffMs;
+    const year = cy;
+    const month = cm + 1;
+    const monthKey =
+      billingDay === 1
+        ? year + '-' + pad2(month)
+        : year + '-' + pad2(month) + '-' + pad2(startDay);
 
     let grp = monthBuckets.get(monthKey);
     if (!grp) {
-      grp = { monthKey, year, month, episodes: [] };
+      grp = { monthKey, year, month, startDay, billingStartMs, billingEndMs, episodes: [] };
       monthBuckets.set(monthKey, grp);
     }
     grp.episodes.push({ ep, startMs, endMs, gAvail, cAvail, tAvail });
   }
 
-  const sortedGroups = Array.from(monthBuckets.values()).sort((a, b) =>
-    b.monthKey.localeCompare(a.monthKey),
+  const sortedGroups = Array.from(monthBuckets.values()).sort(
+    (a, b) => b.billingStartMs - a.billingStartMs || b.monthKey.localeCompare(a.monthKey),
   );
 
   const months = sortedGroups.map((grp) => {
@@ -613,6 +646,9 @@ export function computeMonthlyPoolShares(episodes = [], opts = {}) {
       monthKey: grp.monthKey,
       year: grp.year,
       month: grp.month,
+      billingDay,
+      billingStartMs: grp.billingStartMs,
+      billingEndMs: grp.billingEndMs,
       cycleCount: grp.episodes.length,
       sealedCount,
       hasCurrent,
@@ -641,6 +677,7 @@ export function computeMonthlyPoolShares(episodes = [], opts = {}) {
   return {
     mode: cleanMode,
     geminiWeight: k,
+    billingDay,
     fullPoolGeminiSharePct,
     fullPoolClaudeSharePct,
     months,

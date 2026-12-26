@@ -265,6 +265,8 @@ let adminMonthlyGcWeight = (() => {
 })();
 let adminMonthlyPlanCost = 0;
 let adminMonthlyPlanCurrency = 'USD';
+let adminBillingResetDay = 1;
+let adminBillingDaySaveTimer = null;
 let adminPricingTable = [];
 let adminCustomPricing = {};
 let adminQuotaMultipliers = {};
