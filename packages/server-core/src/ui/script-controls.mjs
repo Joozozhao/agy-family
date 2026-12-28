@@ -720,12 +720,12 @@ function syncRulesControlsUi() {
   document.getElementById('clearMinClientVerBtn')?.addEventListener('click', markRulesDirty);
 })();
 
-const ALLOWED_REFRESH_SECS = [0, 5, 10, 15, 30, 60, 300];
+const ALLOWED_REFRESH_SECS = [0, 5, 10, 15, 30, 60, 120, 300];
 let autoRefreshSec = (() => {
   const raw = localStorage.getItem('agf_refresh_sec');
-  if (raw === null || raw === '') return 30;
+  if (raw === null || raw === '') return 120;
   const n = Number(raw);
-  return ALLOWED_REFRESH_SECS.includes(n) ? n : 30;
+  return ALLOWED_REFRESH_SECS.includes(n) ? n : 120;
 })();
 let autoRefreshTimer = null;
 let lastBoardFetchedAt = 0;
@@ -747,8 +747,8 @@ function formatRefreshLabel(sec) {
 
 function computeEffectiveRefreshDelayMs() {
   let delayMs = autoRefreshSec * 1000;
-  if (Date.now() - lastUserInteractionAt > 300_000 && delayMs < 30_000) {
-    delayMs = 30_000;
+  if (Date.now() - lastUserInteractionAt > 300_000 && delayMs > 0 && delayMs < 300_000) {
+    delayMs = 300_000;
   }
   if (typeof consecutiveBoardErrors === 'number' && consecutiveBoardErrors > 0) {
     delayMs = Math.min(300_000, delayMs * Math.pow(2, Math.min(consecutiveBoardErrors, 4)));
@@ -794,7 +794,7 @@ function maybeWakeAutoRefresh() {
 
 document.getElementById('autoRefreshSelect')?.addEventListener('change', (ev) => {
   const n = Number(ev.target.value);
-  autoRefreshSec = ALLOWED_REFRESH_SECS.includes(n) ? n : 30;
+  autoRefreshSec = ALLOWED_REFRESH_SECS.includes(n) ? n : 120;
   localStorage.setItem('agf_refresh_sec', String(autoRefreshSec));
   showToast(
     autoRefreshSec > 0

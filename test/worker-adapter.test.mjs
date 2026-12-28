@@ -614,3 +614,84 @@ test('device slot recovery on invite rotation & single-device removal, no-op quo
   assert.equal(lookupRates('totally-unlisted-9999', { useLocalSources: false, fallback: false }), null);
   assert.equal(lookupRates('totally-unlisted-9999', { useLocalSources: false, fallback: true }).isFallback, true);
 });
+
+test('Worker /api/board short-TTL cache serves 200 and ETag 304 without reading usage_buckets, and invalidates on sync & admin writes', async (t) => {
+  const DB = createMockD1Binding();
+  t.after(() => DB.close());
+  const sqlLog = [];
+  const origPrepare = DB.prepare.bind(DB);
+  DB.prepare = (sql) => {
+    sqlLog.push(sql.trim());
+    return origPrepare(sql);
+  };
+
+  const env = { DB, AGY_FAMILY_ADMIN_KEY: 'cache-test-key' };
+  const base = 'https://cache.agy.workers.dev';
+  const req = (path, init = {}) => workerEntry.fetch(new Request(`${base}${path}`, init), env);
+
+  const createRes = await req('/api/admin/members', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Admin-Key': 'cache-test-key' },
+    body: JSON.stringify({ name: 'CacheTester', role: 'manager' }),
+  });
+  assert.equal(createRes.status, 201);
+  const { token } = await createRes.json();
+
+  const countBucketReads = () => sqlLog.filter((s) => s.includes('FROM usage_buckets')).length;
+
+  // First /api/board call populates the cache (reads usage_buckets once)
+  sqlLog.length = 0;
+  const b1 = await req('/api/board?period=today', { headers: { Authorization: `Bearer ${token}` } });
+  assert.equal(b1.status, 200);
+  const etag1 = b1.headers.get('etag');
+  assert.ok(etag1);
+  assert.equal(countBucketReads(), 1);
+
+  // Second /api/board call hits cache (zero usage_buckets reads)
+  sqlLog.length = 0;
+  const b2 = await req('/api/board?period=today', { headers: { Authorization: `Bearer ${token}` } });
+  assert.equal(b2.status, 200);
+  assert.equal(countBucketReads(), 0);
+
+  // ETag conditional request returns 304 with zero usage_buckets reads
+  sqlLog.length = 0;
+  const b3 = await req('/api/board?period=today', {
+    headers: { Authorization: `Bearer ${token}`, 'If-None-Match': etag1 },
+  });
+  assert.equal(b3.status, 304);
+  assert.equal(countBucketReads(), 0);
+
+  // POST /api/sync invalidates cache immediately so next /api/board reads fresh data
+  const syncRes = await req('/api/sync', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({
+      deviceId: 'dev_cache_1',
+      syncedAt: Date.now(),
+      usageThroughAt: Date.now(),
+      buckets: [],
+      odometer: { dbFiles: 1, allTimeSteps: 1, allTimeTokens: 10 },
+    }),
+  });
+  assert.equal(syncRes.status, 200);
+
+  sqlLog.length = 0;
+  const b4 = await req('/api/board?period=today', { headers: { Authorization: `Bearer ${token}` } });
+  assert.equal(b4.status, 200);
+  assert.equal(countBucketReads(), 1);
+
+  // Admin PATCH invalidates cache too
+  const patchRes = await req('/api/admin/settings', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', 'X-Admin-Key': 'cache-test-key' },
+    body: JSON.stringify({ boardTitle: 'Updated Cache Title' }),
+  });
+  assert.equal(patchRes.status, 200);
+
+  sqlLog.length = 0;
+  const b5 = await req('/api/board?period=today', { headers: { Authorization: `Bearer ${token}` } });
+  assert.equal(b5.status, 200);
+  assert.equal(countBucketReads(), 1);
+  const json5 = await b5.json();
+  assert.equal(json5.boardTitle, 'Updated Cache Title');
+});

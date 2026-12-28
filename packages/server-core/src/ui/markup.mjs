@@ -27,8 +27,9 @@ export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER
         <option value="5">5s</option>
         <option value="10">10s</option>
         <option value="15">15s</option>
-        <option value="30" selected>30s</option>
+        <option value="30">30s</option>
         <option value="60">1m</option>
+        <option value="120" selected>2m</option>
         <option value="300">5m</option>
         <option value="0">关闭</option>
       </select>

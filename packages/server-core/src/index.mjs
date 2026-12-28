@@ -59,6 +59,27 @@ async function computeBoardEtag(payload, now) {
 
 export { SERVER_VERSION };
 
+const BOARD_CACHE_MAX_ENTRIES = 24;
+const boardCacheByDb = new WeakMap();
+
+function getBoardCache(db) {
+  const key = db?.d1Ref || db;
+  if (!key || typeof key !== 'object') return null;
+  let cache = boardCacheByDb.get(key);
+  if (!cache) {
+    cache = new Map();
+    boardCacheByDb.set(key, cache);
+  }
+  return cache;
+}
+
+function invalidateBoardCache(db) {
+  const key = db?.d1Ref || db;
+  if (!key || typeof key !== 'object') return;
+  const cache = boardCacheByDb.get(key);
+  if (cache) cache.clear();
+}
+
 export function createApp({
   db,
   adminKey = '',
@@ -69,6 +90,7 @@ export function createApp({
   fetchFn = globalThis.fetch,
   nowFn = () => Date.now(),
   autoMigrate = true,
+  boardCacheTtlMs = runtime === 'cloudflare-workers' ? 60_000 : 0,
   authRateLimit = { maxFailures: 5, windowMs: 120_000, lockMs: 60_000 },
 } = {}) {
   let migrated = false;
@@ -230,6 +252,25 @@ export function createApp({
         const source = USAGE_SOURCES.includes(url.searchParams.get('source'))
           ? url.searchParams.get('source')
           : 'all';
+        const allowCors = settings.boardAccessMode !== 'cli-only';
+        const useCache = Number(boardCacheTtlMs) > 0;
+        const cache = useCache ? getBoardCache(db) : null;
+        const viewerScope = access.viewer.isAdmin
+          ? 'admin'
+          : access.viewer.authenticated && access.viewer.memberId
+            ? `member:${access.viewer.memberId}`
+            : 'public';
+        const cacheKey = `${period}|${from}|${to}|${source}|${viewerScope}|${settings.boardAccessMode}`;
+        if (cache) {
+          const hit = cache.get(cacheKey);
+          if (hit && Math.abs(now - hit.cachedAt) < Number(boardCacheTtlMs)) {
+            if (ifNoneMatchHits(request, hit.etag)) {
+              return jsonRes(null, 304, { ETag: hit.etag, Vary: 'Accept-Encoding' }, { allowCors });
+            }
+            return jsonRes(hit.payload, 200, { ETag: hit.etag, Vary: 'Accept-Encoding' }, { allowCors });
+          }
+          if (hit) cache.delete(cacheKey);
+        }
         const board = await buildBoardPayload(db, {
           period,
           from,
@@ -248,7 +289,13 @@ export function createApp({
           } : m);
         }
         const etag = await computeBoardEtag(payload, now);
-        const allowCors = settings.boardAccessMode !== 'cli-only';
+        if (cache) {
+          if (cache.size >= BOARD_CACHE_MAX_ENTRIES) {
+            const firstKey = cache.keys().next().value;
+            if (firstKey !== undefined) cache.delete(firstKey);
+          }
+          cache.set(cacheKey, { cachedAt: now, etag, payload });
+        }
         if (ifNoneMatchHits(request, etag)) {
           return jsonRes(null, 304, { ETag: etag, Vary: 'Accept-Encoding' }, { allowCors });
         }
@@ -331,10 +378,16 @@ export function createApp({
       }
 
       const syncRes = await handleSyncRoute({ request, url, path, now, ctx });
-      if (syncRes) return syncRes;
+      if (syncRes) {
+        if (!isGetOrHead && syncRes.status < 400) invalidateBoardCache(db);
+        return syncRes;
+      }
 
       const adminRes = await handleAdminRoute({ request, url, path, now, ctx });
-      if (adminRes) return adminRes;
+      if (adminRes) {
+        if (!isGetOrHead && adminRes.status < 400) invalidateBoardCache(db);
+        return adminRes;
+      }
 
       return jsonRes({ error: 'Not found.' }, 404);
     };

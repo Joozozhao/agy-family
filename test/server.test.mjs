@@ -1471,12 +1471,12 @@ test('master subscription quota: only manager or admin API updates master quota,
   assert.equal(rightJson.masterSubscriptionQuota.planTier, 'Google AI Pro');
   assert.equal(rightJson.masterSubscriptionQuota.gemini.fiveHourPct, 66);
 
-  // 5. HTML exposes Master Subscription Quota UI, auto-refresh selector (default 30s), and DELETE clears it cleanly
+  // 5. HTML exposes Master Subscription Quota UI, auto-refresh selector (default 2m), and DELETE clears it cleanly
   const html = await (await req('/')).text();
   assert.ok(html.includes('masterQuotaBtn'));
   assert.ok(html.includes('pane-master'));
   assert.ok(html.includes('id="autoRefreshSelect"'));
-  assert.ok(html.includes('<option value="30" selected>30s</option>'));
+  assert.ok(html.includes('<option value="120" selected>2m</option>'));
 
   const clr = await (await req('/api/admin/master-quota', { method: 'DELETE', headers: adminHeaders })).json();
   assert.equal(clr.masterSubscriptionQuota.configured, false);
