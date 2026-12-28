@@ -7,6 +7,7 @@ import { readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve, win32 } from 'node:path';
 import { inspectHostedRootAuth, normalizeSha256Hex } from './account.mjs';
+import { absoluteProfilePath, acpDataDirs, physicalPath, readAcpProfiles } from './acp-profiles.mjs';
 import { parseStepUsageMetadata } from './protobuf.mjs';
 import { loadSqliteAsync } from './quiet-sqlite-warning.mjs';
 import { isHostedUsageSource } from './usage-sources.mjs';
@@ -23,6 +24,26 @@ export const SCAN_CACHE_VERSION = 8;
 const STEP_USAGE_SQL =
   'SELECT metadata FROM steps WHERE step_type IN (15, 23) AND status IN (3, 5, 6, 7) AND metadata IS NOT NULL';
 
+// Both the read-only scanner and the CLI's Stop plugin target these exact profiles.
+export function t3Profiles(home = homedir(), { env = home === homedir() ? process.env : {}, onDiscoveryError = () => {} } = {}) {
+  const configured = env.T3CODE_HOME?.trim();
+  const base = configured || join(home, '.t3');
+  const profiles = [];
+  for (const state of configured ? ['userdata'] : ['userdata', 'dev']) {
+    const parent = join(base, state, 'providers', 'antigravity');
+    try {
+      for (const slot of readdirSync(parent, { withFileTypes: true })) {
+        if (slot.isDirectory() && /^[a-f0-9]{64}$/.test(slot.name)) {
+          profiles.push({ base, rootId: state + '/' + slot.name, dir: join(parent, slot.name) });
+        }
+      }
+    } catch (err) {
+      if (err.code !== 'ENOENT') onDiscoveryError(err);
+    }
+  }
+  return profiles;
+}
+
 export function defaultConversationRoots(home = homedir(), {
   platform = process.platform, env = home === homedir() ? process.env : {}, onDiscoveryError = () => {},
 } = {}) {
@@ -33,11 +54,11 @@ export function defaultConversationRoots(home = homedir(), {
   ];
 
   // Enumerate one level of managed slots; unrelated application data is outside the scan.
-  function addSlots(source, parent, suffix, slotPattern, prefix = '') {
+  function addOrcaSlots(parent, prefix = '') {
     try {
       for (const slot of readdirSync(parent, { withFileTypes: true })) {
-        if (slot.isDirectory() && slotPattern.test(slot.name)) {
-          roots.push({ source, rootId: prefix + slot.name, dir: join(parent, slot.name, ...suffix, 'conversations') });
+        if (slot.isDirectory() && /^[a-f0-9]{32}$/i.test(slot.name)) {
+          roots.push({ source: 'orca', rootId: prefix + slot.name, dir: join(parent, slot.name, 'conversations') });
         }
       }
     } catch (err) {
@@ -45,21 +66,28 @@ export function defaultConversationRoots(home = homedir(), {
     }
   }
 
-  let orcaDir = env.ORCA_USER_DATA_PATH;
-  if (!orcaDir) {
-    if (platform === 'darwin') orcaDir = join(home, 'Library', 'Application Support', 'orca');
-    if (platform === 'win32' && env.APPDATA) orcaDir = join(env.APPDATA, 'orca');
-    if (platform === 'linux') orcaDir = join(env.XDG_CONFIG_HOME || join(home, '.config'), 'orca');
-  }
+  let desktopOrca;
+  if (platform === 'darwin') desktopOrca = join(home, 'Library', 'Application Support', 'orca');
+  if (platform === 'win32' && env.APPDATA) desktopOrca = join(env.APPDATA, 'orca');
+  if (platform === 'linux') desktopOrca = join(env.XDG_CONFIG_HOME || join(home, '.config'), 'orca');
+  const remoteOrca = join(home, '.orca');
+  // Keep manual and hook scans identical when Orca injects a default path.
+  // An explicit override or a machine-specific profile selects only that root.
+  const explicitOrca = env.ORCA_USER_DATA_PATH?.trim();
+  const configuredOrca = (explicitOrca || env.ORCA_USER_DATA?.trim())?.replace(/^~(?=$|[\\/])/, () => home);
+  const runtimePath = !explicitOrca && configuredOrca && physicalPath(configuredOrca);
+  const useDefaults = !configuredOrca || (runtimePath &&
+    [desktopOrca, remoteOrca].some(dir => dir && physicalPath(dir) === runtimePath));
+  const orcaDir = useDefaults ? desktopOrca : configuredOrca;
   if (orcaDir) {
-    addSlots('orca', join(orcaDir, 'agy-sessions'), [], /^[a-f0-9]{32}$/);
+    addOrcaSlots(join(orcaDir, 'agy-sessions'));
     // Orca stages per-chat slots under GEMINI_HOME/sessions when Windows drives differ.
     if (platform === 'win32') {
       const userHome = env.USERPROFILE || (env.HOMEDRIVE && env.HOMEPATH ? env.HOMEDRIVE + env.HOMEPATH : home);
       const geminiDir = join(userHome, '.gemini');
       // Orca-owned Gemini homes live inside orcaDir and are already on its volume.
       if (win32.isAbsolute(win32.relative(geminiDir, orcaDir))) {
-        addSlots('orca', join(geminiDir, 'sessions'), [], /^[a-f0-9]{32}$/);
+        addOrcaSlots(join(geminiDir, 'sessions'));
       }
     }
     // Shared ACP homes used by older Orca builds.
@@ -67,19 +95,65 @@ export function defaultConversationRoots(home = homedir(), {
       roots.push({ source: 'orca', rootId: folder, dir: join(orcaDir, folder, 'antigravity-acp', 'conversations') });
     }
   }
-  const t3Home = env.T3CODE_HOME?.trim() || join(home, '.t3');
-  for (const state of env.T3CODE_HOME?.trim() ? ['userdata'] : ['userdata', 'dev']) {
-    addSlots('t3code', join(t3Home, state, 'providers', 'antigravity'), ['antigravity-acp'], /^[a-f0-9]{64}$/, state + '/');
+  // Remote Orca (including WSL) can coexist with a desktop profile. Keep
+  // desktop session IDs stable and let the desktop root win physical aliases.
+  if (useDefaults) addOrcaSlots(join(remoteOrca, 'agy-sessions'), '.orca/');
+  for (const { rootId, dir } of t3Profiles(home, { env, onDiscoveryError })) {
+    roots.push({ source: 't3code', rootId, dir: join(dir, 'antigravity-acp', 'conversations') });
   }
-  // Standalone ACP servers (e.g. the ACP registry binary) share a store across editors.
+  // Plain agy acp (including Paseo) shares the native CLI store above.
+  // Only independent stores need another billing source. Keep IDs stable
+  // when the same profile is reached through launch flags and environment.
   const defaultGemini = join(home, '.gemini');
-  const configuredGemini = env.GEMINI_HOME?.replace(/^~(?=$|[\\/])/, () => home);
-  for (const base of new Set([defaultGemini, configuredGemini].filter(Boolean))) {
-    const dir = resolve(base, 'antigravity-acp', 'conversations');
-    // A host can point GEMINI_HOME at its own managed profile.
-    if (!roots.some((root) => resolve(root.dir) === dir)) {
-      roots.push({ source: 'acp', rootId: base === defaultGemini ? 'default' : 'configured', dir });
+  const nativeDirs = roots.filter(r => !isHostedUsageSource(r.source)).map(r => r.dir);
+  const known = new Set(roots.map(root => resolve(root.dir)));
+  let canonicalNative;
+  function addAcp(dataDir, rootId) {
+    const dir = resolve(dataDir, 'conversations');
+    if (known.has(dir)) return;
+    let source = 'acp';
+    if (rootId !== 'default') {
+      const real = physicalPath(dir);
+      // Resolve ~/.gemini itself (dotfiles, volume aliases), but not links
+      // from native stores into a registered profile with a separate login.
+      if (!canonicalNative) {
+        const nativeHome = physicalPath(defaultGemini);
+        canonicalNative = new Set(nativeDirs.map(d => join(nativeHome, basename(dirname(d)), 'conversations')));
+      }
+      if (canonicalNative.has(real) || known.has(real)) return;
+      // A custom T3 base may only be visible via the provider's GEMINI_HOME
+      // in this process. Match t3Profiles so a later desktop scan is a delta.
+      if (inferHostedSourceFromRealPath(real) === 't3code') {
+        const profile = dirname(dirname(real));
+        const state = basename(resolve(profile, '../../..'));
+        if (state === 'userdata' || state === 'dev') {
+          source = 't3code';
+          rootId = state + '/' + basename(profile);
+        }
+      }
+      rootId ||= 'profile/' + createHash('sha256').update(real).digest('hex').slice(0, 16);
+      known.add(real);
     }
+    known.add(dir);
+    roots.push({ source, rootId, dir });
+  }
+  addAcp(join(defaultGemini, 'antigravity-acp'), 'default');
+  const profiles = readAcpProfiles(home, onDiscoveryError);
+  for (const profile of profiles) {
+    for (const appDir of acpDataDirs(profile)) addAcp(appDir);
+  }
+  // A profile with an explicit --app-data-dir must not pick up unrelated
+  // sibling stores just because the agent exports the same GEMINI_HOME.
+  const configuredGemini = (env.AGY_FAMILY_ACP_HOME || env.GEMINI_HOME)?.replace(/^~(?=$|[\\/])/, () => home);
+  if (configuredGemini && resolve(configuredGemini) !== resolve(defaultGemini) &&
+      !profiles.some(p => physicalPath(p.dir) === physicalPath(configuredGemini))) {
+    addAcp(join(configuredGemini, 'antigravity-acp'), 'configured');
+    addAcp(join(configuredGemini, 'antigravity-cli'));
+  }
+  const appData = (env.AGY_FAMILY_ACP_DATA || env.ANTIGRAVITY_HOME)?.trim();
+  if (appData) {
+    try { addAcp(absoluteProfilePath(appData, home)); }
+    catch (error) { onDiscoveryError(error); }
   }
   return roots;
 }
@@ -340,6 +414,8 @@ export async function scanLocalUsage({
   fileCache = null,
   expectedEmailHash = '',
   trustHostedSources = false,
+  trustVerifiedOrca = false,
+  hostedHistory = null,
   forceRead = false,
 } = {}) {
   const activeReader = reader || (await createNodeSqliteReader());
@@ -436,10 +512,8 @@ export async function scanLocalUsage({
   for (const { source, dir, authDir = dir, rootId = '' } of orderedRoots) {
     const isHosted = isHostedUsageSource(source);
     const matchesFilter = sourceFilter === 'all' || source === sourceFilter;
-    // Under bound mode, inspect hosted roots even on filtered scans so excluded hosted DBs
-    // (non-oauth, other-account, or skipped unverified/Orca) reserve their inodes in seenFileIds
-    // and cannot leak through hard links into a native root.
-    if (!matchesFilter && !(cleanExpected && isHosted)) continue;
+    // Hosted stores still own their files during a native-only scan.
+    if (!matchesFilter && !isHosted) continue;
     function reserveExcludedFile(file) {
       try {
         const path = join(dir, file);
@@ -476,8 +550,17 @@ export async function scanLocalUsage({
     }
     const filenames = fileEntries.map((f) => f.name);
 
+    if (!matchesFilter) {
+      // Reserve both hard links and symlink targets without reading the
+      // excluded source's credentials, metadata or cache.
+      filenames.forEach(reserveExcludedFile);
+      migratingFiles.forEach(reserveExcludedFile);
+      continue;
+    }
+    let excludedRanges;
     if (cleanExpected && isHosted) {
       const rootAuth = inspectHostedRootAuth(authDir);
+      if (filenames.length) excludedRanges = hostedHistory?.observe(authDir, rootAuth);
       if (rootAuth.kind === 'non-oauth') {
         // Explicit API key / Agent Platform profile: never part of the Google Family subscription pool.
         filenames.forEach(reserveExcludedFile);
@@ -491,34 +574,31 @@ export async function scanLocalUsage({
         continue;
       }
       if (source === 'orca') {
-        if (!trustHostedSources) {
+        if (!trustHostedSources && !(trustVerifiedOrca && rootAuth.kind === 'oauth')) {
           // Orca cannot prove per-step historical account ownership from its current token file alone;
           // skip by default under bound mode until the user explicitly opts in via trustHostedSources.
           filenames.forEach(reserveExcludedFile);
           migratingFiles.forEach(reserveExcludedFile);
-          if (matchesFilter && filenames.length > 0) {
+          if (filenames.length > 0) {
             skippedHostedDbs += filenames.length;
             skippedHostedSources.add('orca');
           }
           continue;
         }
-        if (!matchesFilter) continue;
         if (rootAuth.kind === 'oauth' && rootAuth.emailHash === cleanExpected) {
           verifiedHostedSources.add('orca');
         } else {
           unverifiedHostedSources.add('orca');
         }
       } else if (rootAuth.kind === 'oauth') {
-        if (!matchesFilter) continue;
         verifiedHostedSources.add(source);
       } else if (trustHostedSources) {
-        if (!matchesFilter) continue;
         // Keychain-backed hosted store explicitly opted in by the user; filtered via account-ledger.
         unverifiedHostedSources.add(source);
       } else {
         // Unverified hosted store under bound mode: skip safely without stalling native coverage/odometer.
         filenames.forEach(reserveExcludedFile);
-        if (matchesFilter && filenames.length > 0) {
+        if (filenames.length > 0) {
           skippedHostedDbs += filenames.length;
           skippedHostedSources.add(source);
         }
@@ -531,6 +611,7 @@ export async function scanLocalUsage({
       let stat;
       let fileId = fullPath;
       let fileSource = source;
+      let blocked = excludedRanges;
       let resolvedRealFile = null;
       try {
         stat = statSync(fullPath);
@@ -551,11 +632,12 @@ export async function scanLocalUsage({
             let fileAuth = null;
             if (cleanExpected) {
               fileAuth = inspectHostedRootAuth(dirname(realFile));
+              blocked = hostedHistory?.observe(dirname(realFile), fileAuth);
               if (fileAuth.kind === 'non-oauth' || (fileAuth.kind === 'oauth' && fileAuth.emailHash !== cleanExpected)) {
                 seenFileIds.add(fileId);
                 continue;
               }
-              if (inferredFileHosted === 'orca' && !trustHostedSources) {
+              if (inferredFileHosted === 'orca' && !trustHostedSources && !(trustVerifiedOrca && fileAuth.kind === 'oauth')) {
                 if (sourceFilter === 'all' || sourceFilter === 'orca') {
                   skippedHostedDbs += 1;
                   skippedHostedSources.add('orca');
@@ -649,7 +731,7 @@ export async function scanLocalUsage({
         nextCache[fullPath] = record;
         cachedDbs += 1;
         record.session = sessionKey(fileSource, file, rootId);
-        filesRead.push({ source: fileSource, file, rootId, record, birthtimeMs, mtimeMs });
+        filesRead.push({ source: fileSource, file, rootId, record, birthtimeMs, mtimeMs, blocked });
         continue;
       }
 
@@ -676,7 +758,7 @@ export async function scanLocalUsage({
           const record = { ...cached, source: fileSource, entries: [...cached.entries] };
           nextCache[fullPath] = record;
           record.session = sessionKey(fileSource, file, rootId);
-          filesRead.push({ source: fileSource, file, rootId, record, birthtimeMs, mtimeMs });
+          filesRead.push({ source: fileSource, file, rootId, record, birthtimeMs, mtimeMs, blocked });
           continue;
         }
       }
@@ -686,7 +768,7 @@ export async function scanLocalUsage({
         ...(cached?.watermark ? { watermark: cached.watermark } : {}) };
       if (readOk) nextCache[fullPath] = record;
       record.session = sessionKey(fileSource, file, rootId);
-      filesRead.push({ source: fileSource, file, rootId, record, birthtimeMs, mtimeMs });
+      filesRead.push({ source: fileSource, file, rootId, record, birthtimeMs, mtimeMs, blocked });
     }
   }
 
@@ -695,6 +777,7 @@ export async function scanLocalUsage({
   // Digests are already in the scanner cache; no additional per-step index is persisted here.
   function visitCountedSteps(visit) {
     const counted = (entry, session, file, fingerprint) => {
+      if (file.blocked?.some(([start, end]) => entry.ts > start && entry.ts <= end)) return;
       if (sourceFilter === 'all' || entry.source === sourceFilter) visit(entry, session, file, fingerprint);
     };
     for (const file of filesRead) {

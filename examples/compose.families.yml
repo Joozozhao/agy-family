@@ -1,0 +1,33 @@
+# Run from the repository root with -p agy-families --env-file examples/.env
+# Keep a separate public hostname, database and set of secrets for each board.
+x-board: &board
+  image: ghcr.io/xy-tuoren/agy-family:latest
+  restart: unless-stopped
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+
+services:
+  family-a:
+    <<: *board
+    ports: ["127.0.0.1:8787:8787"]
+    volumes: ["family_a_data:/data"]
+    environment:
+      BOARD_TITLE: "${TITLE_A:-Family A}"
+      AGY_FAMILY_ADMIN_KEY: "${ADMIN_KEY_A:?Set ADMIN_KEY_A}"
+      BOARD_VIEW_KEY: "${VIEW_KEY_A:?Set VIEW_KEY_A}"
+      PUBLIC_BASE_URL: "${URL_A:?Set URL_A}"
+      DB_PATH: /data/agy-family.db
+  family-b:
+    <<: *board
+    ports: ["127.0.0.1:8788:8787"]
+    volumes: ["family_b_data:/data"]
+    environment:
+      BOARD_TITLE: "${TITLE_B:-Family B}"
+      AGY_FAMILY_ADMIN_KEY: "${ADMIN_KEY_B:?Set ADMIN_KEY_B}"
+      BOARD_VIEW_KEY: "${VIEW_KEY_B:?Set VIEW_KEY_B}"
+      PUBLIC_BASE_URL: "${URL_B:?Set URL_B}"
+      DB_PATH: /data/agy-family.db
+
+volumes:
+  family_a_data:
+  family_b_data:

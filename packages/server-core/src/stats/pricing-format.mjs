@@ -20,11 +20,8 @@ import { invalidateWeeklyBaselines } from '../usage-coverage.mjs';
 export const HOUR_MS = 60 * 60 * 1000;
 export const DAY_MS = 24 * HOUR_MS;
 
-export function computeBucketCostParts(row, settings = {}) {
-  const inp = Math.max(0, Number(row.input_tokens) || 0);
-  const out = Math.max(0, Number(row.output_tokens) || 0);
-  const cached = Math.max(0, Number(row.cache_read_tokens) || 0);
-  const modName = normalizeModelName(row.model);
+function resolveBucketPricing(model, settings) {
+  const modName = normalizeModelName(model);
   const rate = lookupRates(modName, {
     customPricing: settings.customPricing || null,
     pricingCache: settings.pricingCache || null,
@@ -45,6 +42,31 @@ export function computeBucketCostParts(row, settings = {}) {
         quotaMultiplierSource: qm.source,
       }
     : null;
+  return { rate, qm, rateInfo };
+}
+
+// Each board calculation has a single pricing configuration. Resolve a model
+// once per pass, never sharing overrides across requests or across boards.
+export function createBucketPricer(settings = {}) {
+  const models = new Map();
+  return row => {
+    let pricing = models.get(row.model);
+    if (!pricing) {
+      pricing = resolveBucketPricing(row.model, settings);
+      models.set(row.model, pricing);
+    }
+    return priceBucket(row, pricing);
+  };
+}
+
+export function computeBucketCostParts(row, settings = {}) {
+  return priceBucket(row, resolveBucketPricing(row.model, settings));
+}
+
+function priceBucket(row, { rate, qm, rateInfo }) {
+  const inp = Math.max(0, Number(row.input_tokens) || 0);
+  const out = Math.max(0, Number(row.output_tokens) || 0);
+  const cached = Math.max(0, Number(row.cache_read_tokens) || 0);
   if (inp + out + cached <= 0) {
     return {
       usd: 0,
@@ -313,10 +335,7 @@ export function formatBoardIp(rawIp, maskIp = true) {
   return s;
 }
 
-export function formatShortDeviceTag(rawId) {
-  const s = String(rawId || '').trim();
-  return s ? `#${s.slice(-4)}` : '';
-}
+export { formatShortDeviceTag } from '../http-utils.mjs';
 
 export function roundUsd(n) {
   return Math.round((Number(n) || 0) * 10_000) / 10_000;

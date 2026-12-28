@@ -2680,7 +2680,9 @@ test('t3code and acp forked conversation DBs deduplicate inherited steps, genera
   mkdirSync(t3Dir, { recursive: true });
   mkdirSync(acpDir, { recursive: true });
 
-  const now = Date.now() - 60_000;
+  // The assertions expect one hourly bucket per source. Keep all 50 seconds
+  // of fixture steps in the final minute of the previous complete hour.
+  const now = Math.floor(Date.now() / 3_600_000) * 3_600_000 - 60_000;
   let seq = 1;
   const appendSteps = (dbPath, count, startOffsetMs = 0) => {
     const db = new DatabaseSync(dbPath);
@@ -3366,4 +3368,115 @@ test('Issue #50: lookupQuotaMultiplier, lookupDefaultQuotaMultiplier, variant bo
   for (const invalid of [undefined, [], 'str', 42, { 'gemini-4-carbon': 0 }, { 'gemini-4-carbon': -1 }, { 'gemini-4-carbon': 100.1 }, { 'gemini-4-carbon': true }, { '---': 2 }]) {
     assert.equal(sanitizeQuotaMultipliersMap(invalid).ok, false);
   }
+});
+
+test('#54: unknown IDE usage cannot inherit another desktop login in a shared hour or across families', () => {
+  const now = Date.now();
+  const family = hashEmailSha256('family@example.test');
+  const personal = hashEmailSha256('other@example.test');
+  const bucket = { hourMs: Math.floor(now / 3600000) * 3600000, source: 'desktop', model: 'Gemini 4 Neon',
+    outputTokens: 0, cacheReadTokens: 0, thinkingTokens: 0, steps: 1 };
+  const app = { ...bucket, surface: 'desktopApp', inputTokens: 12 };
+  const ide = { ...bucket, surface: 'ide', inputTokens: 100 };
+  const options = { now, activeEmailHash: family, expectedEmailHash: family,
+    activeBySource: { ide: null, desktopApp: family, desktop: family, cli: family } };
+  const shared = applyAccountAttributionFilter([app, ide], options);
+  assert.equal(shared.buckets[0].inputTokens, 12);
+  assert.equal(shared.hasDeferredUnknown, true);
+  const cliOnly = applyAccountAttributionFilter([ide], {
+    ...options, activeBySource: { ide: null, desktopApp: null, desktop: family, cli: family },
+  });
+  assert.deepEqual(cliOnly.buckets, [], 'an IDE without a known login must not inherit a CLI identity');
+  const pending = applyAccountAttributionFilter([ide], { ...options, multiGroup: true });
+  assert.deepEqual(pending.buckets, []);
+  assert.equal(pending.hasDeferredUnknown, true);
+  assert.deepEqual(pending.nextLedger.lastRaw, {});
+  for (const identity of [family, personal]) {
+    const confirmed = applyAccountAttributionFilter([ide], {
+      ...options, activeBySource: { ...options.activeBySource, ide: identity },
+      multiGroup: true, ledger: pending.nextLedger,
+    });
+    assert.deepEqual(confirmed.buckets, []);
+    assert.equal(confirmed.hasDeferredUnknown, false);
+  }
+});
+
+test('#54: a later family sign-in bills only new counters, including after another unknown scan', () => {
+  const now = Date.now();
+  const family = hashEmailSha256('family@example.test');
+  const other = hashEmailSha256('other@example.test');
+  const base = { hourMs: Math.floor(now / 3600000) * 3600000, source: 'desktop', model: 'Gemini 4 Neon',
+    outputTokens: 0, cacheReadTokens: 0, thinkingTokens: 0, steps: 1 };
+  const app = { ...base, surface: 'desktopApp', inputTokens: 12 };
+  let ledger;
+  const scan = (ide, n) => {
+    const result = applyAccountAttributionFilter([app, { ...base, surface: 'ide', inputTokens: n,
+      outputTokens: n * 2, cacheReadTokens: n * 3, thinkingTokens: n * 4, steps: n }], {
+      expectedEmailHash: family, activeEmailHash: family, ledger, now,
+      activeBySource: { desktop: family, desktopApp: family, ide },
+    });
+    ledger = JSON.parse(JSON.stringify(result.nextLedger));
+    return result.buckets[0];
+  };
+  assert.equal(scan(null, 100).inputTokens, 12);
+  const resolved = scan(family, 105);
+  assert.deepEqual([resolved.inputTokens, resolved.outputTokens, resolved.cacheReadTokens, resolved.thinkingTokens, resolved.steps],
+    [17, 10, 15, 20, 6]);
+  assert.equal(scan(family, 105).inputTokens, 17);
+  assert.equal(scan(null, 110).inputTokens, 17);
+  assert.equal(scan(null, 112).inputTokens, 17);
+  assert.equal(scan(family, 115).inputTokens, 20);
+  assert.equal(scan(other, 118).inputTokens, 20, 'keep confirmed IDE usage in the shared desktop total');
+  assert.equal(scan(family, 120).inputTokens, 22);
+  assert.equal(scan(null, 130).inputTokens, 22);
+  scan(other, 125); // a temporarily shorter scan cannot erase the excluded high water
+  assert.equal(scan(family, 131).inputTokens, 23);
+});
+
+test('#54: a personal IDE session cannot hide previous family steps when Desktop keeps growing', () => {
+  const now = Date.now();
+  const family = hashEmailSha256('family@example.test');
+  const other = hashEmailSha256('personal@example.test');
+  const base = { hourMs: Math.floor(now / 3600000) * 3600000, source: 'desktop', model: 'Gemini 4 Neon' };
+  let ledger;
+  const scan = (desktopApp, ide, appTokens, ideTokens) => {
+    const result = applyAccountAttributionFilter([
+      { ...base, surface: 'ide', inputTokens: ideTokens, steps: ideTokens },
+      { ...base, surface: 'desktopApp', inputTokens: appTokens, steps: appTokens },
+    ], { expectedEmailHash: family, activeEmailHash: desktopApp, activeBySource: { desktopApp, ide }, ledger, now });
+    ledger = result.nextLedger;
+    return result.buckets[0]?.inputTokens;
+  };
+  assert.equal(scan(family, family, 12, 5), 17);
+  assert.equal(scan(family, other, 22, 105), 27);
+  assert.equal(scan(other, other, 42, 110), undefined);
+  assert.equal(scan(other, family, 45, 112), 29);
+  assert.equal(scan(family, family, 45, 112), 29);
+});
+
+test('#54: a fresh statusLine cannot claim stale CLI turns after repeated scans or a counter change', async t => {
+  const { writeActiveAccountCache } = await import('../packages/core/src/account.mjs');
+  const home = mkdtempSync(join(tmpdir(), 'agf-cli-attribution-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const dir = join(home, '.gemini', 'antigravity-cli', 'conversations');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'cli.db'), '');
+  const family = hashEmailSha256('family@example.test');
+  const now = Date.UTC(2026, 11, 25, 10, 30);
+  const step = (tsMs, input) => makeStepMetadata({ tsMs, modelEnum: 1535, input, output: 1, cacheRead: 0 });
+  const old = step(now - 600_000, 100);
+  const fresh = step(now - 1000, 5);
+  const scan = (time, rows, accountLedger) => buildSyncPayload({
+    home, now: time, accountLedger, deviceId: 'test', clientKind: 'cli', multiGroup: true,
+    expectedEmailHash: family, roots: [{ source: 'cli', dir }], reader: { readStepMetadata: () => rows },
+    refreshPersonalQuota: false, readKeyring: false, persistCache: false,
+  });
+  const first = await scan(now - 590_000, [old]);
+  const retry = await scan(now - 2000, [old], first.nextAccountLedger);
+  const mixed = await scan(now - 500, [old, fresh], first.nextAccountLedger);
+  writeActiveAccountCache(family, { home, slot: 'cli', source: 'statusline', now });
+  assert.deepEqual((await scan(now, [old], retry.nextAccountLedger)).payload.buckets, []);
+  assert.deepEqual((await scan(now, [old, fresh], mixed.nextAccountLedger)).payload.buckets, []);
+  const delta = await scan(now, [old, fresh], retry.nextAccountLedger);
+  assert.equal(delta.payload.buckets[0].inputTokens, 5);
 });

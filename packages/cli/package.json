@@ -1,8 +1,8 @@
 {
   "name": "agy-family",
-  "version": "0.7.26",
+  "version": "0.7.30",
   "type": "module",
-  "description": "Zero-privacy-leak CLI reporter and self-hosted server launcher for Antigravity family groups.",
+  "description": "CLI usage reporter and self-hosted server launcher for Antigravity family groups.",
   "bin": {
     "agy-family": "./bin/agy-family.mjs"
   },

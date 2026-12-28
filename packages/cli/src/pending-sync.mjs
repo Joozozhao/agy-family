@@ -81,7 +81,7 @@ export function readLastSyncError({ home = homedir(), stateDir = '' } = {}) {
   };
 }
 
-function openLocalDb(home, name, stateDir = '', { readOnly = false } = {}) {
+export function openLocalDb(home, name, stateDir = '', { readOnly = false } = {}) {
   const { DatabaseSync } = loadSqliteSync();
   const dir = resolveStateDir(home, stateDir);
   if (!readOnly) {
@@ -222,10 +222,10 @@ export function wakePendingSync({
         ? [cliPath, 'drain-pending', worker, targetMembershipId]
         : [cliPath, 'drain-pending', worker];
       const nextEnv = withNodeEnvProxy(process.env);
-      const spawnOpts =
-        nextEnv !== process.env
-          ? { detached: true, stdio: 'ignore', windowsHide: true, env: nextEnv }
-          : { detached: true, stdio: 'ignore', windowsHide: true };
+      const spawnOpts = {
+        detached: true, stdio: 'ignore', windowsHide: true,
+        env: { ...nextEnv, AGY_FAMILY_WAKE_REASON: enqueue ? 'stop' : 'retry' },
+      };
       const child = spawnFn(executable, spawnArgs, spawnOpts);
       child.on?.('error', () => {});
       child.unref();

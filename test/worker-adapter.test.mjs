@@ -5,7 +5,8 @@ import test from 'node:test';
 import { lookupRates } from '../packages/core/src/pricing.mjs';
 import { sha256Hex } from '../packages/server-core/src/crypto.mjs';
 import { pruneStaleRecords, SERVER_VERSION } from '../packages/server-core/src/index.mjs';
-import { ensureSchema } from '../packages/server-core/src/schema.mjs';
+import { ensureSchema, ensureSchemaVersioned } from '../packages/server-core/src/schema.mjs';
+import { createSqliteAdapter } from '../packages/server-node/src/db-sqlite.mjs';
 import workerEntry, { createD1Adapter } from '../packages/worker/src/index.mjs';
 
 // Realistic Cloudflare D1 binding shim backed by node:sqlite (including d1.batch() + query counters)
@@ -324,6 +325,38 @@ test('#35: D1 adds an empty weekly baseline without replacing existing coverage'
   const row = await db.get('SELECT * FROM quota_pool_changes');
   assert.equal(row.covered_usd, 240);
   assert.equal(row.baseline_json, null);
+});
+
+test('upgrading v0.7.28 via SQLite startup or D1 migrations keeps locks, shares, checkpoints and sync coverage', async t => {
+  const migrations = new URL('../packages/worker/migrations/', import.meta.url);
+  const files = readdirSync(migrations).filter(f => f.endsWith('.sql')).sort();
+  for (const mode of ['sqlite', 'd1', 'd1-runtime']) {
+    const d1 = mode === 'sqlite' ? null : createMockD1Binding();
+    const db = d1 ? createD1Adapter(d1) : createSqliteAdapter(':memory:');
+    const raw = d1 || db.raw;
+    t.after(() => (d1 || db).close());
+    const apply = f => raw.exec(readFileSync(new URL(f, migrations), 'utf8'));
+    files.filter(f => f < '0026').forEach(apply);
+    raw.exec(`
+      INSERT INTO settings(key, value, updated_at) VALUES ('schema_version', '2026-12-26.1', 1);
+      INSERT INTO members(id, name, token_hash, created_at, lock_mode, lock_reason, lock_until, quota_pct, usage_since)
+        VALUES ('m', 'Member', 'fixture-hash', 1, 'locked', 'test', 1900000000000, 40, 1800000000000);
+      INSERT INTO device_sync_coverage(member_id, device_id, through_at) VALUES ('m', 'pc', 1810000000000);
+      INSERT INTO usage_buckets(member_id, device_id, source, bucket_hour_ms, model, steps, input_tokens, quota_checkpoints, updated_at)
+        VALUES ('m', 'pc', 'cli', 1800000000000, 'Gemini 4 Neon', 9, 9000, '[10,3000,0,0,0,3]', 1800000020000);
+    `);
+    if (mode === 'd1') files.filter(f => f >= '0026').forEach(apply);
+    assert.equal(await ensureSchemaVersioned(db), true, mode);
+    assert.equal(await ensureSchemaVersioned(db), false, mode);
+    const lock = await db.get('SELECT lock_mode, lock_reason, lock_until, lock_pool, quota_pct, usage_since FROM members');
+    assert.deepEqual({ ...lock }, { lock_mode: 'locked', lock_reason: 'test', lock_until: 1900000000000,
+      lock_pool: null, quota_pct: 40, usage_since: 1800000000000 }, mode);
+    const activity = await db.get('SELECT through_at, scan_at, uploaded_at, sync_trigger, pre_invocation_at, policy_received_at, quota_at FROM device_sync_coverage');
+    assert.deepEqual({ ...activity }, { through_at: 1810000000000, scan_at: null, uploaded_at: null,
+      sync_trigger: null, pre_invocation_at: null, policy_received_at: null, quota_at: null }, mode);
+    const history = await db.get('SELECT steps, input_tokens, quota_checkpoints FROM usage_buckets');
+    assert.deepEqual({ ...history }, { steps: 9, input_tokens: 9000, quota_checkpoints: '[10,3000,0,0,0,3]' }, mode);
+  }
 });
 
 test('D1 SQL migrations 0001..latest match ensureSchema() tables, columns, and indexes', async (t) => {
@@ -694,4 +727,82 @@ test('Worker /api/board short-TTL cache serves 200 and ETag 304 without reading 
   assert.equal(countBucketReads(), 1);
   const json5 = await b5.json();
   assert.equal(json5.boardTitle, 'Updated Cache Title');
+});
+
+test('#60: D1 migration 0025 and runtime upgrade preserve old hourly totals and start tracking on the next increase', async t => {
+  const { UPSERT_BUCKET_SQL } = await import('../packages/server-core/src/http-utils.mjs');
+  const { usageAfterFloor, quotaCheckpointColumn } = await import('../packages/server-core/src/quota-boundary.mjs');
+  const migrations = new URL('../packages/worker/migrations/', import.meta.url);
+  const hour = Math.floor(Date.now() / 3_600_000) * 3_600_000;
+  for (const manual of [true, false]) {
+    const DB = createMockD1Binding();
+    t.after(() => DB.close());
+    const apply = file => DB.exec(readFileSync(new URL(file, migrations), 'utf8'));
+    readdirSync(migrations).filter(f => f.endsWith('.sql') && f < '0025').sort().forEach(apply);
+    const db = createD1Adapter(DB);
+    const key = ['seat', 'pc', hour, 'cli', 'Gemini 4 Neon'];
+    await db.run(`INSERT INTO usage_buckets(member_id, device_id, bucket_hour_ms, source, model,
+      input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, updated_at)
+      VALUES (?, ?, ?, ?, ?, 100, 10, 50, 1, 3, ?)`, [...key, hour + 3000]);
+    if (manual) apply('0025_quota_checkpoints.sql');
+    await ensureSchema(db);
+    await ensureSchema(db);
+    const old = await db.get('SELECT * FROM usage_buckets');
+    assert.equal(old.quota_checkpoints, null);
+    assert.equal(old.input_tokens, 100);
+    const read = () => db.get(`SELECT bucket_hour_ms, input_tokens, output_tokens, cache_read_tokens,
+      thinking_tokens, steps, updated_at, ${quotaCheckpointColumn} FROM usage_buckets`);
+    await db.run(UPSERT_BUCKET_SQL, [...key, 120, 17, 53, 2, 4, 0.12, hour + 10_000]);
+    assert.equal((await read()).quota_checkpoints, null, 'do not fetch unused observations');
+    await db.run(`INSERT INTO quota_pool_changes (pool, remaining_pct, observed_at, cycle_floor_at)
+      VALUES ('gemini-weekly', 98, ?, ?)`, [hour + 11_000, hour + 5000]);
+    const delta = usageAfterFloor(await read(), hour + 5000);
+    assert.deepEqual([delta.input_tokens, delta.output_tokens, delta.cache_read_tokens, delta.thinking_tokens, delta.steps],
+      [20, 7, 3, 1, 1]);
+    for (let i = 1; i <= 130; i++) {
+      await db.run(UPSERT_BUCKET_SQL, [...key, 120 + i, 17, 53, 2, 4 + i, 0.12, hour + 10_000 + i]);
+    }
+    const latest = await read();
+    // More than 120 updates per hour are possible at the supported 15s interval.
+    // Five increments after a late reset must not include the ten earlier ones.
+    assert.equal(usageAfterFloor(latest, hour + 10_125).steps, 5);
+    assert.equal(usageAfterFloor(latest, hour + 5000).steps, 131, 'preserve the early floor after high-frequency updates');
+    await db.run(UPSERT_BUCKET_SQL, [...key, 260, 17, 53, 2, 135, 0.12, hour + 4000]);
+    const outOfOrder = await read();
+    assert.equal(outOfOrder.updated_at, latest.updated_at, 'a late write cannot move the whole bucket behind a floor');
+    assert.equal(usageAfterFloor(outOfOrder, hour + 5000).steps, 132);
+    const day = 24 * 3_600_000;
+    await pruneStaleRecords(db, { now: hour + 14 * day });
+    assert.equal(usageAfterFloor(await read(), hour + 5000).steps, 132);
+    await pruneStaleRecords(db, { now: hour + 16 * day });
+    const pruned = await db.get('SELECT * FROM usage_buckets');
+    assert.equal(pruned.quota_checkpoints, null);
+    assert.equal(pruned.steps, 135);
+    assert.equal(pruned.input_tokens, 260);
+  }
+});
+
+test('#60: checkpoint compaction preserves the full 15-second schedule and later seconds of manual bursts', async t => {
+  const { UPSERT_BUCKET_SQL } = await import('../packages/server-core/src/http-utils.mjs');
+  const { usageAfterFloor } = await import('../packages/server-core/src/quota-boundary.mjs');
+  const DB = createMockD1Binding();
+  t.after(() => DB.close());
+  const db = createD1Adapter(DB);
+  await ensureSchema(db);
+  const hour = Date.UTC(2026, 11, 25, 10);
+  for (const [period, count] of [[15_000, 240], [100, 500]]) {
+    const key = ['seat', 'pc' + period, hour, 'cli', 'Gemini 4 Neon'];
+    for (let i = 0; i < count; i++) {
+      await db.run(UPSERT_BUCKET_SQL, [...key, 1_000_000 * i, 10_000 * i, 100_000 * i, 500 * i, i + 1, 0, hour + i * period]);
+    }
+    const row = await db.get('SELECT * FROM usage_buckets WHERE device_id = ?', [key[1]]);
+    assert.ok(row.quota_checkpoints.length > 8192);
+    const samples = row.quota_checkpoints.split('\n').length;
+    if (period === 15_000) assert.equal(samples, count - 1);
+    else assert.ok(samples < count - 1, 'coalesce rapid changes within a second');
+    const stride = Math.max(1, 1000 / period);
+    for (let i = stride - 1; i < count - 1; i += stride) {
+      assert.equal(usageAfterFloor(row, hour + i * period).steps, count - i - 1);
+    }
+  }
 });

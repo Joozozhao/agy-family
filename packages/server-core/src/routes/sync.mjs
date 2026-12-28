@@ -66,8 +66,55 @@ import {
   roundUsd,
 } from '../stats.mjs';
 import { acceptedCoverage, invalidateWeeklyBaselines, recordCoveredWatermarks, recordPoolChanges } from '../usage-coverage.mjs';
+import { coverageWrite } from '../device-activity.mjs';
 import { sendDedupedAlert } from '../webhooks.mjs';
 import { matchesNativeFork, nativeForkUpgrade } from '../native-fork-upgrade.mjs';
+
+function significantUsage(deltas, pools = null) {
+  let addedSteps = 0, addedTokens = 0, addedUsd = 0;
+  for (const delta of deltas) {
+    if (pools?.length && !pools.includes(delta.pool)) continue;
+    addedSteps += delta.steps;
+    addedTokens += delta.tokens;
+    addedUsd += delta.usd;
+  }
+  return addedSteps >= 1 && (addedUsd >= 0.05 || addedTokens >= 2000)
+    ? { addedSteps, addedUsd: roundUsd(addedUsd) } : null;
+}
+
+// An hourly counter has no request start time. The pre-write board tells us
+// which pools are locked at receipt, not when the user started a turn.
+async function usageReceivedDuringLock({ db, member, settings, now, envDefaults, deltas }) {
+  const grace = 3 * 60_000;
+  const mode = member.lock_until && Number(member.lock_until) <= now ? 'auto' : normalizeMemberLockMode(member.lock_mode);
+  if (mode === 'unlocked') return null;
+  if (mode === 'locked') {
+    const lockedAt = Number(member.locked_at) || null;
+    const pool = ['gemini', 'thirdParty'].includes(member.lock_pool) ? member.lock_pool : null;
+    const prefix = pool === 'thirdParty' ? 'Claude ' : pool === 'gemini' ? 'Gemini ' : '';
+    if (!lockedAt || now >= lockedAt + grace) {
+      const usage = significantUsage(deltas.filter(d => !lockedAt || d.hourEnd > lockedAt), pool ? [pool] : null);
+      if (usage) return { ...usage, lockedAt, pool, label: prefix + '管理员手动锁定' };
+    }
+    if (!pool) return null;
+    deltas = deltas.filter(d => d.pool !== pool);
+  }
+  // Retain the existing notification throttle. last_seen_at is not a lock timestamp.
+  const lastSeen = Number(member.last_seen_at);
+  if (member.role === 'manager' || normalizeOverQuotaAction(settings.overQuotaAction) !== 'auto-lock' ||
+      !lastSeen || now - lastSeen < grace) return null;
+  const recent = deltas.filter(d => d.hourEnd > now - 2 * 3_600_000);
+  if (!significantUsage(recent)) return null;
+  const board = await buildBoardPayload(db, { period: 'today', envDefaults, now, preloadedSettings: settings });
+  const effective = board.members.find(m => m.id === member.id)?.lock;
+  const lock = mode === 'locked' ? effective?.automaticLock : effective;
+  if (!lock?.locked) return null;
+  const usage = significantUsage(recent, lock.lockedPools);
+  if (!usage) return null;
+  const pool = lock.lockedPools?.length === 1 ? lock.lockedPools[0] : null;
+  const prefix = pool === 'thirdParty' ? 'Claude ' : pool === 'gemini' ? 'Gemini ' : '';
+  return { ...usage, lockedAt: null, pool, label: lock.source === 'auto-cap' ? '超限自动锁定' : prefix + '超额自动锁定' };
+}
 
 function isSubscriptionQuotaRowNoOp(existingRow, scope, memberId, norm) {
   if (!existingRow || existingRow.scope !== scope) return false;
@@ -442,7 +489,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     if (needOdoRead || nativeChunk) {
       preReadSpecs.push({
         key: 'prevOdo',
-        sql: 'SELECT max_db_files, max_all_time_steps, max_all_time_tokens, last_db_files, last_all_time_steps, last_all_time_tokens, session_watermarks_json, native_forks_fixed FROM device_odometers WHERE member_id = ? AND device_id = ?',
+        sql: 'SELECT max_db_files, max_all_time_steps, max_all_time_tokens, last_db_files, last_all_time_steps, last_all_time_tokens, last_nonzero_at, session_watermarks_json, native_forks_fixed FROM device_odometers WHERE member_id = ? AND device_id = ?',
         params: [member.id, deviceId],
         optional: true,
       });
@@ -504,13 +551,8 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     const writeStmts = [];
     const rollbackFindings = [];
     const increasedPools = new Set();
-    const bypassIncreasedPools = new Set();
-    let bypassHasUnclassified = false;
+    const usageDeltas = [];
     const prevMemberLastSeenAt = Number(member.last_seen_at) || 0;
-    let addedSteps = 0;
-    let addedTokens = 0;
-    let addedUsd = 0;
-    let maxIncreasedBucketHour = 0;
 
     // Inspect previous device version once up front so we can both detect suspicious downgrades
     // and treat the one-time <=0.7.7 -> >=0.7.8 t3code/acp fork-dedup upgrade cleanly without
@@ -551,6 +593,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     }
 
     const prevOdo = preReadByKey.prevOdo?.[0] || null;
+    const prevDeviceThroughAt = Number(preReadByKey.prevCov?.[0]?.through_at) || 0;
     const isPre078Upgrade = Boolean(
       observation?.client_version &&
         clientVersion &&
@@ -648,22 +691,15 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         const deltaSteps = Math.max(0, nb.steps - prevSteps);
         const deltaTok = Math.max(0, curTok - prevTok);
         const deltaUsd = Math.max(0, nb.estUsd - prevEstUsd);
+        const pool = classifyQuotaPoolForModel(nb.model);
         if (deltaSteps > 0 || deltaTok > 0 || deltaUsd > 0) {
-          addedSteps += deltaSteps;
-          addedTokens += deltaTok;
-          addedUsd += deltaUsd;
-          if (nb.normalizedHour > maxIncreasedBucketHour) maxIncreasedBucketHour = nb.normalizedHour;
-          const bpk = classifyQuotaPoolForModel(normalizeModelName(nb.model));
-          if (bpk) bypassIncreasedPools.add(bpk);
-          else bypassHasUnclassified = true;
+          usageDeltas.push({ pool, hourEnd: nb.normalizedHour + 3_600_000,
+            steps: deltaSteps, tokens: deltaTok, usd: deltaUsd });
         }
         const qMult = lookupQuotaMultiplier(nb.model, {
           quotaMultipliers: settings.quotaMultipliers || null,
         }).multiplier;
-        if (curTok >= prevTok + 1000 || deltaUsd * qMult >= 0.05) {
-          const pk = classifyQuotaPoolForModel(normalizeModelName(nb.model));
-          if (pk) increasedPools.add(pk);
-        }
+        if (pool && (curTok >= prevTok + 1000 || deltaUsd * qMult >= 0.05)) increasedPools.add(pool);
         const skipDedupUpgradeRollback = isHostedDedupUpgrade && (nb.source === 't3code' || nb.source === 'acp');
         const correctNative = matchesNativeFork(nativeUpgrade, nb, ex, buckets[nb.index]?.forkCopies);
         if (correctNative) {
@@ -696,6 +732,9 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
               nextSteps: nb.steps,
               prevUsd,
               nextUsd: nb.estUsd,
+              // Match only an exact retry of this high-water / local counter pair.
+              counters: [ex.input_tokens, ex.output_tokens, ex.cache_read_tokens, ex.thinking_tokens,
+                nb.inputTokens, nb.outputTokens, nb.cacheReadTokens, nb.thinkingTokens],
             });
           }
         }
@@ -735,6 +774,11 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     let sessionWipeSummary = null;
     let sessionWipeSeverity = 'warn';
     let hasOdometerDbDrop = false;
+    let coveredCleanup = false;
+    let possibleCleanupRetry = false;
+    const accepted = normalizedBuckets.length + skippedBeforeUsageSinceIndexes.length;
+    const scanThrough = unverifiedHostedTotals || nativeUpgrade?.resend
+      ? null : acceptedCoverage(body, { accountStatus, count: accepted, blocked: 0, now });
     // Keep the old odometer while waiting for the client to send missing fork
     // hours. Without those rows a lower total alone cannot prove a correction.
     if (needOdoRead && !nativeUpgrade?.resend) {
@@ -775,7 +819,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         if (hasOdometerDbDrop || hasOdometerStepWipe) {
           const recentOdoShrink = !hasOdometerDbDrop
             ? await db.get(
-                `SELECT id FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'odometer.shrink' AND detected_at >= ? LIMIT 1`,
+                `SELECT id FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'odometer.shrink' AND severity != 'info' AND detected_at >= ? LIMIT 1`,
                 [member.id, deviceId, now - 6 * 60 * 60_000],
               )
             : null;
@@ -792,27 +836,45 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         incomingSessions: body.sessionWatermarks,
         now,
       });
+      // Only a previously acknowledged scan can establish coverage. The
+      // deletion report itself cannot vouch for a missing hour (#70).
+      const removedSteps = prevLastSteps - allTimeSteps;
+      const coveredHistory = prevOdo?.last_nonzero_at && prevDeviceThroughAt > 0 && scanThrough >= prevDeviceThroughAt &&
+        !body.incompleteSync && !isClientVersionDowngrade && !shouldRebaselineOdometer && !sessEval.shrunkenCount &&
+        (sessEval.latestVanishedAt || 0) <= prevDeviceThroughAt &&
+        rollbackFindings.every(f => f.hourMs + 3_600_000 <= prevDeviceThroughAt);
+      possibleCleanupRetry = coveredHistory && dbFiles >= prevLastDb && allTimeSteps >= prevLastSteps &&
+        allTimeTokens >= prevOdo.last_all_time_tokens && !sessEval.vanishedCount;
+      coveredCleanup = Boolean(
+        coveredHistory && scanThrough > prevDeviceThroughAt && removedSteps > 0 &&
+        (dbFiles < prevLastDb || (dbFiles === prevLastDb && sessEval.vanishedSteps >= removedSteps)) &&
+        // Older conversations can age out of the anonymous session list.
+        // In that case require the full previous count in completed hours.
+        (sessEval.vanishedSteps >= removedSteps || Number((await db.get(
+          'SELECT SUM(steps) AS n FROM usage_buckets WHERE member_id = ? AND device_id = ? AND bucket_hour_ms <= ?',
+          [member.id, deviceId, prevDeviceThroughAt - 3_600_000],
+        ))?.n) >= prevLastSteps) &&
+        !(await hasPriorDowngrade())
+      );
       if (!shouldRebaselineOdometer && !odometerShrinkSummary && (sessEval.vanishedCount > 0 || sessEval.shrunkenCount > 0)) {
+        const hasDummyPadding = Boolean(prevOdo && dbFiles > prevLastDb && allTimeSteps > prevLastSteps);
+        const highRisk = !coveredCleanup && (
+          sessEval.shrunkenCount > 0 || sessEval.vanishedCount >= 2 ||
+          sessEval.vanishedSteps >= 120 || (hasDummyPadding && sessEval.vanishedSteps >= 20)
+        );
+        sessionWipeSeverity = highRisk ? 'high' : 'info';
         const recentSess = await db.get(
-          `SELECT id FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'session.wipe' AND detected_at >= ? LIMIT 1`,
-          [member.id, deviceId, now - 6 * 3_600_000],
+          `SELECT id FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'session.wipe' AND severity = ? AND detected_at >= ? LIMIT 1`,
+          [member.id, deviceId, sessionWipeSeverity, now - 6 * 3_600_000],
         );
         if (!recentSess) {
           const parts = [];
           if (sessEval.vanishedCount > 0) parts.push(`${sessEval.vanishedCount} 个近期活跃会话消失（共 ${sessEval.vanishedSteps} 轮）`);
           if (sessEval.shrunkenCount > 0) parts.push(`${sessEval.shrunkenCount} 个会话步数异常减少（共减少 ${sessEval.shrunkenSteps} 轮）`);
-          const hasDummyPadding = Boolean(prevOdo && dbFiles > prevLastDb && allTimeSteps > prevLastSteps);
-          const isHighRiskSessionWipe =
-            sessEval.shrunkenCount > 0 ||
-            sessEval.vanishedCount >= 2 ||
-            sessEval.vanishedSteps >= 120 ||
-            (hasDummyPadding && sessEval.vanishedSteps >= 20);
-          if (isHighRiskSessionWipe) {
-            sessionWipeSeverity = 'high';
+          if (highRisk) {
             sessionWipeSummary = `${member.name} 的设备 #${deviceId.slice(-4)} 检测到单会话记录异常：${parts.join('，')}。即使总步数看似不变或增加，单条历史对话删除也会被匿名会话里程表捕获；已上报到服务端的统计不受影响。`;
           } else {
-            sessionWipeSeverity = 'info';
-            sessionWipeSummary = `${member.name} 的设备 #${deviceId.slice(-4)} 移除了 1 个近期对话（共 ${sessEval.vanishedSteps} 轮），通常为侧边栏正常清理；已上报到服务端的统计不受影响。`;
+            sessionWipeSummary = `${member.name} 的设备 #${deviceId.slice(-4)} 移除了 ${sessEval.vanishedCount} 个近期对话（共 ${sessEval.vanishedSteps} 轮），通常为侧边栏正常清理。已上报到服务端的统计不受影响。`;
           }
         }
       }
@@ -868,6 +930,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     const integrityBlockedCount = rollbackFindings.length;
     let isMaterialRollback = false;
     let rollbackAlertSummary = '';
+    let cleanupEventId = null;
     if (rollbackFindings.length > 0) {
       const scored = rollbackFindings.map((f) => {
         const usdDrop = Math.max(0, (Number(f.prevUsd) || 0) - (Number(f.nextUsd) || 0));
@@ -878,12 +941,28 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       scored.sort((a, b) => b.usdDrop - a.usdDrop || b.stepDrop - a.stepDrop);
       const sample = scored[0];
       const totalUsdDrop = scored.reduce((acc, f) => acc + f.usdDrop, 0);
-      isMaterialRollback =
-        hasOdometerDbDrop ||
+      const materialByCost =
         (sample.usdDrop >= 3.0 && sample.dropRatio >= 0.5) ||
         (scored.length >= 2 && totalUsdDrop >= 5.0);
+      isMaterialRollback = hasOdometerDbDrop || materialByCost;
 
-      if (isMaterialRollback) {
+      // A full re-scan after a lost ACK sees the retained MAX again, without
+      // the file-count drop. Key the one informational event by the exact
+      // affected hours and counters. Different reductions must alert normally.
+      let cleanupRetry = false;
+      if (materialByCost && (coveredCleanup || possibleCleanupRetry)) {
+        const rows = scored.map(f => JSON.stringify([f.hourMs, f.source, f.model, f.prevSteps, f.nextSteps, f.counters])).sort();
+        const key = 'int_' + await sha256Hex(JSON.stringify([member.id, deviceId, rows]));
+        if (coveredCleanup) cleanupEventId = key;
+        else if (!(await hasPriorDowngrade())) {
+          cleanupRetry = Boolean(await db.get(
+            "SELECT 1 FROM integrity_events WHERE id = ? AND member_id = ? AND device_id = ? AND severity = 'info'",
+            [key, member.id, deviceId],
+          ));
+        }
+      }
+
+      if (isMaterialRollback && !coveredCleanup && !cleanupRetry) {
         const hourLabel = fmtBoardHourZh(sample.hourMs, settings.timezoneOffsetMin);
         const moreNote = scored.length > 1 ? `，共涉及 ${scored.length} 个时段` : '';
         const causeNote = hasOdometerDbDrop
@@ -892,7 +971,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         const candidateSummary = `${member.name} 在 ${hourLabel} 时段的 ${sample.model} 用量记录变小了（从 $${sample.prevUsd.toFixed(2)} / ${sample.prevSteps} 轮 变为 $${sample.nextUsd.toFixed(2)} / ${sample.nextSteps} 轮${moreNote}）。${causeNote}系统已自动保留原数值，不会少算已用额度。`;
         const recentRollbacks =
           (await db.all(
-            `SELECT id, summary, detected_at FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'bucket.rollback' AND detected_at >= ? ORDER BY detected_at DESC LIMIT 20`,
+            `SELECT id, summary, detected_at FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'bucket.rollback' AND severity != 'info' AND detected_at >= ? ORDER BY detected_at DESC LIMIT 20`,
             [member.id, deviceId, now - 24 * 60 * 60_000],
           )) || [];
         const sameHourLogged = recentRollbacks.some((r) => String(r.summary || '').includes(hourLabel));
@@ -915,34 +994,15 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         }
       }
     }
-    if (odometerShrinkSummary) {
+    if (odometerShrinkSummary || sessionWipeSummary || cleanupEventId) {
+      const kind = odometerShrinkSummary ? 'odometer.shrink' : sessionWipeSummary ? 'session.wipe' : 'bucket.rollback';
+      const severity = coveredCleanup ? 'info' : odometerShrinkSummary
+        ? (hasOdometerDbDrop || rollbackAlertSummary ? 'high' : 'warn')
+        : sessionWipeSeverity;
+      const summary = odometerShrinkSummary || sessionWipeSummary || '本地已清理旧对话，服务端已保留先前上报的用量。';
       writeStmts.push({
-        sql: 'INSERT INTO integrity_events (id, member_id, member_name, device_id, kind, severity, summary, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-        params: [
-          randomId('int'),
-          member.id,
-          member.name,
-          deviceId,
-          'odometer.shrink',
-          hasOdometerDbDrop || rollbackAlertSummary ? 'high' : 'warn',
-          odometerShrinkSummary.slice(0, 400),
-          now,
-        ],
-      });
-    }
-    if (sessionWipeSummary) {
-      writeStmts.push({
-        sql: 'INSERT INTO integrity_events (id, member_id, member_name, device_id, kind, severity, summary, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-        params: [
-          randomId('int'),
-          member.id,
-          member.name,
-          deviceId,
-          'session.wipe',
-          sessionWipeSeverity,
-          sessionWipeSummary.slice(0, 400),
-          now,
-        ],
+        sql: 'INSERT INTO integrity_events (id, member_id, member_name, device_id, kind, severity, summary, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING',
+        params: [cleanupEventId || randomId('int'), member.id, member.name, deviceId, kind, severity, summary.slice(0, 400), now],
       });
     }
 
@@ -1033,17 +1093,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     const blockingRollbackCount =
       rollbackFindings.length > 0 && isMaterialRollback && !allRollbacksPastHour ? rollbackFindings.length : 0;
 
-    const accepted = normalizedBuckets.length + skippedBeforeUsageSinceIndexes.length;
-    const usageThroughAt = unverifiedHostedTotals || nativeUpgrade?.resend
-      ? null
-      : acceptedCoverage(body, { accountStatus, count: accepted, blocked: blockingRollbackCount, now });
-    if (usageThroughAt !== null) {
-      writeStmts.push({
-        sql: `INSERT INTO device_sync_coverage (member_id, device_id, through_at) VALUES (?, ?, ?)
-              ON CONFLICT(member_id, device_id) DO UPDATE SET through_at=MAX(through_at, excluded.through_at)`,
-        params: [member.id, deviceId, usageThroughAt],
-      });
-    }
+    const usageThroughAt = blockingRollbackCount ? null : scanThrough;
     let masterQuotaUpdated = false;
     if (normSubQuota) {
       // Never allow member sync payloads to spoof `source: "manual"` and bypass observedAt monotonic guards.
@@ -1091,91 +1141,28 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       }
     }
 
-    // Detect locked member bypassing local client PreInvocation hook (3-min grace after lock activation)
-    let lockBypassSummary = '';
-    if (
-      accountStatus !== 'mismatch' &&
-      addedSteps >= 1 &&
-      (addedUsd >= 0.05 || addedTokens >= 2000)
-    ) {
-      const LOCK_BYPASS_GRACE_MS = 3 * 60_000;
-      const rawLockMode = normalizeMemberLockMode(member.lock_mode);
-      const lockUntilMs = Number(member.lock_until) || null;
-      const manualLockedNow = rawLockMode === 'locked' && (!lockUntilMs || lockUntilMs > now);
-      const manualUnlockedNow = rawLockMode === 'unlocked' && (!lockUntilMs || lockUntilMs > now);
-      const lockedAtMs = Number(member.locked_at) || 0;
-      let bypassKindLabel = '';
+    if (usageThroughAt !== null) {
+      writeStmts.push(coverageWrite({
+        memberId: member.id, deviceId, through: usageThroughAt, now, body, accountStatus, quota: normSubQuota,
+      }));
+    }
 
-      if (
-        manualLockedNow &&
-        (!lockedAtMs || (now >= lockedAtMs + LOCK_BYPASS_GRACE_MS && maxIncreasedBucketHour + 3_600_000 > lockedAtMs))
-      ) {
-        bypassKindLabel = '管理员手动锁定';
-      } else if (
-        !manualUnlockedNow &&
-        member.role !== 'manager' &&
-        normalizeOverQuotaAction(settings.overQuotaAction) === 'auto-lock' &&
-        prevMemberLastSeenAt > 0 &&
-        now - prevMemberLastSeenAt >= LOCK_BYPASS_GRACE_MS &&
-        maxIncreasedBucketHour + 3_600_000 > now - 2 * 3_600_000
-      ) {
-        const preRaw = {};
-        const preBoard = await buildBoardPayload(db, {
-          period: 'today',
-          envDefaults,
-          now,
-          preloadedSettings: settings,
-          outRaw: preRaw,
+    // Keep the event key for existing integrations. Receiving usage during a
+    // lock does not prove a bypass: it can be a backfill or a turn in flight.
+    const lockUsage = accountStatus !== 'mismatch' && usageDeltas.length
+      ? await usageReceivedDuringLock({ db, member, settings, now, envDefaults, deltas: usageDeltas }) : null;
+    let lockUsageSummary = '';
+    if (lockUsage) {
+      const recent = await db.get(
+        `SELECT id FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'lock.bypassed' AND detected_at >= ? LIMIT 1`,
+        [member.id, deviceId, now - 6 * 3_600_000],
+      );
+      if (!recent) {
+        lockUsageSummary = `${member.name} 的设备 #${deviceId.slice(-4)} 在「${lockUsage.label}」时上报用量（+${lockUsage.addedSteps} 轮 / +$${lockUsage.addedUsd.toFixed(2)}）。请求发生时间待核实，可能包含锁前补报或在途任务。`;
+        writeStmts.push({
+          sql: 'INSERT INTO integrity_events (id, member_id, member_name, device_id, kind, severity, summary, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+          params: [randomId('int'), member.id, member.name, deviceId, 'lock.bypassed', 'warn', lockUsageSummary.slice(0, 400), now],
         });
-        const preMember = (preBoard.members || []).find((m) => m.id === member.id) || null;
-        const preCaps =
-          preRaw.capsByMemberId?.get(member.id) ||
-          computeMemberCapsFromBuckets(preRaw.buckets || [], member, settings, now);
-        const preLock = evaluateMemberLockState({
-          member,
-          settings,
-          quotaMode: preBoard.summary.quotaMode,
-          quotaStatus: preMember ? preMember.quotaStatus : 'ok',
-          quotaProvisional: Boolean(preMember?.quotaProvisional),
-          quotaPct: preMember ? preMember.quotaPct : null,
-          subscriptionUsage: preMember?.subscriptionUsage || null,
-          capStatus: preCaps.capStatus,
-          capReason: preCaps.capReason,
-          resetAt: preBoard.summary.quotaResetAt || null,
-          now,
-        });
-        if (preLock.locked) {
-          const scopedPools = Array.isArray(preLock.lockedPools) && preLock.lockedPools.length > 0 ? preLock.lockedPools : null;
-          if (!scopedPools || bypassHasUnclassified || scopedPools.some((p) => bypassIncreasedPools.has(p))) {
-            const poolScopeLabel = scopedPools?.length === 1
-              ? (scopedPools[0] === 'thirdParty' ? 'Claude ' : 'Gemini ')
-              : '';
-            bypassKindLabel = preLock.source === 'auto-cap' ? '超限自动锁定' : `${poolScopeLabel}超额自动锁定`;
-          }
-        }
-      }
-
-      if (bypassKindLabel) {
-        const recentBypass = await db.get(
-          `SELECT id FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'lock.bypassed' AND detected_at >= ? LIMIT 1`,
-          [member.id, deviceId, now - 6 * 3_600_000],
-        );
-        if (!recentBypass) {
-          lockBypassSummary = `${member.name} 的设备 #${deviceId.slice(-4)} 在处于「${bypassKindLabel}」状态期间仍新增消费（+${addedSteps} 轮 / +$${roundUsd(addedUsd).toFixed(2)}），疑似手动禁用/删除了本地 Hook 绕过客户端锁定，或通过未安装 Hook 的入口继续使用。`;
-          writeStmts.push({
-            sql: 'INSERT INTO integrity_events (id, member_id, member_name, device_id, kind, severity, summary, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-            params: [
-              randomId('int'),
-              member.id,
-              member.name,
-              deviceId,
-              'lock.bypassed',
-              'high',
-              lockBypassSummary.slice(0, 400),
-              now,
-            ],
-          });
-        }
       }
     }
 
@@ -1260,7 +1247,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         fetchFn,
       });
     }
-    if (odometerShrinkSummary) {
+    if (odometerShrinkSummary && !coveredCleanup) {
       await sendDedupedAlert({
         db,
         alertKey: `integrity:odometer:${member.id}:${syncDayKey}`,
@@ -1286,15 +1273,19 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         fetchFn,
       });
     }
-    if (lockBypassSummary) {
+    if (lockUsageSummary) {
       await sendDedupedAlert({
         db,
         alertKey: `integrity:lock-bypass:${member.id}:${deviceId}:${syncDayKey}`,
         kind: 'integrity.lock_bypassed',
-        title: `[${settings.boardTitle}] 被锁定成员绕过客户端拦截继续使用`,
-        message: lockBypassSummary,
+        title: `[${settings.boardTitle}] 锁定期间收到用量上报，待核实`,
+        message: lockUsageSummary,
         settings,
-        payload: { memberId: member.id, memberName: member.name, deviceId, addedSteps, addedUsd: roundUsd(addedUsd) },
+        payload: {
+          memberId: member.id, memberName: member.name, deviceId, pool: lockUsage.pool || null,
+          addedSteps: lockUsage.addedSteps, addedUsd: lockUsage.addedUsd,
+          lockedAt: lockUsage.lockedAt, reportedAt: now, requestStartedAt: null,
+        },
         now,
         fetchFn,
       });
@@ -1341,7 +1332,6 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         await recordCoveredWatermarks(db, todayBoard, { skipPools: flaggedQuotaPools, changes: todayRaw.poolChanges }),
       );
     }
-    const prevDeviceThroughAt = Number(preReadByKey.prevCov?.[0]?.through_at) || 0;
     const crossedUnattributedCoverage =
       isSubQuotaMode &&
       usageThroughAt !== null &&
@@ -1361,9 +1351,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       (masterQuotaUpdated ||
         coveredWatermarkUpdated ||
         crossedUnattributedCoverage ||
-        addedSteps > 0 ||
-        addedTokens > 0 ||
-        addedUsd > 0)
+        usageDeltas.length > 0)
     ) {
       await recordWeeklyPoolSnapshots(db, todayBoard, { now });
     }

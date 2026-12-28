@@ -143,6 +143,35 @@ test('只更新 Gemini 时，Claude 旧窗口不得冒用新的采集时间', (t
   if (old) assert.equal(old.observedAt ?? payload.observedAt, now, '发送旧值时要携带原观察时间，否则省略该窗口');
 });
 
+test('#66: small same-account quota rebounds refresh only verified windows and keep their low water', t => {
+  const home = tempHome(t);
+  const resetAt = now + 3 * 3_600_000;
+  const old = now - 127 * 60_000;
+  const sample = (remainingFraction, observedAt, end = resetAt) => ({ remainingFraction, observedAt, resetAt: end });
+  const emit = (time, quota, source = 'agy-family-statusline', email = family) =>
+    ingestStatusLineQuotaPayload({ email, quota }, { home, now: time, source, fastNonBlocking: true });
+  const read = time => extractLocalSubscriptionQuota({ home, now: time, expectedEmailHash: familyHash }).buckets;
+  emit(old, {
+    'gemini-weekly': sample(0.9764, old), 'gemini-5h': sample(0.9525, old), '3p-weekly': sample(0.5, old),
+  });
+  const fresh = emit(now, { 'gemini-weekly': sample(0.989, now), 'gemini-5h': sample(0.9561, now) });
+  assert.equal(fresh.captured, true);
+  const buckets = read(now);
+  assert.equal(buckets['gemini-weekly'].remainingFraction, 0.9764);
+  assert.equal(buckets['gemini-weekly'].observedAt, now);
+  assert.equal(buckets['gemini-5h'].remainingFraction, 0.9525);
+  assert.equal(buckets['gemini-5h'].observedAt, now);
+  assert.equal(buckets['3p-weekly'].observedAt, old);
+  for (const [fraction, time, source] of [[0.99, old], [0.99, now], [1, later], [0.99, later, 'manual']]) {
+    assert.equal(emit(later, { 'gemini-weekly': sample(fraction, time) }, source).captured, false);
+  }
+  emit(later, { 'gemini-weekly': sample(0.99, later) }, 'agy-family-statusline', personal);
+  assert.equal(read(later)['gemini-weekly'].observedAt, now);
+  emit(later, { 'gemini-weekly': sample(1, later, resetAt + 7 * 86400000) });
+  assert.equal(read(later)['gemini-weekly'].remainingFraction, 1);
+  assert.equal(read(later)['gemini-weekly'].observedAt, later);
+});
+
 test('account hints follow live CLI switches, ignoring future and expired evidence', async (t) => {
   const { readLocalActiveEmailHint } = await import('../packages/core/src/quota.mjs');
   const home = tempHome(t);

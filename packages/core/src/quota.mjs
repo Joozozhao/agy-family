@@ -1,7 +1,7 @@
-// Standalone, zero-secret, zero-external-tool subscription quota capture & master sync for agy-family.
+// Subscription quota capture, optional official CLI probes, and master sync.
 // Captures official Antigravity CLI `statusLine` JSON payloads (plan_tier + 5h/weekly remaining_fraction & reset_time)
 // into `~/.config/agy-family/quota-cache.json`, chaining cleanly with any existing user statusLine command.
-// NEVER reads, stores, or transmits Google OAuth tokens or client secrets.
+// Local identity hints can come from credential files. Never include those files in a board payload.
 
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
@@ -26,7 +26,7 @@ import {
 import { readJsonSafe, writeJsonAtomic } from './fs-json.mjs';
 import { normalizeBaseUrl, sameBoardUrl } from './invite.mjs';
 import { isSqliteBusyError, renameFileAtomic, withSqliteFileLock } from './quiet-sqlite-warning.mjs';
-import { normalizeQuotaSource, QUOTA_WINDOWS } from './quota-windows.mjs';
+import { normalizeQuotaSource, QUOTA_JITTER_PCT, QUOTA_WINDOWS } from './quota-windows.mjs';
 export { isSqliteBusyError, renameFileAtomic, withSqliteFileLock };
 import { isCurrentQuotaProfile, quotaProfileEnv } from './quota-profiles.mjs';
 import { readAntigravitySystemCredentialSecret, resolvePowerShellBinary } from './system-credential.mjs';
@@ -839,7 +839,16 @@ function pickFresherQuotaBucket(incoming, cached, now) {
   if (inTs && caTs) {
     if (caTs > inTs + RESET_TOLERANCE_MS) return cached;
     if (inTs > caTs + RESET_TOLERANCE_MS) return incoming;
-    return cached.remainingFraction < incoming.remainingFraction - 1e-6 ? cached : incoming;
+    const rise = incoming.remainingFraction - cached.remainingFraction;
+    if (rise <= 1e-6) return incoming;
+    // Both readings belong to this account's cache slot. Keep its conservative
+    // balance, but let a trusted observation refresh just this live window.
+    if (inTs > now && caTs > now && incoming.observedAt > cached.observedAt &&
+        incoming.source !== 'sync' && cached.source !== 'sync' &&
+        rise * 100 <= QUOTA_JITTER_PCT + 1e-9) {
+      return { ...cached, observedAt: incoming.observedAt };
+    }
+    return cached;
   }
   if (!inTs && caTs && caTs > now && incoming.remainingFraction >= 0.999 && cached.remainingFraction < 0.999) {
     // Allow genuine early resets (incoming >5 min newer than cached) while still blocking short propagation races.
@@ -914,7 +923,7 @@ function evaluateStatusLineCacheMerge(
     }
     const prev = normalizeBucketEntry(prevBuckets[key], prevSlot.observedAt || prevSlot.updatedAt || now, prevSlot.source);
     const winner = pickFresherQuotaBucket(inc, prev, now);
-    if (winner && winner === inc) captured = true;
+    if (inc && winner && winner !== prev) captured = true;
     if (winner) mergedBuckets[key] = winner;
   }
 

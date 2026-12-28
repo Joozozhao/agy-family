@@ -2,6 +2,31 @@
 
 All notable changes to **agy-family** are documented in this file.
 
+## [0.7.30] - 2026-12-28
+
+- [#71](https://github.com/xy-tuoren/agy-family/issues/71) Show one lock notice per minute when the desktop app or IDE redelivers the same message under the same policy. Each retry still checks the lock. CLI retries keep a brief error for scripts.
+- New messages, other conversations, scope changes and a new lock after an observed unlock get a fresh notice. The local cache stores a digest and timestamp. If the cache is unavailable, the hook still blocks the request and shows the full notice.
+
+Run `agy-family update` on each affected device. Boards on v0.7.29 need no deployment or database migration for this fix.
+
+## [0.7.29] - 2026-12-28
+
+- [#70](https://github.com/xy-tuoren/agy-family/issues/70) Keep verified cleanup of previously synced conversations informational, including exact retries of the same historical reduction. Retain server totals and keep integrity checks for live or unconfirmed changes.
+- [#68](https://github.com/xy-tuoren/agy-family/issues/68) Show per-device scan, successful upload, sync trigger, verified quota observation, pre-invocation check and policy receipt. Missing signals stay unknown. Use `agy-family doctor --offline` for local checks.
+- [#67](https://github.com/xy-tuoren/agy-family/issues/67) Pause all models or just Gemini or Claude for a member. Single-pool pauses can end at the selected weekly reset. Returning to automatic policy preserves independent limits.
+- [#63](https://github.com/xy-tuoren/agy-family/issues/63) Estimate each weekly pool’s pace, projected exhaustion, equivalent reference cost, weighted cost and tokens. Member budgets and estimates are for planning only.
+
+Managers should back up and upgrade the existing board once. Node.js and Docker migrate SQLite on startup. Apply D1 migrations `0026_device_activity.sql` and `0027_member_lock_pool.sql` before deploying the Worker. Existing manual locks keep their full scope. Members keep their enrollment. Update member clients for the new diagnostic signals and independent offline expiry of overlapping restrictions. Stop-only integrations support uploads only.
+
+## [0.7.28] - 2026-12-27
+
+- T3 Code and registered Antigravity ACP profiles can queue usage uploads after each turn using a local Stop plugin. Existing profile hooks stay intact. Use `agy-family acp add <gemini-dir>` for isolated clients and `agy-family doctor --offline` to check registration and skipped stores. Default `agy acp` clients such as Paseo share the CLI store.
+- Discover Orca desktop and remote/WSL stores, including `~/.orca/agy-sessions`. For devices using Orca exclusively with a family account, `agy-family trust-hosted orca` opts bound members into matching verified Orca logins without trusting other unverified stores. Bound members still skip Orca by default.
+- Preserve native login state across hosted hooks, exclude observed personal or API billing intervals on later scans, and prevent duplicate reporting across storage aliases. Narrowing trust rebuilds unverified hosted retries from eligible local files. Sync pending usage before upgrading and keep the original databases.
+- After a marked mid-cycle reset, the board holds unexplained weekly consumption pending when another member is behind and priced usage can be estimated. Backfill recalculates the split separately for Gemini and Claude.
+
+Upgrade the board and member clients. No additional migration is needed from 0.7.27. Restart active ACP sessions after installing hooks. The Stop plugin does not intercept prompts. Account changes entirely between scans cannot be reconstructed.
+
 ## [0.7.18] - 2026-12-17
 
 - Fixed [#39](https://github.com/xy-tuoren/agy-family/issues/39) via PR [#40](https://github.com/xy-tuoren/agy-family/pull/40) (plus Round-2 hardening): isolated `master.json` v2 bindings per normalized board URL so one admin can manage multiple independent family boards with distinct master accounts without silent overwrites, cross-board quota misrouting, or dual-device pending-refresh claim races.

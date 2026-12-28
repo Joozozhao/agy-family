@@ -6,6 +6,7 @@ import { createApp } from '../packages/server-core/src/index.mjs';
 import { ensureSchema } from '../packages/server-core/src/schema.mjs';
 import { invalidateWeeklyBaselines, recordCoveredWatermarks, recordPoolChanges } from '../packages/server-core/src/usage-coverage.mjs';
 import { computeSubscriptionQuotaAllocation } from '../packages/server-core/src/stats/quota-reconcile.mjs';
+import { evaluateMemberLockState } from '../packages/server-core/src/stats/caps-lock.mjs';
 import { syncServerPricingCache } from '../packages/server-core/src/stats/pricing-format.mjs';
 
 const hour = 3_600_000;
@@ -36,6 +37,44 @@ async function save(db, q, changes, amounts) {
   const { quotaWindows } = allocate(q, changes, amounts);
   await recordCoveredWatermarks(db, { members, masterSubscriptionQuota: q, summary: { quotaWindows } }, { changes });
 }
+
+test('#64: a second device catching up cannot unlock a still-over-quota sole Claude reporter', () => {
+  const observedAt = current.observedAt;
+  const now = observedAt + 10_000;
+  const settings = { overQuotaAction: 'auto-lock', autoLockRequireFullSync: false };
+  const devices = members.map(({ id }) => ({ member_id: id, device_id: id, through_at: now, last_seen_at: now }));
+  const bucket = { member_id: 'A', device_id: 'A', model: 'Claude Opus 5.5', steps: 177,
+    bucket_hour_ms: Math.floor(observedAt / hour) * hour, input_tokens: 4_964_125 };
+  function assess(throughAt, buckets = [bucket], dropSnapshots = []) {
+    const allocation = computeSubscriptionQuotaAllocation({
+      masterSubscriptionQuota: { ...quota(observedAt, reset + week, 53), gemini: { weeklyPct: 100, weeklyResetAt: reset + week } },
+      membersRaw: members, buckets, settings, now, dropSnapshots,
+      devices: [...devices, { member_id: 'A', device_id: 'A2', through_at: throughAt, last_seen_at: now }],
+    });
+    const subscriptionUsage = allocation.byMemberId.get('A');
+    const lock = evaluateMemberLockState({ member: members[0], quotaMode: 'subscription', subscriptionUsage, settings, now });
+    return { pool: subscriptionUsage.thirdParty, lock };
+  }
+  const offline = assess(observedAt - 20 * 60_000);
+  assert.equal(offline.pool.pendingReason, 'coverage');
+  assert.deepEqual(offline.lock.lockedPools, ['thirdParty']);
+  const covered = assess(now);
+  assert.equal(covered.pool.memberUsd, 19.8565);
+  assert.equal(covered.pool.quotaUsedPct, 141);
+  assert.equal(covered.pool.unattributedPct, 0);
+  assert.equal(covered.pool.pendingReason, null);
+  assert.deepEqual(covered.lock.lockedPools, ['thirdParty']);
+  const backfill = assess(now, [bucket, { ...bucket, member_id: 'B', device_id: 'B' }]);
+  assert.equal(backfill.lock.locked, false);
+  assert.equal(backfill.pool.quotaUsedPct, 70.5);
+  const gap = assess(now, [bucket], [{
+    id: `unattr:thirdParty:${observedAt - 3 * hour}:${observedAt - 2 * hour}`,
+    mode: 'unattributed', pool: 'thirdParty', detected_at: observedAt - 2 * hour, remaining_pct: 60, drop_pct: 10,
+  }]);
+  assert.equal(gap.pool.unattributedPct, 10);
+  assert.equal(gap.lock.locked, false);
+  assert.equal(gap.lock.deferReason, 'unattributed');
+});
 
 test('#35: only a trusted adjacent weekly sample can explain missing coverage', async t => {
   const db = createSqliteAdapter();
@@ -200,6 +239,77 @@ test('#35: version rejection leaves the estimate provisional until a successful 
     assert.equal(covered.covered_usd, 576);
     await save(db, newer, invalidated, [36, 18, 138]);
     assert.equal((await rows(db))[0].baseline_json, invalidated[0].baseline_json);
+  }
+});
+
+test('a mid-cycle reset with a late peer holds back unexplained weekly consumption until backfill', async t => {
+  let now = current.observedAt;
+  const end = current.gemini.weeklyResetAt;
+  const { db, request, sync, a, b, c } = await weeklyFamily(t, () => now);
+  await sync(a, 30);
+  await sync(c, 35);
+  await sync(b, 50, quota(now, end, 40));
+  // The first post-reset reading is already at 90%. No 100% checkpoint exists.
+  const floor = now;
+  now += hour;
+  await sync(a, 1);
+  await sync(b, 0, quota(now, end, 90));
+
+  const [change] = await rows(db);
+  assert.equal(change.cycle_floor_at, floor);
+  assert.equal(change.covered_pct, null);
+  const board = await request('board');
+  const alice = board.members.find(m => m.id === a.member.id);
+  const pool = alice.subscriptionUsage.gemini;
+  assert.deepEqual(pool.pendingMembers, ['Carol']);
+  assert.equal(pool.pendingReason, 'coverage');
+  assert.equal(pool.memberUsd, 3); // $1 Carbon at the board's 3x quota weight.
+  assert.equal(pool.memberPoolPct, 7.1);
+  assert.equal(pool.pendingCoveragePct, 2.9);
+  assert.equal(pool.unattributedPct, 0);
+  assert.equal(alice.lock.locked, false);
+  assert.deepEqual((await request('board/member/' + a.member.id)).quota.subscription.gemini, pool);
+
+  await sync(c, 9);
+  const final = await request('board');
+  const settled = final.members.find(m => m.id === a.member.id).subscriptionUsage.gemini;
+  assert.equal(settled.memberSteps, pool.memberSteps);
+  assert.equal(settled.memberPoolPct, 1);
+  assert.equal(settled.provisional, false);
+  assert.equal(settled.pendingCoveragePct, 0);
+  assert.equal(final.members.find(m => m.id === c.member.id).subscriptionUsage.gemini.memberPoolPct, 9);
+});
+
+test('post-reset coverage is scoped to the affected pool and never counts a drop twice', () => {
+  const q = quota(current.observedAt, current.gemini.weeklyResetAt, 90);
+  const row = { pool: 'gemini-weekly', reset_at: q.gemini.weeklyResetAt, remaining_pct: 90,
+    observed_at: q.observedAt, cycle_floor_at: q.observedAt - 4 * hour };
+  const snap = { pool: 'gemini', detected_at: q.observedAt - 2 * hour, remaining_pct: 90, drop_pct: 4 };
+  const { pools } = allocate(q, [row], [0.5], { dropSnapshots: [
+    { ...snap, mode: 'acute', drop_pct: 10, reported_usd: 0 },
+    { ...snap, mode: 'unattributed' },
+  ] });
+  const g = pools.gemini;
+  assert.deepEqual([g.attributedConsumedPct, g.pendingCoveragePct, g.unattributedPct], [3.6, 2.4, 4]);
+  assert.equal(pools.thirdParty.pendingCoveragePct, 0);
+  const claude = allocate(q, [{ ...row, pool: '3p-weekly' }], [1]).pools.thirdParty;
+  assert.equal(claude.pendingCoveragePct, 5.4); // $0.50 reported, $0.108 per point.
+  assert.equal(allocate(q, [row], [0]).pools.gemini.pendingCoveragePct, 0); // unpriced steps
+  assert.equal(allocate({ ...q, source: 'manual' }, [row], [1]).pools.gemini.pendingCoveragePct, 0);
+  assert.equal(allocate(q, [row], [1], { settings: { unlimitedQuotaPools: ['gemini'] } }).pools.gemini.pendingCoveragePct, 0);
+  const geminiOnly = { ...q, thirdParty: { ...q.thirdParty, weeklyPct: 100 } };
+  const heavy = allocate(geminiOnly, [row], [12], { quotasMap: new Map([['A', { quotaPct: 8 }]]) }).byMemberId.get('A');
+  assert.equal(heavy.gemini.attributedConsumedPct, 10);
+  assert.equal(heavy.gemini.pendingCoveragePct, 0);
+  assert.ok(evaluateMemberLockState({ member: members[0], quotaMode: 'subscription', subscriptionUsage: heavy,
+    settings: { overQuotaAction: 'auto-lock' }, now: q.observedAt }).lockedPools.includes('gemini'));
+
+  const devices = [...members.map(({ id }) => ({ member_id: id, device_id: id, through_at: q.observedAt })),
+    { member_id: 'A', device_id: 'A2', through_at: q.observedAt - hour }];
+  for (const membersRaw of [members, members.slice(0, 1)]) {
+    const ownDevice = allocate(q, [row], [1], { membersRaw, devices }).pools.gemini;
+    assert.equal(ownDevice.reason, 'coverage');
+    assert.equal(ownDevice.pendingCoveragePct, 0);
   }
 });
 

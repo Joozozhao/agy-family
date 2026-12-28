@@ -1327,6 +1327,14 @@ export const STYLES_MODALS = `  /* Expanded Row 3-Col Sub-Pane */
     display: none;
   }
   .member-edit-form.open { display: block; }
+  .manual-lock-fields[hidden] { display: none; }
+  .manual-scope-note {
+    margin: 5px 0 9px;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--body);
+    overflow-wrap: anywhere;
+  }
   .quota-budget-box {
     background: var(--canvas-soft);
     border: 1px solid var(--hairline);
@@ -3218,8 +3226,8 @@ export const STYLES_MODALS = `  /* Expanded Row 3-Col Sub-Pane */
     .ver-up-arr { display: inline; margin-right: 1px; }
     .sync-pill { margin-left: auto; height: 24px; padding: 0 4px 0 7px; font-size: 10.5px; flex-shrink: 0; }
     .header-controls { width: 100%; gap: 6px; }
-    .range-picker { flex: 1; min-width: 0; }
-    .range-trigger { width: 100%; justify-content: flex-start; padding: 0 9px; font-size: 12px; height: 28px; }
+    .range-picker { flex: 1 1 auto; min-width: 0; }
+    .range-trigger { width: 100%; justify-content: space-between; padding: 0 8px; font-size: 12px; height: 28px; }
     .seg-group { height: 28px; }
     .seg-group button { padding: 0 8px; font-size: 11.5px; }
     .header-actions {

@@ -23,9 +23,11 @@ export const MAX_FAMILY_MEMBERS = 6;
 // 2026-12-18.1 = member_devices.downgraded_at & retired_at, one-time device backfill, and composite query indexes.
 // 2026-12-20.1 = one-time Gemini pool watermark/solo calibration for built-in Carbon 3x quotaMultiplier (#50).
 // 2026-12-21.1 = weekly_pool_snapshots table for pre-reset per-pool usage snapshots & inverse rebalancing.
-// 2026-12-25.1 = backfill pending_coverage_pct & total_weight_usd on pre-release weekly_pool_snapshots tables.
-// 2026-12-25.2 = quota_pool_changes.cycle_floor_at (#60) and member_tokens additional device invites (#57).
-export const SCHEMA_VERSION = '2026-12-25.2';
+// 2026-12-25.1 = backfill pending_coverage_pct & total_weight_usd on pre-release weekly_pool_snapshots tables; quota_pool_changes.cycle_floor_at (#60) and member_tokens additional device invites (#57).
+// 2026-12-26.1 = earlier hourly observations for mid-hour quota resets (#60).
+// 2026-12-28.1 = independent device activity timestamps (#68).
+// 2026-12-28.2 = optional manual lock scope (#67).
+export const SCHEMA_VERSION = '2026-12-28.2';
 export const SCHEMA_VERSION_SETTING_KEY = 'schema_version';
 export const QUOTA_REFRESH_KEY = 'master_quota_refresh';
 export const DEVICES_BACKFILLED_KEY = 'devices_backfilled_v1';
@@ -66,6 +68,7 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     last_email_hash TEXT,
     last_account_status TEXT,
     lock_mode TEXT NOT NULL DEFAULT 'auto',
+    lock_pool TEXT,
     lock_reason TEXT,
     lock_until INTEGER,
     locked_at INTEGER,
@@ -84,6 +87,7 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     steps INTEGER NOT NULL DEFAULT 0,
     est_usd REAL NOT NULL DEFAULT 0,
     native_forks_fixed INTEGER NOT NULL DEFAULT 0,
+    quota_checkpoints TEXT,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (member_id, device_id, bucket_hour_ms, source, model)
   )`,
@@ -187,6 +191,12 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     member_id TEXT NOT NULL,
     device_id TEXT NOT NULL,
     through_at INTEGER NOT NULL,
+    scan_at INTEGER,
+    uploaded_at INTEGER,
+    sync_trigger TEXT,
+    pre_invocation_at INTEGER,
+    policy_received_at INTEGER,
+    quota_at INTEGER,
     PRIMARY KEY (member_id, device_id)
   )`,
   `CREATE TABLE IF NOT EXISTS quota_pool_changes (
@@ -320,7 +330,18 @@ export const DEFAULT_SETTINGS = Object.freeze({
 });
 
 const LEGACY_COLUMN_MIGRATIONS = Object.freeze([
-  ['usage_buckets', [['native_forks_fixed', 'ALTER TABLE usage_buckets ADD COLUMN native_forks_fixed INTEGER NOT NULL DEFAULT 0']]],
+  ['device_sync_coverage', [
+    ['scan_at', 'ALTER TABLE device_sync_coverage ADD COLUMN scan_at INTEGER'],
+    ['uploaded_at', 'ALTER TABLE device_sync_coverage ADD COLUMN uploaded_at INTEGER'],
+    ['sync_trigger', 'ALTER TABLE device_sync_coverage ADD COLUMN sync_trigger TEXT'],
+    ['pre_invocation_at', 'ALTER TABLE device_sync_coverage ADD COLUMN pre_invocation_at INTEGER'],
+    ['policy_received_at', 'ALTER TABLE device_sync_coverage ADD COLUMN policy_received_at INTEGER'],
+    ['quota_at', 'ALTER TABLE device_sync_coverage ADD COLUMN quota_at INTEGER'],
+  ]],
+  ['usage_buckets', [
+    ['native_forks_fixed', 'ALTER TABLE usage_buckets ADD COLUMN native_forks_fixed INTEGER NOT NULL DEFAULT 0'],
+    ['quota_checkpoints', 'ALTER TABLE usage_buckets ADD COLUMN quota_checkpoints TEXT'],
+  ]],
   ['subscription_quotas', quotaMetadataColumns.map(([name, type]) =>
     [name, `ALTER TABLE subscription_quotas ADD COLUMN ${name} ${type}`])],
   [
@@ -334,6 +355,7 @@ const LEGACY_COLUMN_MIGRATIONS = Object.freeze([
       ['last_email_hash', 'ALTER TABLE members ADD COLUMN last_email_hash TEXT'],
       ['last_account_status', 'ALTER TABLE members ADD COLUMN last_account_status TEXT'],
       ['lock_mode', "ALTER TABLE members ADD COLUMN lock_mode TEXT NOT NULL DEFAULT 'auto'"],
+      ['lock_pool', 'ALTER TABLE members ADD COLUMN lock_pool TEXT'],
       ['lock_reason', 'ALTER TABLE members ADD COLUMN lock_reason TEXT'],
       ['lock_until', 'ALTER TABLE members ADD COLUMN lock_until INTEGER'],
       ['locked_at', 'ALTER TABLE members ADD COLUMN locked_at INTEGER'],
@@ -481,6 +503,9 @@ export async function ensureSchema(db) {
     }
   }
 
+  // Create this only after upgrading old databases that lacked the column.
+  await db.run('CREATE INDEX IF NOT EXISTS idx_quota_checkpoints_hour ON usage_buckets(bucket_hour_ms) WHERE quota_checkpoints IS NOT NULL');
+
   // One-time backfill of pre-existing device rows & downgrade timestamps into member_devices
   // (guarded by DEVICES_BACKFILLED_KEY so future invite rotations that intentionally clear
   // member_devices are never resurrected on subsequent schema upgrades).
@@ -582,6 +607,9 @@ export async function pruneStaleRecords(
     { sql: 'DELETE FROM quota_solo_samples WHERE detected_at < ?', params: [now - quotaSnapshotsTtlMs] },
     { sql: 'DELETE FROM integrity_events WHERE detected_at < ?', params: [now - integrityEventsTtlMs] },
     { sql: 'DELETE FROM usage_buckets WHERE bucket_hour_ms < ?', params: [now - usageBucketsTtlMs] },
+    // Cover the current week plus the previous week's late-backfill window.
+    { sql: 'UPDATE usage_buckets SET quota_checkpoints = NULL WHERE quota_checkpoints IS NOT NULL AND bucket_hour_ms < ?',
+      params: [now - 15 * DAY_MS] },
   ];
   const weeklySnapStmts = [
     {

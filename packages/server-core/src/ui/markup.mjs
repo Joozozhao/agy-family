@@ -125,6 +125,11 @@ export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER
     </div>
   </section>
 
+  <details class="weekly-forecast" id="weeklyForecast" hidden>
+    <summary id="weeklyForecastSummary"></summary>
+    <div id="weeklyForecastBody"></div>
+  </details>
+
   <!-- Row 2: Left Member Ledger + Right Telemetry Stack -->
   <section class="workspace-grid">
     <div class="panel-card">
@@ -213,7 +218,7 @@ export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER
   </section>
 
   <footer class="foot" data-cm="footer">
-    <span data-i18n="privacyNote">隐私承诺：客户端仅只读扫描本地 SQLite 数值元数据，绝不上传 Prompt、代码、文件路径或 Google 凭据。</span>
+    <span data-i18n="privacyNote">客户端在本机识别账号。看板接收用量、额度及设备与账号校验信息，不接收对话、代码、文件路径或 Google 凭据。</span>
     <span class="foot-right mono">
       <a class="foot-link" id="footerGithubLink" href="https://github.com/xy-tuoren/agy-family" target="_blank" rel="noopener noreferrer">
         <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
@@ -271,7 +276,7 @@ export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER
 <div class="overlay" id="guideOverlay" role="dialog" aria-modal="true" aria-labelledby="guideModalTitle">
   <div class="modal-card">
     <div class="modal-head">
-      <h2 id="guideModalTitle" data-i18n="guideTitle">30 秒加入家庭组（零隐私泄露）</h2>
+      <h2 id="guideModalTitle" data-i18n="guideTitle">30 秒加入家庭组</h2>
       <button class="btn btn-ghost btn-icon" id="closeGuide" title="Close" aria-label="Close">✕</button>
     </div>
     <div id="guideBody"></div>
@@ -388,7 +393,7 @@ export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER
           </div>
           <label class="quota-unlock-check">
             <input type="checkbox" id="newMemberUsageSinceNow" />
-            <span data-i18n="newMemberUsageSinceNowLbl">仅从现在开始统计（拉新进组成员请勾选，避免计入入组前 31 天历史）</span>
+            <span data-i18n="newMemberUsageSinceNowLbl">从当前小时起计，可能包含本小时内早于入组的用量</span>
           </label>
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
             <button class="btn btn-primary" id="createMemberBtn" data-i18n="genInvite">创建成员并生成邀请码</button>
@@ -554,7 +559,7 @@ export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER
                   </span>
                 </label>
               </div>
-              <div class="settings-inline-hint" data-i18n="overQuotaActionHint">仅作用于家庭组绑定账号（切个人号自动放行、主号/管理员默认豁免）；双池订阅模式下单池超额（如 Claude）仅暂停该池模型，切回仍有额度的池子（如 Gemini）可继续使用；绕过本地拦截继续消耗将触发 lock.bypassed 高危告警。</div>
+              <div class="settings-inline-hint" data-i18n="overQuotaActionHint">仅作用于家庭组绑定账号（切个人号自动放行、主号/管理员默认豁免）；双池订阅模式下单池超额（如 Claude）仅暂停该池模型，切回仍有额度的池子（如 Gemini）可继续使用；锁定期间收到用量上报会提示核实，可能包含锁前补报或在途任务。</div>
             </div>
           </section>
 

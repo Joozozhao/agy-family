@@ -6,6 +6,8 @@ export const QUOTA_WINDOWS = Object.freeze([
   { id: '3p-weekly', field: 'thirdPartyWeekly', column: 'third_party_weekly' },
 ]);
 export const QUOTA_STALE_MS = 2 * 60 * 60 * 1000;
+// A newer verified observation may refresh a window without raising its balance.
+export const QUOTA_JITTER_PCT = 2;
 
 export function quotaWindowProblem(quota, id) {
   if (quota?.windowVerified?.[id] === false) return 'unverified-quota';

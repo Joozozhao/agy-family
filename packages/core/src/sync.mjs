@@ -9,6 +9,7 @@ import { aggregateHourlyBuckets, DEFAULT_LOOKBACK_DAYS, MAX_BUCKET_AGE_MS, MAX_B
 import {
   applyAccountAttributionFilter,
   detectLocalActiveAccountHash,
+  hostedAccountHistory,
   normalizeSha256Hex,
 } from './account.mjs';
 import { normalizeBaseUrl } from './invite.mjs';
@@ -92,7 +93,7 @@ export function diffSyncBuckets(buckets, syncedHashes = null, { fullSync = false
 // Supply numeric counters only for fully attributable hours. A desktop hour
 // may combine two independently filtered surfaces. Never expose local digests.
 function describeNativeForks(scan, attr, raw, buckets, { sinceMs, now, memberUsageSinceMs }) {
-  if (!scan.complete || attr.hasMismatchSource || !['verified', 'unbound'].includes(attr.accountStatus)) return;
+  if (!scan.complete || attr.hasMismatchSource || attr.hasDeferredUnknown || !['verified', 'unbound'].includes(attr.accountStatus)) return;
   const report = { removedSteps: 0, removedTokens: 0, affected: 0 };
   const copies = scan.nativeCopies || [];
   if (!copies.length) return report;
@@ -144,6 +145,7 @@ export async function buildSyncPayload({
   sqlJsModule = null,
   accountLedger = null,
   trustHostedSources = false,
+  trustVerifiedOrca = false,
   fullSync = false,
   resendNativeForks = false,
   lookbackDays = DEFAULT_LOOKBACK_DAYS,
@@ -198,7 +200,9 @@ export async function buildSyncPayload({
     }
   }
   const cleanExpected = normalizeSha256Hex(expectedEmailHash);
+  const hostedHistory = hostedAccountHistory(accountLedger, cleanExpected, startNow);
   const scan = await scanLocalUsage({
+    hostedHistory,
     home,
     roots,
     sourceFilter,
@@ -206,6 +210,7 @@ export async function buildSyncPayload({
     fileCache,
     expectedEmailHash: cleanExpected,
     trustHostedSources: Boolean(trustHostedSources),
+    trustVerifiedOrca,
     forceRead: fullSync,
   });
   const sinceMs = startNow - Math.max(1, Number(lookbackDays) || DEFAULT_LOOKBACK_DAYS) * 24 * 60 * 60 * 1000;
@@ -269,8 +274,14 @@ export async function buildSyncPayload({
     syncedHashes,
     ledger: accountLedger,
     multiGroup: effectiveMultiGroup,
+    cliStatusAt: detected.cliStatusAt,
+    entries: scan.entries,
     now: postScanNow,
   });
+
+  if (attr.nextLedger && hostedHistory && Object.keys(hostedHistory.records).length) {
+    attr.nextLedger.hosted = hostedHistory.records;
+  }
 
   // Apply usageSince cutoff AFTER account attribution so account-ledger.json still tracks full
   // lookback raw totals; if an admin later moves usageSince earlier (or clears it to null),
@@ -296,8 +307,8 @@ export async function buildSyncPayload({
 
   // When bound mode excludes Orca (default, trustHostedSources off), drop prior Orca entries
   // so old mixed totals cannot carry into later mismatch and delta syncs.
-  if (cleanExpected && !trustHostedSources) {
-    for (const map of [nextSyncedHashes, attr.nextLedger.lastRaw, attr.nextLedger.excluded]) {
+  if (cleanExpected && !trustHostedSources && !(trustVerifiedOrca && verifiedHosted.includes('orca'))) {
+    for (const map of [nextSyncedHashes, attr.nextLedger.lastRaw, attr.nextLedger.excluded, attr.nextLedger.unknown || {}]) {
       for (const key of Object.keys(map)) if (key.split('|', 2)[1] === 'orca') delete map[key];
     }
   }
@@ -404,6 +415,7 @@ export async function buildSyncPayload({
       changedBuckets: diff.changedBuckets,
       deltaSaved: Math.max(0, diff.totalBuckets - diff.changedBuckets),
       accountStatus: effectiveStatus,
+      deferredUnknown: attr.hasDeferredUnknown,
       pausedByMismatch: attr.pausedByMismatch && diff.buckets.length === 0,
       skippedHostedDbs: Number(scan.skippedHostedDbs) || 0,
       skippedHostedSources: Array.isArray(scan.skippedHostedSources) ? scan.skippedHostedSources : [],

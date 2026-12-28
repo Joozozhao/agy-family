@@ -1,6 +1,7 @@
 // HTTP response builders, request parsers, cookie/session encoding,
 // and shared SQL upsert helpers for server-core.
 
+import { checkpointOnIncreaseSql } from './quota-boundary.mjs';
 import { QUOTA_SOURCES, QUOTA_WINDOWS } from '../../core/src/quota-windows.mjs';
 import { AGY_FAMILY_VERSION, RECENT_CLIENT_VERSIONS } from '../../core/src/version.mjs';
 import { sha256Hex } from './crypto.mjs';
@@ -10,6 +11,11 @@ export { RECENT_CLIENT_VERSIONS };
 export const MAX_DEVICES_PER_MEMBER = 8;
 // Synthetic device_id holding historical usage buckets preserved after an admin removes a device.
 export const ARCHIVED_DEVICE_ID = '__removed__';
+
+export function formatShortDeviceTag(rawId) {
+  const s = String(rawId || '').trim();
+  return s ? `#${s.slice(-4)}` : '';
+}
 
 export function normalizeMinClientVersionSetting(raw) {
   const trimmed = String(raw ?? '').trim();
@@ -504,13 +510,14 @@ export const UPSERT_BUCKET_SQL = `INSERT INTO usage_buckets
  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
  ON CONFLICT (member_id, device_id, bucket_hour_ms, source, model)
  DO UPDATE SET
+   quota_checkpoints = ${checkpointOnIncreaseSql},
    input_tokens = MAX(usage_buckets.input_tokens, excluded.input_tokens),
    output_tokens = MAX(usage_buckets.output_tokens, excluded.output_tokens),
    cache_read_tokens = MAX(usage_buckets.cache_read_tokens, excluded.cache_read_tokens),
    thinking_tokens = MAX(usage_buckets.thinking_tokens, excluded.thinking_tokens),
    steps = MAX(usage_buckets.steps, excluded.steps),
    est_usd = MAX(usage_buckets.est_usd, excluded.est_usd),
-   updated_at = excluded.updated_at
+   updated_at = MAX(usage_buckets.updated_at, excluded.updated_at)
  WHERE
    excluded.input_tokens > usage_buckets.input_tokens OR
    excluded.output_tokens > usage_buckets.output_tokens OR
@@ -524,6 +531,7 @@ export const REBASELINE_BUCKET_SQL = `INSERT INTO usage_buckets
  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
  ON CONFLICT (member_id, device_id, bucket_hour_ms, source, model)
  DO UPDATE SET
+   quota_checkpoints = NULL,
    input_tokens = excluded.input_tokens,
    output_tokens = excluded.output_tokens,
    cache_read_tokens = excluded.cache_read_tokens,

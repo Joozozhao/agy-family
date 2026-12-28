@@ -255,8 +255,8 @@ function describeIntegrityEvent(ev) {
           tagEn: 'Chat removed',
           titleZh: '近期对话已移除',
           titleEn: 'Chat removed',
-          fallbackZh: '检测到 1 条近期对话从本地移除，通常为侧边栏正常清理。已上报到服务端的统计不受影响。',
-          fallbackEn: 'One recent conversation was removed locally (typical sidebar cleanup). Server totals remain intact.',
+          fallbackZh: '近期对话已从本地移除，通常为侧边栏正常清理。已上报到服务端的统计不受影响。',
+          fallbackEn: 'Recent conversations were removed locally. Previously reported totals are preserved.',
         }
       : {
           tagZh: '单会话删改',
@@ -283,12 +283,12 @@ function describeIntegrityEvent(ev) {
       fallbackEn: 'Across clean solo-active quota drop windows (peers online & idle), this member reported far less USD and tokens per 1% pool drop than peers.',
     },
     'lock.bypassed': {
-      tagZh: '绕过锁定',
-      tagEn: 'Lock bypassed',
-      titleZh: '被锁定成员绕过客户端拦截继续使用',
-      titleEn: 'Locked member bypassed client block',
-      fallbackZh: '该成员在锁定期间仍有新增消费上报，疑似手动禁用了本地 Hook 或通过未安装 Hook 的客户端继续消耗共享额度。',
-      fallbackEn: 'Member reported fresh usage while locked; likely disabled local hooks or used an unhooked client.',
+      tagZh: '锁定期间上报',
+      tagEn: 'Usage received during lock',
+      titleZh: '锁定期间收到用量上报，待核实',
+      titleEn: 'Usage received during a lock requires review',
+      fallbackZh: '请求发生时间待核实，可能包含锁前补报或在途任务。',
+      fallbackEn: 'The request start time is unknown. This may include delayed reports or work already in progress.',
     },
   };
   const info = catalog[kind] || {
@@ -454,8 +454,9 @@ async function loadMemberDetail(memberId, opts) {
           ? detailLock.deferredPools.includes(poolKey)
           : detailLock?.deferred),
       );
+      const manualHere = detailLock?.source === 'manual' && (!detailLock.manualPool || poolKey === detailLock.manualPool);
       const poolLockBadge = poolLockedHere
-        ? '<span class="ntag ntag-over" title="' + esc(detailLock.source === 'manual' ? (lang === 'zh' ? '管理员已手动锁定' : 'Manually locked') : (lang === 'zh' ? '该模型池已触发超额自动锁定' : 'Auto-locked for this pool')) + '">' + esc(detailLock.source === 'manual' ? (lang === 'zh' ? '手动锁' : 'Manual') : (lang === 'zh' ? '已锁' : 'Locked')) + '</span>'
+        ? '<span class="ntag ntag-over" title="' + esc(manualHere ? manualLockSummary(detailLock) : (lang === 'zh' ? '该模型池已触发超额自动锁定' : 'Auto-locked for this pool')) + '">' + esc(manualHere ? (lang === 'zh' ? '手动锁' : 'Manual') : (lang === 'zh' ? '已锁' : 'Locked')) + '</span>'
         : poolDeferredHere
           ? '<span class="ntag ntag-warn" title="' + esc(poolPendingFull ? (lang === 'zh' ? '暂缓自动锁 · 待 ' + poolPendingFull + ' 同步' : 'Auto-lock held · awaiting ' + poolPendingFull) : (lang === 'zh' ? '暂缓自动锁' : 'Auto-lock held')) + '">' + esc(lang === 'zh' ? '暂缓锁' : 'Held') + '</span>'
           : '';
@@ -474,6 +475,7 @@ async function loadMemberDetail(memberId, opts) {
           '<span>' + esc(subLeft) + '</span>' + provTag +
           (resetTxt ? '<span class="detail-pool-reset">' + esc(resetTxt) + '</span>' : '') +
         '</div>' +
+        (poolObj.budget ? '<div class="pool-budget">' + esc(formatMemberBudget(poolObj.budget, poolObj.resetInMs)) + '</div>' : '') +
       '</div>';
     };
 
@@ -690,8 +692,9 @@ async function loadMemberDetail(memberId, opts) {
               '<span class="dev-usage mono">' + esc(usageTxt) + '</span>' +
             '</div>' +
             '<div class="dev-sync-line mono">' + esc(dev.usageThroughAt
-              ? (lang === 'zh' ? '用量已同步至 ' : 'Synced through ') + new Date(dev.usageThroughAt).toLocaleString()
+              ? (lang === 'zh' ? '用量已同步至 ' : 'Synced through ') + fmtBoardTime(dev.usageThroughAt)
               : (lang === 'zh' ? '用量同步进度未知' : 'Usage coverage unknown')) + '</div>' +
+            renderDeviceActivity(dev) +
           '</div>';
         }).join('') + '</div>'
       : d.versionReports?.length ? '' : '<div class="detail-empty-slot">' + esc(lang === 'zh' ? '暂无已上报设备' : 'No devices reported') + '</div>';
@@ -772,6 +775,8 @@ async function loadMemberDetail(memberId, opts) {
       '<div class="detail-grid' + (silent ? '' : ' agf-reveal') + '">' +
         '<div class="detail-col">' +
           '<div class="detail-col-head"><h4>' + (isSubMode ? (lang === 'zh' ? '本轮限额与历史用量' : 'Quota limits & history') : (lang === 'zh' ? '多窗口占比与费用' : 'Window shares & cost')) + '</h4>' + card1Meta + '</div>' +
+          (d.lock?.locked && d.lock.source === 'manual'
+            ? '<div class="manual-scope-note">' + esc(manualLockSummary(d.lock)) + '</div>' : '') +
           '<div class="detail-win-list">' +
             detailWinHtml +
           '</div>' +
@@ -1464,7 +1469,7 @@ function buildQuotaTipHtml(memberId) {
       ? (m.lock.lockedPools[0] === 'thirdParty' ? 'Claude' : 'Gemini')
       : '';
     const lockLine = m.lock.source === 'manual'
-      ? (lang === 'zh' ? '当前为管理员手动锁定' + (m.lock.reason ? '（' + m.lock.reason + '）' : '') : 'Manually locked by admin')
+      ? manualLockSummary(m.lock)
       : (lang === 'zh'
           ? '已触发自动锁定' + (scoped ? '（仅限 ' + scoped + ' 池）' : '') + (cd ? ' · 预计 ' + cd + ' 后恢复' : '')
           : 'Auto-locked' + (scoped ? ' (' + scoped + ' pool)' : '') + (cd ? ' · resets in ' + cd : ''));
@@ -1482,6 +1487,9 @@ function buildQuotaTipHtml(memberId) {
     if (unattrPools.length) {
       const parts = unattrPools.map((x) => {
         const up = Number(x.obj.unattributedPct) || 0;
+        if (!up && x.obj.reason !== 'no-matching-usage') {
+          return x.label + (lang === 'zh' ? ' 周池上报费率偏低，尚未确认漏报' : ' weekly reported rate is low. Missing usage is unconfirmed.');
+        }
         return up > 0
           ? (lang === 'zh' ? x.label + ' 周池含 ' + up + '% 未归因消耗（已从个人分摊中剥离）' : x.label + ' has ' + up + '% unattributed consumption (excluded from member split)')
           : (lang === 'zh' ? x.label + ' 周池存在未归因缺口（已暂缓自动锁）' : x.label + ' shows an unattributed drop gap (auto-lock held)');
@@ -1517,7 +1525,102 @@ function buildQuotaTipHtml(memberId) {
     (notes.length ? '<div class="qtip-notes">' + notes.join('') + '</div>' : '');
 }
 
+function renderCoverageBanner(notes, windows) {
+  const banner = document.getElementById('coverageBanner');
+  const zh = lang === 'zh';
+  const open = banner.querySelector('details')?.open;
+  banner.className = notes.length || windows.length ? 'callout show amber-box' : 'callout';
+  const heading = zh ? '家庭额度待核对' : 'Family quota pending reconciliation';
+  if (!windows.length) {
+    banner.textContent = notes.length ? [heading, ...notes].join(' · ') : '';
+    return;
+  }
+  const unknown = zh ? '未知' : 'unknown';
+  const items = windows.map(w => {
+    const pool = w.pool === 'gemini-weekly' ? 'Gemini' : 'Claude';
+    const target = pool + (zh ? ' 周池 · 需同步至 ' : ' weekly · sync through ') + (fmtBoardTime(w.observedAt) || unknown);
+    const lines = (w.uncoveredMemberIds || []).flatMap((id, i) => {
+      const name = w.uncoveredMembers?.[i] || unknown;
+      const devices = (w.uncoveredDevices || []).filter(dev => dev.memberId === id);
+      if (!devices.length) return [esc(name + (zh ? ' · 暂无本轮设备记录' : ' · No device data this cycle'))];
+      return devices.map(dev => [
+        name + ' ' + dev.tag,
+        (zh ? '用量截至 ' : 'Usage through ') + (fmtBoardTime(dev.usageThroughAt) || unknown),
+        (zh ? '最近联系 ' : 'Last seen ') + (fmtBoardTime(dev.lastSeenAt) || unknown),
+      ].map(value => '<span>' + esc(value) + '</span>').join(' · '));
+    });
+    return '<div><strong>' + esc(target) + '</strong>' + lines.map(line => '<div>' + line + '</div>').join('') + '</div>';
+  });
+  banner.innerHTML = '<details' + (open ? ' open' : '') + '><summary>' +
+    esc(heading + (zh ? ' · 查看待同步设备' : ' · View pending devices')) + '</summary>' + items.join('') + '</details>' +
+    (notes.length ? '<div>' + esc(notes.join(' / ')) + '</div>' : '');
+}
+
+function formatMemberBudget(budget, resetInMs) {
+  const remaining = budget.remainingPct + '%';
+  const daily = fmtUsd(budget.dailyWeightedUsd);
+  return lang === 'zh'
+    ? '个人剩余份额占全池 ' + remaining + ' · ' + (resetInMs < 86400000 ? '余下时段' : '日均') + '加权预算约 ' + daily
+    : remaining + ' of pool left in this share · ~' + daily + (resetInMs < 86400000 ? ' weighted until reset' : ' weighted per day');
+}
+
+function weeklyForecastView(pools, now) {
+  const zh = lang === 'zh';
+  const notes = {
+    'unknown-reset': zh ? '等待周池重置时间' : 'Waiting for the weekly reset time',
+    'stale-quota': zh ? '读数已过期' : 'Reading expired',
+    'unverified-quota': zh ? '等待读数核验' : 'Unverified reading',
+    'small-sample': zh ? '需满 6 小时，且已归因消耗至少 5%' : 'Needs 6 hours and at least 5% attributed usage',
+    'low-coverage': zh ? '已归因比例低于 80%' : 'Less than 80% attributed',
+    'no-matching-usage': zh ? '缺少对应上报' : 'No matching usage',
+    'low-report-rate': zh ? '用量与余额变化待核对' : 'Reported costs need verification',
+    'coverage': zh ? '等待设备补齐用量' : 'Awaiting device uploads',
+    'rebound': zh ? '余额回升，等待新样本' : 'Balance increased. Waiting for a new sample',
+    'newer-usage': zh ? '用量晚于余额读数，等待下次核验' : 'Usage is newer than the reading',
+  };
+  const brief = [], cards = [];
+  for (const [key, label] of [['gemini', 'Gemini'], ['thirdParty', 'Claude']]) {
+    const p = pools?.[key], f = p?.forecast;
+    if (!p?.available || !f) continue;
+    const pace = f.dailyPct == null ? (zh ? '样本待补充' : 'Waiting for data')
+      : p.remainingPct <= 0 ? (zh ? '已用尽' : 'Exhausted')
+      : f.exhaustionAt ? (zh ? '预计 ' + fmtResetCountdown(f.exhaustionAt - now) + ' 后用尽'
+        : 'Empty in ~' + fmtResetCountdown(f.exhaustionAt - now))
+      : (zh ? '重置前预计用掉 ' + f.projectedPct + '%' : '~' + f.projectedPct + '% by reset');
+    const warn = f.exhaustionAt ? ' is-early' : '';
+    brief.push('<span class="week-pace' + warn + '"><b>' + label + '</b> ' + esc(pace) + '</span>');
+    const timings = [];
+    if (f.startAt) timings.push((zh ? '起算 ' : 'Start ') + fmtBoardTime(f.startAt));
+    if (f.observedAt) timings.push((zh ? '读数 ' : 'Reading ') + fmtBoardTime(f.observedAt));
+    if (p.resetAt) timings.push((zh ? '重置 ' : 'Reset ') + fmtBoardTime(p.resetAt));
+    const measures = [
+      (zh ? '已同步成员 ' : 'Members synced ') + p.coveredMembers + '/' + p.memberCount,
+      f.coveragePct != null ? (zh ? '已归因 ' : 'Attributed ') + f.coveragePct + '%' : '',
+      f.dailyPct != null ? (zh ? '日均消耗 ' + f.dailyPct + '%' : f.dailyPct + '% per day') : '',
+    ];
+    if (f.aheadMs > 0) measures.push((zh ? '提前 ' : 'Early by ') + fmtResetCountdown(f.aheadMs));
+    const c = f.capacity;
+    const cost = c ? '<dl>' +
+      '<div><dt>' + (zh ? '每 1% 参考费用' : 'Ref. cost per 1%') + '</dt><dd>' + fmtUsd(c.referenceUsdPerPct) + '</dd></div>' +
+      '<div><dt>' + (zh ? '整池参考费用' : '100% at reference rates') + '</dt><dd>≈ ' + fmtUsd(c.referenceUsd) + '</dd></div>' +
+      '<div><dt>' + (zh ? '整池加权用量' : '100% weighted cost') + '</dt><dd>≈ ' + fmtUsd(c.weightedUsd) + '</dd></div>' +
+      '<div><dt>' + (zh ? '整池 Tokens' : '100% in tokens') + '</dt><dd>≈ ' + fmtTok(c.tokens) + '</dd></div></dl>'
+      : '<p class="forecast-wait">' + esc(notes[f.reason] || (zh ? '样本不足，暂不估算' : 'Insufficient data')) + '</p>';
+    cards.push('<article><strong>' + label + '</strong> · ' + esc(measures.filter(Boolean).join(' · ')) +
+      cost + '<div class="forecast-times">' + esc(timings.join(' · ')) + '</div></article>');
+  }
+  return {
+    summary: brief.length ? '<strong>' + (zh ? '周池预测' : 'Weekly outlook') + '</strong>' + brief.join('') : '',
+    body: '<div class="week-data">' + cards.join('') + '</div><p class="forecast-note">' +
+      esc(zh ? '按本轮平均速度推算。整池估值以已归因消耗和当前模型组合折算，加权值包含模型倍率。仅供规划，实际额度以官方读数为准。'
+        : 'Pace uses the current cycle average. Capacity uses attributed usage and the observed model mix. Weighted costs include model multipliers. Planning estimates only.') + '</p>',
+  };
+}
+
 function renderBoard(d, opts) {
+  if (d.rules && Number.isFinite(Number(d.rules.timezoneOffsetMin))) {
+    boardTzOffsetMin = Number(d.rules.timezoneOffsetMin);
+  }
   if (d.serverVersion) {
     boardServerVersion = d.serverVersion;
     syncDisplayedVersion(d.serverVersion);
@@ -1529,7 +1632,7 @@ function renderBoard(d, opts) {
   const title = d.boardTitle || 'Antigravity 家庭组';
   document.getElementById('boardTitle').textContent = title;
   document.title = title;
-  document.getElementById('updatedLine').textContent = new Date(d.generatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  document.getElementById('updatedLine').textContent = fmtBoardClock(d.generatedAt);
 
   const s = d.summary || {};
   const tb = d.tokensBreakdown || {};
@@ -1537,6 +1640,13 @@ function renderBoard(d, opts) {
   const cyc = d.cycleInfo || {};
   const isPoolMode = s.quotaMode === 'pool';
   const isSubMode = s.quotaMode === 'subscription';
+  const outlook = document.getElementById('weeklyForecast');
+  if (outlook) {
+    const view = isSubMode ? weeklyForecastView(s.subscriptionPools, d.generatedAt) : null;
+    outlook.hidden = !view?.summary;
+    document.getElementById('weeklyForecastSummary').innerHTML = view?.summary || '';
+    document.getElementById('weeklyForecastBody').innerHTML = view?.body || '';
+  }
   const maxSeats = d.rules.maxMembers || 6;
   const allPendingWindows = (s.quotaWindows || []).filter((w) => w.status === 'pending' && !w.unlimited);
   const unattributedWindows = allPendingWindows.filter(
@@ -1560,37 +1670,33 @@ function renderBoard(d, opts) {
         ? fam + ' 周池另有 +' + w.pendingCoveragePct + '% 待' + (names ? ' ' + names + ' ' : '离线成员') + '同步核对（暂不摊入已同步成员进度条）'
         : fam + ' weekly has +' + w.pendingCoveragePct + '% awaiting ' + (names || 'offline peer') + ' sync (excluded from synced bars)';
     });
-  const weeklyCoveragePending = allPendingWindows.find(
+  const pendingWeeklyWindows = allPendingWindows.filter(
     (w) => String(w.pool || '').endsWith('weekly') && w.reason === 'coverage',
-  ) || null;
+  );
+  const weeklyCoveragePending = pendingWeeklyWindows[0];
   const bannerParts = [
     ...unattributedWindows.map((w) => formatPendingWindow(w, lang)),
     ...separatedUnattrNotes,
     ...pendingCoverageNotes,
   ];
   const coverageBanner = document.getElementById('coverageBanner');
-  if (bannerParts.length) {
-    const covMq = d.masterSubscriptionQuota || null;
-    const covG = covMq?.gemini || {};
-    const covTp = covMq?.thirdParty || {};
-    const covCycleKey = (covG.weeklyResetAt || covTp.weeklyResetAt)
-      ? (covG.weeklyResetAt || '') + '|' + (covTp.weeklyResetAt || '')
-      : String(cyc.nextResetMs || 'current');
-    let dismissedCovKey = '';
-    try { dismissedCovKey = localStorage.getItem('agf_dismiss_coverage_key') || ''; } catch {}
-    if (dismissedCovKey && dismissedCovKey === covCycleKey) {
-      coverageBanner.className = 'callout';
-      coverageBanner.innerHTML = '';
-    } else {
-      const covMsg = (lang === 'zh' ? '家庭额度待核对　' : 'Family quota pending reconciliation · ') + bannerParts.join(' / ');
-      coverageBanner.className = 'callout show amber-box';
-      coverageBanner.innerHTML =
-        '<div style="min-width:0;flex:1">' + esc(covMsg) + '</div>' +
-        '<button type="button" class="callout-close" data-dismiss-coverage="' + esc(covCycleKey) + '" title="' + esc(lang === 'zh' ? '本计费周期内不再提示' : 'Dismiss for this cycle') + '" aria-label="' + esc(lang === 'zh' ? '本计费周期内关闭提示' : 'Dismiss notice for this cycle') + '">✕</button>';
-    }
-  } else {
+  const covMq = d.masterSubscriptionQuota || null;
+  const covG = covMq?.gemini || {};
+  const covTp = covMq?.thirdParty || {};
+  const covCycleKey = (covG.weeklyResetAt || covTp.weeklyResetAt)
+    ? (covG.weeklyResetAt || '') + '|' + (covTp.weeklyResetAt || '')
+    : String(cyc.nextResetMs || 'current');
+  let dismissedCovKey = '';
+  try { dismissedCovKey = localStorage.getItem('agf_dismiss_coverage_key') || ''; } catch {}
+  if (bannerParts.length && dismissedCovKey && dismissedCovKey === covCycleKey) {
     coverageBanner.className = 'callout';
     coverageBanner.innerHTML = '';
+  } else {
+    renderCoverageBanner(bannerParts, pendingWeeklyWindows);
+    if (coverageBanner.classList.contains('show')) {
+      coverageBanner.innerHTML +=
+        '<button type="button" class="callout-close" data-dismiss-coverage="' + esc(covCycleKey) + '" title="' + esc(lang === 'zh' ? '本计费周期内不再提示' : 'Dismiss for this cycle') + '" aria-label="' + esc(lang === 'zh' ? '本计费周期内关闭提示' : 'Dismiss notice for this cycle') + '">✕</button>';
+    }
   }
 
   const myBanner = document.getElementById('myStatusBanner');
@@ -1615,11 +1721,12 @@ function renderBoard(d, opts) {
         const scoped = Array.isArray(meLock.lockedPools) && meLock.lockedPools.length === 1 ? meLock.lockedPools[0] : '';
         bCls = 'callout show warn-box';
         if (meLock.source === 'manual') {
-          const reasonTxt = meLock.reason ? (lang === 'zh' ? '（' + meLock.reason + '）' : ' (' + meLock.reason + ')') : '';
+          const other = scoped === 'thirdParty' ? 'Gemini' : 'Claude';
+          const hint = scoped
+            ? (lang === 'zh' ? '。可明确选择 ' + other + ' 模型继续使用。' : '. Select a ' + other + ' model to continue.')
+            : (lang === 'zh' ? '。如需调整，请联系管理员。' : '. Contact the manager for changes.');
           bHtml = lockIco + '<span class="my-banner-text"><span class="callout-strong">' + esc(me.name) + '</span> ' +
-            esc(lang === 'zh'
-              ? '当前已被管理员手动锁定' + reasonTxt + resetNote + '。切换非家庭组个人 Google 账号可正常使用，或联系管理员解锁。'
-              : 'is manually locked by the family manager' + reasonTxt + resetNote + '. Switch to a personal Google account to continue or ask the manager to unlock.') + '</span>';
+            esc(manualLockSummary(meLock) + hint) + '</span>';
         } else if (scoped === 'gemini' || scoped === 'thirdParty') {
           const lockedFam = scoped === 'thirdParty' ? 'Claude' : 'Gemini';
           const altFam = scoped === 'thirdParty' ? 'Gemini' : 'Claude';
@@ -1650,7 +1757,10 @@ function renderBoard(d, opts) {
       } else if (meLock?.deferred) {
         const pendShort = formatPendingMembersShort(meLock.pendingMembers, 2);
         bCls = 'callout show amber-box';
-        if (meLock.deferReason === 'unattributed') {
+        if (meLock.deferReason === 'low-report-rate') {
+          bHtml = infoIco + '<span class="my-banner-text">' +
+            esc(lang === 'zh' ? '上报费率低于参考下限，尚未确认漏报，已暂缓自动锁定。' : 'The reported rate is low. Auto-lock is on hold pending verification.') + '</span>';
+        } else if (meLock.deferReason === 'unattributed') {
           const uPct = Number(meLock.unattributedPct) || 0;
           bHtml = infoIco + '<span class="my-banner-text"><span class="callout-strong">' +
             esc(lang === 'zh' ? '当前模型池存在未归因消耗（已暂缓自动锁）' : 'Unattributed pool usage detected (auto-lock held)') + '</span>' +
@@ -1675,9 +1785,6 @@ function renderBoard(d, opts) {
     }
   }
 
-  if (d.rules && Number.isFinite(Number(d.rules.timezoneOffsetMin))) {
-    boardTzOffsetMin = Number(d.rules.timezoneOffsetMin);
-  }
   updateRangeTriggerLabel(d.window || null);
 
   // KPI 1: Hero Usage / Pool %
@@ -1893,11 +2000,11 @@ function renderBoard(d, opts) {
   const k4Sub = document.getElementById('kpiMasterSub');
   if (k4Title) k4Title.textContent = t('kpiMaster');
   if (mq && mq.configured) {
-    const rawTier = (mq.planTier || '').trim();
-    const shortTier = rawTier.startsWith('Google AI ') ? rawTier.slice(10).trim() : (rawTier || 'Plan');
+    const shortTier = quotaTierLabel(mq).replace(/^Google AI /, '');
     const syncAge = fmtAgo(mq.observedAt || mq.updatedAt);
     if (k4Meta) {
       k4Meta.style.color = mq.stale ? 'var(--warn)' : 'var(--muted)';
+      k4Meta.title = quotaTierReference(mq);
       k4Meta.textContent = syncAge;
     }
     const k4Tier = document.getElementById('kpiMasterTier');
@@ -1911,7 +2018,7 @@ function renderBoard(d, opts) {
       const cls = weeklyExhausted ? 'disabled' : mqHealthCls(pct);
       const valStr = hasVal ? Math.round(Number(pct)) + '%' : '—';
       const cd = fmtResetCountdown(resetMs);
-      const exactTm = resetAt && Number(resetMs) > 0 ? new Date(Number(resetAt)).toLocaleString() : '';
+      const exactTm = resetAt && Number(resetMs) > 0 ? fmtBoardTime(resetAt) : '';
       const tip = cd
         ? (lang === 'zh' ? cd + ' 后重置' + (exactTm ? '（' + exactTm + '）' : '') : 'resets in ' + cd + (exactTm ? ' (' + exactTm + ')' : ''))
         : '';
@@ -2031,6 +2138,7 @@ function renderBoard(d, opts) {
     }
     if (k4Meta) {
       k4Meta.style.color = 'var(--primary)';
+      k4Meta.title = '';
       k4Meta.textContent = t('bindMasterLink');
     }
     if (k4Body) {
@@ -2055,34 +2163,32 @@ function renderBoard(d, opts) {
   // Master Low-Quota Callout Strip (dismissible for the current cycle)
   const banner = document.getElementById('reconcileBanner');
   const warnSvg = '<svg class="callout-icon" viewBox="0 0 16 16" fill="none"><path d="M8 2.2L14.2 13.2H1.8L8 2.2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M8 6.4V9.5M8 11.4V11.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
-  if (mq && mq.configured && (mq.status === 'limited' || mq.status === 'low')) {
-    const g = mq.gemini || {};
-    const tp = mq.thirdParty || {};
+  const lowReadings = quotaReadings(mq).filter(w => w.usable && w.pct <= 20).sort((a,b) => a.pct - b.pct);
+  if (lowReadings.length) {
+    const isLim = lowReadings[0].pct <= 0.5;
+    const g = mq?.gemini || {};
+    const tp = mq?.thirdParty || {};
     const cycleAnchor = (g.weeklyResetAt || tp.weeklyResetAt)
       ? (g.weeklyResetAt || '') + '|' + (tp.weeklyResetAt || '')
       : String(d.cycleInfo?.nextResetMs || '');
-    const dismissKey = mq.status + '|' + cycleAnchor;
+    const dismissKey = (isLim ? 'limited' : 'low') + '|' + cycleAnchor;
     let dismissedKey = '';
     try { dismissedKey = localStorage.getItem('agf_dismiss_reconcile_key') || ''; } catch {}
     if (dismissedKey && dismissedKey === dismissKey) {
       banner.className = 'callout';
       banner.innerHTML = '';
     } else {
-      const isLim = mq.status === 'limited';
       banner.className = isLim ? 'callout show warn-box' : 'callout show amber-box';
-      const parts = [];
-      if (g.weeklyPct !== null && g.weeklyPct !== undefined) {
-        parts.push('Gemini ' + (lang === 'zh' ? '周 ' : 'wk ') + g.weeklyPct + '%' + (g.weeklyResetInMs ? ' (' + fmtResetCountdown(g.weeklyResetInMs) + ')' : '') + (g.fiveHourPct !== null ? ' · 5h ' + g.fiveHourPct + '%' : ''));
-      }
-      if (tp.weeklyPct !== null && tp.weeklyPct !== undefined && (tp.weeklyPct <= 20 || (tp.fiveHourPct !== null && tp.fiveHourPct <= 20))) {
-        parts.push('Claude ' + (lang === 'zh' ? '周 ' : 'wk ') + tp.weeklyPct + '%' + (tp.fiveHourPct !== null ? ' · 5h ' + tp.fiveHourPct + '%' : ''));
-      }
+      const today = fmtBoardTime(d.generatedAt).slice(0, 5);
+      const parts = lowReadings.map(w => {
+        const time = fmtBoardTime(w.resetAt);
+        const reset = time.startsWith(today) ? time.slice(6) : time;
+        return lang === 'zh'
+          ? w.label + '剩余 ' + w.pct + '%' + (reset ? '，预计 ' + reset + ' 重置' : '')
+          : w.label + ' has ' + w.pct + '% left' + (reset ? ', resets at ' + reset : '');
+      });
       banner.innerHTML = warnSvg +
-        '<div style="min-width:0;flex:1"><span class="callout-strong">' +
-        (isLim
-          ? (lang === 'zh' ? '主号订阅额度已达上限：' : 'Master subscription limit reached: ')
-          : (lang === 'zh' ? '主号订阅额度偏低：' : 'Master subscription quota low: ')) +
-        '</span>' + esc(parts.join(' | ')) + '</div>' +
+        '<div class="callout-strong" style="min-width:0;flex:1">' + esc(parts.join(' · ')) + '</div>' +
         '<button type="button" class="callout-close" data-dismiss-reconcile="' + esc(dismissKey) + '" title="' + esc(lang === 'zh' ? '本计费周期内不再提示' : 'Dismiss for this cycle') + '" aria-label="' + esc(lang === 'zh' ? '本计费周期内关闭提示' : 'Dismiss notice for this cycle') + '">✕</button>';
     }
   } else {

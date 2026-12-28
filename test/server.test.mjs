@@ -4076,7 +4076,8 @@ test('over-quota lock policy v0.6.51: 3-tier policy, auto-lock with manager/prov
   });
   let ovBypass = await (await req('/api/admin/overview', { headers: adminHeaders })).json();
   assert.ok(ovBypass.integrityEvents.some((e) => e.kind === 'lock.bypassed'), 'Auto-lock bypass must record lock.bypassed integrity event');
-  assert.ok(webhooks.some((w) => w.body.content.text.includes('绕过客户端锁定')), 'lock.bypassed must push webhook alert');
+  assert.ok(webhooks.some((w) => w.body.content.text.includes('请求发生时间待核实')), 'lock.bypassed should describe receipt without assuming request time');
+  assert.equal(ovBypass.integrityEvents.find(e => e.kind === 'lock.bypassed').severity, 'warn');
 
   // 7. Admin manual exemption ('unlocked') immediately unlocks Bob
   await req(`/api/admin/members/${bob.member.id}`, { method: 'PATCH', headers: adminHeaders, body: { lockMode: 'unlocked' } });
@@ -4125,7 +4126,8 @@ test('over-quota lock policy v0.6.51: 3-tier policy, auto-lock with manager/prov
   ovBypass = await (await req('/api/admin/overview', { headers: adminHeaders })).json();
   assert.equal(ovBypass.integrityEvents.filter((e) => e.kind === 'lock.bypassed').length, 0, 'Personal account mismatch sync must not trigger lock.bypassed');
 
-  // Verified family account sync after grace (+1m more) DOES trigger lock.bypassed!
+  // Mixed backfill after the grace period. A completed pre-lock hour must
+  // never increase the reported usage for the current hour (#65).
   now += 60_000;
   await req('/api/sync', {
     method: 'POST',
@@ -4133,11 +4135,16 @@ test('over-quota lock policy v0.6.51: 3-tier policy, auto-lock with manager/prov
     body: {
       deviceId: 'dev_bob',
       account: { emailHash: bobHash },
-      buckets: [{ hourMs: curHour, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 5_500_000, outputTokens: 0, cacheReadTokens: 0, steps: 29 }],
+      buckets: [
+        { hourMs: curHour - 3_600_000, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 3_000_000, steps: 100 },
+        { hourMs: curHour, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 5_500_000, outputTokens: 0, cacheReadTokens: 0, steps: 29 },
+      ],
     },
   });
   ovBypass = await (await req('/api/admin/overview', { headers: adminHeaders })).json();
-  assert.equal(ovBypass.integrityEvents.filter((e) => e.kind === 'lock.bypassed').length, 1, 'Post-grace manual lock bypass must alert');
+  const received = ovBypass.integrityEvents.filter(e => e.kind === 'lock.bypassed');
+  assert.equal(received.length, 1);
+  assert.match(received[0].summary, /管理员手动锁定.*\+3 轮.*请求发生时间待核实/);
 
   // Advancing past 2h lockDurationHours auto-expires the manual lock!
   now += 2 * 3_600_000;
@@ -6042,6 +6049,28 @@ test('resolveFamilyQuotas (#21): splits exact remainder to 100%, returns 0% when
   for (const row of autoRows) assert.equal(row.quotaPct, 0.02);
 });
 
+test('coverage names only lagging active devices for each weekly observation and masks their ids (#68)', async () => {
+  const { assessQuotaWindows } = await import('../packages/server-core/src/usage-coverage.mjs');
+  const now = Date.UTC(2026, 11, 27, 15, 30);
+  const resetAt = now + 86_400_000;
+  const slow = now - 15 * 60_000;
+  const device = (id, through_at, retired_at = null) => ({ member_id: 'a', device_id: id, through_at, last_seen_at: now, retired_at });
+  const windows = assessQuotaWindows({
+    quota: {
+      configured: true, observedAt: now,
+      windowObservedAt: { 'gemini-weekly': slow, '3p-weekly': now - 60_000 },
+      gemini: { weeklyPct: 90, weeklyResetAt: resetAt }, thirdParty: { weeklyPct: 60, weeklyResetAt: resetAt },
+    },
+    changes: [], members: [{ id: 'a', name: 'A' }], buckets: [], classify: () => 'gemini', costOf: () => 0, now,
+    devices: [device('device-fast', now), device('private-id-slow', slow), device('old-device', null, now)],
+  });
+  assert.equal(windows['gemini-weekly'].info.uncoveredDevices, undefined);
+  assert.deepEqual(windows['3p-weekly'].info.uncoveredDevices, [
+    { memberId: 'a', tag: '#slow', usageThroughAt: slow, lastSeenAt: now },
+  ]);
+  assert.doesNotMatch(JSON.stringify(windows), /private-id/);
+});
+
 test('subscription per-pool member shares: overrides inherit quota_pct, validate per pool, and scope coverage / auto-lock per pool (#20)', async (t) => {
   // 1. resolveFamilyQuotas({ pool }): override wins, NULL inherits quota_pct, explicit 0 disables the pool.
   const members = [
@@ -6828,12 +6857,11 @@ test('Issue #29: unattributed subscription drops separate unattributedPct, prote
       })
     ).json();
 
-  // Day 1: Member D legitimately reports ~$16.32 (94 steps) of Claude Opus 4.6; A/B/C report $0;
-  //        Master Ultra Claude weekly is already down to 74.2% (25.8% consumed) due to unmonitored device usage.
+  // Day 1 starts with a partial report below Claude's $4.644 floor for 25.8% consumed.
   const day1Hour = Math.floor(now / 3_600_000) * 3_600_000;
-  await syncMember(mD, 'dev_d', [
-    { hourMs: day1Hour, source: 'cli', model: 'Claude Opus 4.6', inputTokens: 2_000_000, outputTokens: 250_000, cacheReadTokens: 0, steps: 94 },
-  ]);
+  const day1Usage = { hourMs: day1Hour, source: 'cli', model: 'Claude Opus 4.6',
+    inputTokens: 2_000_000, outputTokens: 250_000, cacheReadTokens: 0, steps: 94 };
+  await syncMember(mD, 'dev_d', [{ ...day1Usage, inputTokens: 400_000, outputTokens: 50_000, steps: 20 }]);
   await syncMember(mB, 'dev_b', []);
   await syncMember(mC, 'dev_c', []);
   await syncMember(mA, 'dev_a', [], {
@@ -6847,11 +6875,24 @@ test('Issue #29: unattributed subscription drops separate unattributedPct, prote
 
   const boardDay1 = await (await req('/api/board?period=7d')).json();
   const dDay1 = boardDay1.members.find((m) => m.id === mD.member.id);
-  assert.equal(dDay1.subscriptionUsage.thirdParty.unattributedSuspected, true, 'Ultra $16.32 vs 25.8% consumed must flag unattributedSuspected');
+  assert.equal(dDay1.subscriptionUsage.thirdParty.unattributedSuspected, true);
+  assert.equal(dDay1.subscriptionUsage.thirdParty.unattributedPct, 0);
+  assert.equal(dDay1.subscriptionUsage.thirdParty.pendingReason, 'low-report-rate');
   assert.equal(dDay1.subscriptionUsage.thirdParty.provisional, true);
   assert.equal(dDay1.lock.locked, false, 'honest Member D must NOT be auto-locked when Ultra pool has suspected unattributed drain');
   assert.equal(dDay1.lock.deferred, true);
-  assert.equal(dDay1.lock.deferReason, 'unattributed');
+  assert.equal(dDay1.lock.deferReason, 'low-report-rate');
+  assert.ok(!webhooks.some(w => String(w.message || '').includes('已自动在客户端暂停')));
+
+  // The original #29 report (~$16 from 94 steps) is above the calibrated
+  // Claude floor. Only the subsequent unexplained 8.3% drop is a real gap.
+  await syncMember(mD, 'dev_d', [day1Usage]);
+  const complete = await (await req('/api/board?period=7d')).json();
+  const reported = complete.members.find(m => m.id === mD.member.id);
+  assert.equal(reported.subscriptionUsage.thirdParty.memberSteps, 94);
+  assert.equal(reported.subscriptionUsage.thirdParty.unattributedSuspected, false);
+  assert.deepEqual(reported.lock.lockedPools, ['thirdParty']);
+  const beforeGap = webhooks.length;
 
   // Day 3: All 4 members sync empty heartbeats (0 Claude usage today); unmonitored device burns another 8.3% (74.2% -> 65.9%).
   now += 48 * 3_600_000;
@@ -6882,7 +6923,7 @@ test('Issue #29: unattributed subscription drops separate unattributedPct, prote
   assert.equal(dDay3.lock.deferReason, 'unattributed');
   assert.equal(dDay3.lock.unattributedPct, 8.3);
   assert.ok(
-    !webhooks.some((w) => String(w.message || '').includes('已自动在客户端暂停')),
+    !webhooks.slice(beforeGap).some((w) => String(w.message || '').includes('已自动在客户端暂停')),
     'must not emit an auto-lock webhook for Member D while unattributed consumption is present',
   );
 
@@ -6891,7 +6932,7 @@ test('Issue #29: unattributed subscription drops separate unattributedPct, prote
   now += 24 * 3_600_000;
   const day4Hour = Math.floor(now / 3_600_000) * 3_600_000;
   await syncMember(mD, 'dev_d', [
-    { hourMs: day1Hour, source: 'cli', model: 'Claude Opus 4.6', inputTokens: 2_000_000, outputTokens: 250_000, cacheReadTokens: 0, steps: 94 },
+    day1Usage,
     { hourMs: day4Hour, source: 'cli', model: 'Claude Opus 4.6', inputTokens: 150_000, outputTokens: 20_000, cacheReadTokens: 0, steps: 2 },
   ]);
   await syncMember(mB, 'dev_b', []);
@@ -9211,6 +9252,29 @@ test('Issue #50: decoupled model quota multipliers prevent Carbon 3x burn from i
   assert.match(uiHtml, /id="pricingUnitCaption"/);
 });
 
+test('a member plan is only a dated reference until the master reports its own tier (#68)', async () => {
+  const { reconcileFamilySubscriptionQuota } = await import('../packages/server-core/src/stats/quota-reconcile.mjs');
+  const now = Date.UTC(2026, 11, 27, 12);
+  const members = [
+    { id: 'mgr', role: 'manager' },
+    { id: 'peer', role: 'member', expected_email_hash: 'a'.repeat(64) },
+  ];
+  const master = {
+    scope: 'master', member_id: 'mgr', gemini_weekly_pct: 95, gemini_weekly_reset_at: now + 86_400_000,
+    observed_at: now, source: 'sync-verified', plan_tier: '',
+  };
+  const peer = { ...master, scope: 'member:peer', member_id: 'peer', plan_tier: 'Antigravity Starter Quota', observed_at: now - 480_000 };
+  const read = (...rows) => reconcileFamilySubscriptionQuota(rows, members, now).masterSubscriptionQuota;
+  for (const mq of [read(peer), read(master, peer)]) {
+    assert.equal(mq.planTier, peer.plan_tier);
+    assert.deepEqual(mq.planTierReference, { source: 'member', observedAt: peer.observed_at });
+  }
+  const confirmed = read({ ...master, plan_tier: 'Ultra' }, peer);
+  assert.equal(confirmed.planTier, 'Google AI Ultra');
+  assert.equal(confirmed.planTierReference, undefined);
+  assert.equal(read(master, { ...peer, source: 'sync-unbound' }).planTierReference, undefined);
+});
+
 test('reconcileFamilySubscriptionQuota: fresh same-window observation within 2% jitter refreshes staleness without raising low-water pct', async () => {
   const { reconcileFamilySubscriptionQuota } = await import('../packages/server-core/src/stats/quota-reconcile.mjs');
   const now = Date.UTC(2026, 11, 21, 6, 30, 0);
@@ -9841,6 +9905,15 @@ test('Issue #57: additional device invite authenticates second device under same
   const aliceRow = board.members.find((m) => m.id === alice.member.id);
   assert.equal(aliceRow.steps, 5);
   assert.equal(aliceRow.recentDevices.length, 2);
+
+  // Concurrent invites must never push the oldest device out of the 16 extra-token slots.
+  const invite = () => req(`/api/admin/members/${alice.member.id}/device-invite`, {
+    method: 'POST', headers: adminHeaders, body: {},
+  });
+  for (let n = 1; n < 15; n++) assert.equal((await invite()).status, 201);
+  const pair = await Promise.all([invite(), invite()]);
+  assert.deepEqual(pair.map(r => r.status).sort(), [201, 409]);
+  assert.equal((await req('/api/member/status', { headers: { Authorization: `Bearer ${addDev.token}` } })).status, 200);
 
   // Rotating Alice's invite revokes BOTH original AND additional device tokens!
   const rot = await (await req(`/api/admin/members/${alice.member.id}/rotate`, { method: 'POST', headers: adminHeaders })).json();

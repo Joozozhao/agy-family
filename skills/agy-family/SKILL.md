@@ -1,6 +1,6 @@
 ---
 name: agy-family
-description: Deploy, manage, join, inspect, and troubleshoot agy-family — the zero-privacy-leak usage dashboard and fair-use quota guardrail for Google One / Antigravity family groups (Cloudflare Workers + D1, Docker, or Node SQLite). Use when the user asks to deploy or upgrade agy-family, host a family usage board, invite or remove family members, join via agyfam://join, bind master subscription quota, check or sync Antigravity usage, run /family commands, or diagnose sync, account mismatch, token, or risk alerts.
+description: Deploy, manage, join, inspect, and troubleshoot agy-family — a usage dashboard and quota manager for Google One / Antigravity family groups (Cloudflare Workers + D1, Docker, or Node SQLite). Use when the user asks to deploy or upgrade agy-family, host a family usage board, invite or remove family members, join via agyfam://join, bind master subscription quota, check or sync Antigravity usage, run /family commands, or diagnose sync, account mismatch, token, or risk alerts.
 ---
 
 # agy-family Operations Guide
@@ -9,7 +9,8 @@ description: Deploy, manage, join, inspect, and troubleshoot agy-family — the 
 
 - **Runtime**: Node.js `>= 22.13.0` (`node -v`). If `agy-family` is missing, install globally: `npm i -g agy-family`.
 - **Never expose secrets**: Never print or log `AGY_FAMILY_ADMIN_KEY`, `host.json` / `hosts.json` `adminKey`, `client.json` bearer tokens, `agyfam://join?...` invite URIs from other users, or local Google OAuth / keychain tokens.
-- **Privacy invariant**: `agy-family` reads only numeric SQLite usage metadata (hour bucket, model, token counts, reference USD) and quota percentages — never prompts, replies, file paths, or code.
+- **Privacy** — Account checks can read identity information from local credential storage. The board receives usage, quota, device and verification metadata. Keep Google credentials, prompts, replies, file paths and code off the board.
+- **Quota checks** — The client can invoke the official `agy` CLI to refresh balances. Use `agy-family sync --no-probe` to skip live checks for a single sync.
 
 ## Quick Start by Role
 
@@ -56,7 +57,7 @@ For browser 1-click Cloudflare deploy, Docker, VPS `serve`, or multi-group hosti
 
 - **Upgrade client (member)**: `agy-family update`
 - **Upgrade client + cloud board (manager)**: `agy-family update --server`
-- **Inspect exact uploaded JSON (privacy audit)**: `agy-family audit` (or `agy-family sync --dry-run`)
+- **Review sync data** — Use `agy-family audit` to inspect the last saved member payload or `agy-family sync --dry-run` to preview a sync.
 - **Force full resync & quota refresh**: `agy-family sync --full --refresh-quota`
 - **List hosted & joined groups / inspect host**: `agy-family ls` · `agy-family host show` (`adminKey` redacted by default; never pass `--reveal-key` in AI chat logs)
 - **Remove local integration & credentials**: `agy-family uninstall` (preserves saved host admin keys unless `--purge-hosts` is explicitly passed)

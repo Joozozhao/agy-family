@@ -1,7 +1,7 @@
 {
   "name": "agy-family",
-  "version": "0.7.26",
-  "description": "Zero-privacy-leak transparent usage dashboard, /family slash command, and fair-use budget guardrail for Google One / Antigravity family groups.",
+  "version": "0.7.30",
+  "description": "Usage dashboard, /family slash command, and shared quota management for Google One / Antigravity family groups.",
   "license": "MIT",
   "type": "module",
   "bin": {
@@ -16,6 +16,8 @@
     "packages/worker/src/",
     "packages/worker/migrations/",
     "skills/",
+    "examples/compose.families.yml",
+    "examples/.env.example",
     "wrangler.jsonc",
     "README.md",
     "README.en.md",

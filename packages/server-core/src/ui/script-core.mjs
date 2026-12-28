@@ -40,7 +40,7 @@ const I18N = {
     modelTitle: '模型使用占比', modelSub: '三级缓存定价 · 金额仅作参考',
     pricingTierLbl: '模型参考单价与额度倍率（自定义 / models.dev / 内置）',
     syncPricingBtn: '同步最新定价',
-    privacyNote: '隐私承诺：客户端仅只读扫描本地 SQLite 数值元数据，绝不上传 Prompt、代码、文件路径或 Google 凭据。',
+    privacyNote: '客户端在本机识别账号。看板接收用量、额度及设备与账号校验信息，不接收对话、代码、文件路径或 Google 凭据。',
     ok: '份额内', warn: '略超份额', over: '超出份额', online: '在线', idle: '闲置', offline: '离线', never: '尚未同步',
     adminPanel: '家庭组管理', unlockHead: '解锁家庭组管理控制台',
     adminKeyLbl: '输入部署时生成的管理员密钥 (AGY_FAMILY_ADMIN_KEY)', unlock: '解锁控制台',
@@ -89,14 +89,14 @@ const I18N = {
     recommendedTag: '推荐',
     autoLockFullSyncLbl: '用量同步核实后再自动锁定',
     autoLockFullSyncDesc: '仅限订阅模式。开启后，暂估超额只提醒，Gemini 和 Claude 分别核实。设备长期离线会推迟该池的自动锁定，不影响手动锁定和独立费用上限。',
-    overQuotaActionHint: '仅限家庭组绑定账号，管理员默认豁免。双池订阅中，单池超额只暂停该池。默认情况下，暂估超额且已上报用量较大时也会自动锁定，补传后若未超额则自动解除。绕过拦截继续消耗将触发 lock.bypassed 高危告警。',
+    overQuotaActionHint: '仅限家庭组绑定账号，管理员默认豁免。双池订阅中，单池超额只暂停该池。默认情况下，暂估超额且已上报用量较大时也会自动锁定，补传后若未超额则自动解除。锁定期间收到用量上报会提示核实，可能包含锁前补报或在途任务。',
     maskEmailLbl: '页面邮箱脱敏', maskIpLbl: '页面 IP 脱敏',
     unlimitedPoolsLbl: '不限量周池（仅订阅模式）', unlimitedGeminiLbl: 'Gemini 周池不限量', unlimitedClaudeLbl: 'Claude / 第三方周池不限量',
     unlimitedPoolDesc: '照常统计用量，但不判超额、不提醒、不自动锁（独立费用上限仍生效）', unlimitedTag: '不限量',
     warnPct: '份额预警比例 (%)', offlineHrs: '离线判定 (h)',
     syncIntervalLbl: '组员同步间隔',
     syncIntervalHintLbl: '同步说明',
-    syncIntervalHint: 'Stop hook 与 sync --watch 共用（最低 15 秒）。用量和订阅额度同一次上传，未同步前默认 180 秒。',
+    syncIntervalHint: 'Stop hook 在每轮对话结束时触发，sync --watch 仅在运行时定期同步。间隔默认 180 秒，最低 15 秒。设备在线无法证明后台同步或请求前检查正在运行。',
     tzLbl: '统计时区',
     viewKeyLbl: '家庭组查看密码（留空则公开，新邀请码自动携带）',
     minClientVerLbl: '最低客户端版本门禁（可选择版本、输入筛选，或跟随最新）',
@@ -108,9 +108,9 @@ const I18N = {
     save: '保存配置', testWebhook: '发送测试通知', edit: '编辑', pause: '停用', resume: '恢复',
     lockMember: '锁定', unlockMember: '解锁', lockedTag: '已手动锁', autoLockedTag: '已自动锁', exemptTag: '已豁免',
     lockModeLbl: '客户端锁定状态', lockReasonLbl: '锁定原因（选填，将展示给成员）',
-    usageSinceLbl: '用量起计时间（留空则不限制，忽略早于该小时的历史用量）',
-    purgeBeforeSinceLbl: '同时清理起计时间之前已入库的历史用量',
-    newMemberUsageSinceNowLbl: '仅从现在开始统计（拉新进组成员请勾选，避免计入入组前 31 天历史）',
+    usageSinceLbl: '用量起计时间（按小时统计，留空则不限制）',
+    purgeBeforeSinceLbl: '同时清理起计小时之前已入库的历史用量',
+    newMemberUsageSinceNowLbl: '从当前小时起计，可能包含本小时内早于入组的用量',
     rotate: '重置码', addDeviceInvite: '新增设备码', del: '移除', saveMember: '保存', cancel: '取消',
     cycleFloorSummary: '官方中途重置兜底：手动标记本轮周池起算时间（不删历史用量）',
     cycleFloorHint: '若 Google 在周周期中途临时回满额度但保留旧重置时间，系统会自动识别显著回弹；如遇未捕获的官方重置，可在此指定本轮周池分摊的起算时间，不删除任何历史记录。',
@@ -118,7 +118,7 @@ const I18N = {
     cycleFloorOptGemini: 'Gemini 周池', cycleFloorOptClaude: 'Claude 周池', cycleFloorOptAll: 'Gemini + Claude 双池',
     saveCycleFloorBtn: '设为本轮起点', setCycleFloorNowBtn: '从现在起算', clearCycleFloorBtn: '恢复默认周期',
     copyInvite: '复制邀请码', copied: '已复制', pausedTag: '已停用',
-    guideTitle: '30 秒加入家庭组（零隐私泄露）',
+    guideTitle: '30 秒加入家庭组',
   },
   en: {
     today: 'Today', week: '7 days', cycle: 'Cycle', days30: '30 days',
@@ -132,7 +132,7 @@ const I18N = {
     modelTitle: 'Model usage share', modelSub: '3-tier pricing · USD as ref',
     pricingTierLbl: 'Model reference pricing & quota multipliers',
     syncPricingBtn: 'Sync live pricing',
-    privacyNote: 'Privacy guarantee: clients read only numeric SQLite stats — zero prompts, code, paths, or Google tokens leave your device.',
+    privacyNote: 'The board receives usage, quota, device and account verification data. Chats, code, file paths and Google credentials stay off the board.',
     ok: 'Balanced', warn: 'Above share', over: 'Over share', online: 'Online', idle: 'Idle', offline: 'Offline', never: 'No sync yet',
     adminPanel: 'Family manager', unlockHead: 'Unlock Family Group Console',
     adminKeyLbl: 'Enter your manager secret (AGY_FAMILY_ADMIN_KEY)', unlock: 'Unlock console',
@@ -181,14 +181,14 @@ const I18N = {
     recommendedTag: 'Recommended',
     autoLockFullSyncLbl: 'Wait for usage sync before auto-locking',
     autoLockFullSyncDesc: 'Subscriptions only. Provisional overages trigger alerts only. Gemini and Claude are verified separately. Offline devices can delay a pool lock, but not manual locks or individual spending caps.',
-    overQuotaActionHint: 'Applies only to bound family accounts. Managers are exempt from auto-lock. Each subscription pool is enforced separately. By default, substantial reported usage can trigger a provisional lock that clears if later syncs bring usage under the limit. Bypassing enforcement raises a lock.bypassed alert.',
+    overQuotaActionHint: 'Applies only to bound family accounts. Managers are exempt from auto-lock. Each subscription pool is enforced separately. By default, substantial reported usage can trigger a provisional lock that clears if later syncs bring usage under the limit. Usage reported during a lock may include late reports or work already in progress.',
     maskEmailLbl: 'Mask emails on board', maskIpLbl: 'Mask IP addresses on board',
     unlimitedPoolsLbl: 'Unlimited weekly pools (subscription mode)', unlimitedGeminiLbl: 'Gemini weekly pool unlimited', unlimitedClaudeLbl: 'Claude / 3rd-party weekly pool unlimited',
     unlimitedPoolDesc: 'Usage is still tracked, but never flagged over, alerted or auto-locked (explicit USD caps still apply)', unlimitedTag: 'Unlimited',
     warnPct: 'Share warn %', offlineHrs: 'Offline hours',
     syncIntervalLbl: 'Sync interval',
     syncIntervalHintLbl: 'Sync interval',
-    syncIntervalHint: 'Shared by Stop hook and sync --watch (min 15s). Usage and quota upload together; 180s until synced.',
+    syncIntervalHint: 'The Stop hook runs after each turn. Periodic sync requires a running sync --watch process. The interval defaults to 180s (min 15s). Online status alone cannot confirm background sync or pre-request checks.',
     tzLbl: 'Timezone',
     viewKeyLbl: 'Family group view key (optional; auto-carried in new invites)',
     minClientVerLbl: 'Minimum client version gate (pick version, type to filter, or follow latest)',
@@ -200,9 +200,9 @@ const I18N = {
     save: 'Save changes', testWebhook: 'Send test alert', edit: 'Edit', pause: 'Pause', resume: 'Resume',
     lockMember: 'Lock', unlockMember: 'Unlock', lockedTag: 'Manual lock', autoLockedTag: 'Auto-locked', exemptTag: 'Exempt',
     lockModeLbl: 'Client lock status', lockReasonLbl: 'Lock reason (optional, shown to member)',
-    usageSinceLbl: 'Count usage from (blank = no cutoff; buckets before this hour are ignored)',
-    purgeBeforeSinceLbl: 'Also purge existing buckets recorded before this cutoff',
-    newMemberUsageSinceNowLbl: 'Count usage from now only (check when adding a new member to skip prior 31d history)',
+    usageSinceLbl: 'Count usage from (hourly buckets, blank for no cutoff)',
+    purgeBeforeSinceLbl: 'Also purge stored usage before the first included hour',
+    newMemberUsageSinceNowLbl: 'Start with the current hour, including any usage earlier this hour before joining',
     rotate: 'Rotate', addDeviceInvite: 'Add device', del: 'Remove', saveMember: 'Save', cancel: 'Cancel',
     cycleFloorSummary: 'Mid-cycle reset fallback: set weekly split start time (keeps history)',
     cycleFloorHint: 'When Google resets a weekly pool mid-cycle while keeping the old reset time, significant rebounds are cut off automatically; use this to mark a custom split start time without deleting usage history.',
@@ -328,6 +328,15 @@ function formatPendingMembersShort(names, maxNames) {
     ? shown.join(sep) + ' 等 ' + arr.length + ' 人'
     : shown.join(sep) + ' +' + (arr.length - limit);
 }
+function manualLockSummary(lock) {
+  const zh = lang === 'zh';
+  const pool = lock.manualPool === 'thirdParty' ? 'Claude' : lock.manualPool === 'gemini' ? 'Gemini' : '';
+  const scope = pool || (zh ? '全部模型池' : 'All pools');
+  const expiry = lock.until ? (zh ? '至 ' : 'Until ') + fmtBoardTime(lock.until) : (zh ? '等待手动解除' : 'Until manually released');
+  const combined = lock.automaticLock?.locked && (lock.lockedPools?.length || 0) > 1;
+  return [(zh ? '手动暂停 ' : 'Manual pause · ') + scope, lock.reason, expiry,
+    combined ? (zh ? '另一池受自动策略限制' : 'Other pool restricted by policy') : ''].filter(Boolean).join(' · ');
+}
 function renderMemberLockTag(lockInfo, opts) {
   if (!lockInfo) return '';
   const lockSvg = '<span class="ntag-lock-ico" aria-hidden="true"><svg width="10" height="10" viewBox="0 0 16 16" fill="none"><rect x="3" y="7" width="10" height="7" rx="1.8" stroke="currentColor" stroke-width="1.6"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></span>';
@@ -341,14 +350,14 @@ function renderMemberLockTag(lockInfo, opts) {
     const scopedPool = Array.isArray(lockInfo.lockedPools) && lockInfo.lockedPools.length === 1 ? lockInfo.lockedPools[0] : null;
     const isManual = lockInfo.source === 'manual';
     const label = isManual
-      ? t('lockedTag')
+      ? t('lockedTag') + (lockInfo.manualPool ? ' · ' + (lockInfo.manualPool === 'gemini' ? 'Gemini' : 'Claude') : '')
       : scopedPool === 'thirdParty'
         ? (lang === 'zh' ? '已自动锁（仅限 Claude 池）' : 'Auto-locked (Claude only)')
         : scopedPool === 'gemini'
           ? (lang === 'zh' ? '已自动锁（仅限 Gemini 池）' : 'Auto-locked (Gemini only)')
           : t('autoLockedTag');
     let tip = isManual
-      ? (lang === 'zh' ? '管理员手动锁定' : 'Manually locked by manager')
+      ? manualLockSummary(lockInfo)
       : scopedPool === 'thirdParty'
         ? (lang === 'zh' ? 'Claude 池超额自动锁定（Gemini 池仍可正常使用，重置后自动恢复）' : 'Claude auto-locked (Gemini pool remains usable until reset)')
         : scopedPool === 'gemini'
@@ -359,7 +368,7 @@ function renderMemberLockTag(lockInfo, opts) {
         ? '；基于当前大量已上报消耗触发，待 ' + (pendingFull || '其他成员') + ' 同步后若核实未超额将自动解除'
         : '; triggered by substantial reported usage, and auto-releases if ' + (pendingFull || 'unsynced peers') + ' sync and bring share under 100%';
     }
-    if (lockInfo.reason) tip += ' · ' + lockInfo.reason;
+    if (!isManual && lockInfo.reason) tip += ' · ' + lockInfo.reason;
     return '<span class="ntag ntag-over" title="' + esc(tip) + '">' + lockSvg + '<span>' + esc(label) + '</span></span>';
   }
   if (lockInfo.deferred) {
@@ -367,6 +376,11 @@ function renderMemberLockTag(lockInfo, opts) {
     const poolPrefix = defPools.length === 1
       ? (defPools[0] === 'thirdParty' ? 'Claude ' : 'Gemini ')
       : '';
+    if (lockInfo.deferReason === 'low-report-rate') {
+      const label = lang === 'zh' ? '暂缓自动锁（费率待核实）' : 'Auto-lock held · check rate';
+      const tip = poolPrefix + (lang === 'zh' ? '上报费率低于参考下限，尚未确认漏报。' : 'Reported cost per percentage point is below the usual minimum. Missing usage is unconfirmed.');
+      return '<span class="ntag ntag-warn ntag-lock-note" title="' + esc(tip) + '">' + clockSvg + '<span>' + esc(label) + '</span></span>';
+    }
     if (lockInfo.deferReason === 'unattributed') {
       const uPct = Number(lockInfo.unattributedPct) || 0;
       const uNoteZh = uPct > 0 ? '（已剥离 ' + uPct + '%）' : '';
@@ -587,13 +601,55 @@ function fmtResetCountdown(ms) {
   return remH > 0 ? d + 'd' + remH + 'h' : d + 'd';
 }
 
+function fmtBoardTime(ms, offsetMin = boardTzOffsetMin) {
+  const d = new Date(Number(ms) + Number(offsetMin) * 60_000);
+  if (!ms || !Number.isFinite(d.getTime())) return '';
+  const iso = d.toISOString();
+  return iso.slice(5, 10).replace('-', '/') + ' ' + iso.slice(11, 16);
+}
+function renderDeviceActivity(device) {
+  const zh = lang === 'zh';
+  const unknown = zh ? '未知' : 'Unknown';
+  const d = device.diagnostics || {};
+  const triggers = {
+    stop: zh ? 'Stop 钩子' : 'Stop hook', manual: zh ? '手动同步' : 'Manual sync',
+    slash: '/family', watch: 'sync --watch', join: zh ? '加入家庭组' : 'Join',
+    retry: zh ? '队列重试' : 'Queue retry',
+  };
+  const trigger = Object.hasOwn(triggers, d.trigger) ? triggers[d.trigger] : unknown;
+  const rows = [
+    [zh ? '用量截至' : 'Usage through', device.usageThroughAt],
+    [zh ? '最近采集' : 'Last scan', d.collectedAt],
+    [zh ? '成功上传' : 'Last upload', d.uploadedAt],
+    [zh ? '提交的已核验读数' : 'Verified quota reading', d.quotaAt],
+    [zh ? '请求前检查' : 'Pre-invocation check', d.preInvocationAt],
+    [zh ? '收到策略' : 'Policy received', d.policyReceivedAt],
+  ];
+  return '<details class="device-activity"><summary>' +
+    esc((zh ? '设备诊断 · 触发方式 ' : 'Device activity · Trigger ') + trigger) + '</summary>' +
+    '<dl>' + rows.map(([name, at]) => '<div><dt>' + esc(name) + '</dt><dd>' + esc(fmtBoardTime(at) || unknown) + '</dd></div>').join('') +
+    '</dl><p>' + esc(zh
+      ? '检查和策略时间由客户端在下次同步时报告。在线和同步间隔都不能证明拦截正在运行。'
+      : 'Checks and policy receipts are reported on the next sync. Presence and sync intervals do not confirm enforcement.') +
+    '</p></details>';
+}
+function fmtBoardClock(ms) {
+  return new Date(Number(ms) + boardTzOffsetMin * 60_000).toISOString().slice(11, 19);
+}
 function fmtResetTimeShort(resetAtMs, withDate) {
-  if (!resetAtMs || !Number.isFinite(Number(resetAtMs))) return '';
-  const dt = new Date(Number(resetAtMs));
-  const hh = String(dt.getHours()).padStart(2, '0');
-  const mm = String(dt.getMinutes()).padStart(2, '0');
-  if (!withDate) return hh + ':' + mm;
-  return (dt.getMonth() + 1) + '/' + dt.getDate() + ' ' + hh + ':' + mm;
+  const time = fmtBoardTime(resetAtMs);
+  return withDate ? time : time.slice(6);
+}
+
+function usageStartHour(ms) {
+  return Math.floor(ms / 3_600_000) * 3_600_000;
+}
+function usageStartHint(ms, tzMin = boardTzOffsetMin) {
+  if (!(ms > 0)) return '';
+  const time = fmtBoardTime(usageStartHour(ms), tzMin);
+  return lang === 'zh'
+    ? '实际从 ' + time + ' 起计，可能包含该小时内早于所选时间的用量。'
+    : 'Usage counts from ' + time + ', including earlier activity in the same hour.';
 }
 
 function quotaWindowInfo(mq, key) {
@@ -611,7 +667,28 @@ function quotaWindowInfo(mq, key) {
   const label = !verified ? (zh ? '未核验' : 'Unverified') : stale ? (zh ? '已过期' : 'Stale') :
     origin === 'manual' ? (zh ? '管理员' : 'Admin') : (zh ? '已核验' : 'Verified');
   return { warn: stale || !verified, text: [source, fmtAgo(observed), label].join(' · '),
-    time: observed ? new Date(observed).toLocaleString() : '' };
+    time: fmtBoardTime(observed) };
+}
+function quotaTierLabel(mq) {
+  return mq.planTier && !mq.planTierReference ? mq.planTier : (lang === 'zh' ? '套餐待核验' : 'Plan unconfirmed');
+}
+function quotaTierReference(mq) {
+  if (!mq.planTierReference) return '';
+  return [lang === 'zh' ? '成员参考' : 'Member reference', mq.planTier, fmtAgo(mq.planTierReference.observedAt)].join(' · ');
+}
+function quotaReadings(mq) {
+  const list = [];
+  for (const [key, prefix, name] of [['gemini', 'gemini', 'Gemini'], ['thirdParty', '3p', 'Claude']]) {
+    for (const [field, duration, zh, en] of [['weekly', 'weekly', '周池', 'weekly'], ['fiveHour', '5h', '5 小时', '5h']]) {
+      const id = prefix + '-' + duration;
+      const pct = mq?.[key]?.[field + 'Pct'];
+      const observedAt = pct == null ? null : mq?.windowObservedAt?.[id] || mq?.observedAt;
+      list.push({ id, label: name + ' ' + (lang === 'zh' ? zh : en), pct, observedAt,
+        resetAt: mq?.[key]?.[field + 'ResetAt'],
+        usable: pct != null && mq?.windowVerified?.[id] !== false && !(mq?.windowStale?.[id] ?? mq?.stale) });
+    }
+  }
+  return list;
 }
 function mqHealthCls(pct) {
   if (pct === null || pct === undefined) return '';
@@ -686,8 +763,8 @@ function applyI18n() {
   const updLine = document.getElementById('updatedLine');
   if (updLine) {
     updLine.title = lang === 'zh'
-      ? '页面最后拉取时间（成员端数据按「配额与规则」中的同步间隔上报）'
-      : 'Last board refresh time (member devices upload on the configured sync interval)';
+      ? '页面最后刷新时间（看板时区）。展开待核对项可查看设备用量同步进度。'
+      : 'Last refresh in the board time zone. Expand pending items to see device upload progress.';
   }
   const minVerEl = document.getElementById('setMinClientVer');
   if (minVerEl) {
@@ -1003,7 +1080,7 @@ function renderGuideBody() {
           '<strong>当前版本与一键升级</strong>' +
           '<span class="ntag ntag-good mono">v' + esc(curVer) + '</span>' +
         '</div>' +
-        '<div style="color:var(--body);margin-top:6px;line-height:1.6">已加入的成员无需重新填邀请码，终端运行一行命令即可升级到最新版并自动刷新 <code>/family</code> 钩子与额度采集：</div>' +
+        '<div style="color:var(--body);margin-top:6px;line-height:1.6">运行以下命令即可升级并刷新已启用的 <code>/family</code> 钩子。已加入的成员无需重新填写邀请码。</div>' +
         '<div style="display:flex;align-items:center;gap:8px;margin-top:8px">' +
           '<div class="code-block mono" style="flex:1;margin:0">' + esc(upgradeCmd) + '</div>' +
           '<button type="button" class="btn" id="copyUpgradeCmdBtn" style="flex-shrink:0">复制</button>' +
@@ -1014,8 +1091,9 @@ function renderGuideBody() {
       '<div style="color:var(--body);margin-top:6px;line-height:1.6">复制家庭组管理员发来的 1 行命令在终端执行（需 Node.js ≥ 22.13），即可同时托管本机 <strong>Antigravity 桌面版 IDE + agy CLI</strong>，开启对话级自动同步并全局注册 <code>/family</code> 零 Token 指令：</div>' +
       '<div class="code-block mono">npm i -g agy-family &amp;&amp; agy-family join "agyfam://join?d=..."</div>' +
       '<div style="color:var(--muted);font-size:11.5px;margin-top:6px">在桌面 IDE 或 CLI 对话框随时输入 <code>/family</code>、<code>/family 7d</code>、<code>/family open</code>、<code>/family sync</code>、<code>/family audit</code>（0 Token 消耗）。</div></div>' +
-      '<div class="guide-card"><strong>隐私承诺与非家庭组号自动免计</strong>' +
-      '<div style="color:var(--body);margin-top:6px;line-height:1.6">仅只读扫描本机对话的数值统计（按小时汇总 / 模型 / Token 计数），<strong>绝不上传 Prompt、代码、路径或 Google 凭据</strong>；若管理员绑定了家庭组邮箱 <code>SHA-256</code> 指纹，切到个人/工作号期间产生的用量会自动排除免计。</div></div>';
+      '<div class="guide-card"><strong>检查自动同步</strong><p>Stop 在对话结束时排队，<code>sync --watch</code> 仅在进程运行时轮询。T3 与独立 ACP 插件只触发同步。新会话开始时，支持 PreInvocation 的原生客户端才检查策略。展开设备诊断查看最近记录，或运行 <code>agy-family doctor --offline</code>。</p></div>' +
+      '<div class="guide-card"><strong>账号识别与隐私</strong>' +
+      '<div style="color:var(--body);margin-top:6px;line-height:1.6">客户端可能从本机凭据中读取身份信息，查询额度时可能调用官方 <code>agy</code>。绑定家庭邮箱后，会排除已识别的其他账号用量。<strong>对话、代码、文件路径和 Google 凭据不会上传到看板。</strong>用 <code>agy-family sync --dry-run</code> 可预览上报内容。</div></div>';
   } else {
     el.innerHTML =
       '<div class="guide-card">' +
@@ -1023,7 +1101,7 @@ function renderGuideBody() {
           '<strong>Current Version &amp; One-Command Upgrade</strong>' +
           '<span class="ntag ntag-good mono">v' + esc(curVer) + '</span>' +
         '</div>' +
-        '<div style="color:var(--body);margin-top:6px;line-height:1.6">Existing members keep their credentials and do not need to re-join. Run one command to upgrade and automatically refresh <code>/family</code> hooks &amp; quota sync:</div>' +
+        '<div style="color:var(--body);margin-top:6px;line-height:1.6">Run this command to upgrade and refresh enabled <code>/family</code> hooks. Existing members keep their credentials.</div>' +
         '<div style="display:flex;align-items:center;gap:8px;margin-top:8px">' +
           '<div class="code-block mono" style="flex:1;margin:0">' + esc(upgradeCmd) + '</div>' +
           '<button type="button" class="btn" id="copyUpgradeCmdBtn" style="flex-shrink:0">Copy</button>' +
@@ -1034,8 +1112,9 @@ function renderGuideBody() {
       '<div style="color:var(--body);margin-top:6px;line-height:1.6">Run the 1-line command from your family manager (requires Node.js ≥ 22.13) to cover both <strong>Antigravity Desktop IDE and agy CLI</strong>, enable per-turn delta sync, and register <code>/family</code> everywhere:</div>' +
       '<div class="code-block mono">npm i -g agy-family &amp;&amp; agy-family join "agyfam://join?d=..."</div>' +
       '<div style="color:var(--muted);font-size:11.5px;margin-top:6px">Type <code>/family</code>, <code>/family 7d</code>, <code>/family open</code>, <code>/family sync</code>, or <code>/family audit</code> anytime in IDE or CLI with 0 tokens.</div></div>' +
-      '<div class="guide-card"><strong>Privacy &amp; Non-Family Account Auto-Skip</strong>' +
-      '<div style="color:var(--body);margin-top:6px;line-height:1.6">Scans only local read-only SQLite numeric stats — never prompts, code, paths, or credentials. When a family email SHA-256 is bound, switching to any other Google account automatically skips non-family usage.</div></div>';
+      '<div class="guide-card"><strong>Check automatic sync</strong><p>Stop queues uploads after turns. <code>sync --watch</code> polls while running. T3 and custom ACP plugins only trigger sync. Native clients supporting PreInvocation check policy before a new turn. See device activity or run <code>agy-family doctor --offline</code>.</p></div>' +
+      '<div class="guide-card"><strong>Account checks and privacy</strong>' +
+      '<div style="color:var(--body);margin-top:6px;line-height:1.6">The client may read identity information from local credentials and run the official <code>agy</code> CLI to check quota. Binding a family email excludes usage identified as belonging to other accounts. <strong>Chats, code, file paths and Google credentials stay off the board.</strong> Preview a sync with <code>agy-family sync --dry-run</code>.</div></div>';
   }
   document.getElementById('copyUpgradeCmdBtn')?.addEventListener('click', async () => {
     try {
@@ -1171,7 +1250,8 @@ function computeMemberDetailFp(d, memberId) {
     m.usedUsd || 0,
     m.integrityFlags7d || 0,
     m.updateDeviceCount || 0,
-    m.lock?.locked ? 1 : 0,
+    JSON.stringify(m.lock || null),
+    JSON.stringify([m.subscriptionUsage?.gemini?.budget, m.subscriptionUsage?.thirdParty?.budget]),
     m.quotaUsedPct || 0,
   ].join('|');
 }
@@ -1239,7 +1319,7 @@ async function fetchBoard(opts) {
       }
       const updEl = document.getElementById('updatedLine');
       if (updEl) {
-        updEl.textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+        updEl.textContent = fmtBoardClock(Date.now());
       }
       return;
     }
@@ -1345,6 +1425,7 @@ async function fetchBoard(opts) {
     lastBoardFetchedAt = Date.now();
     lastBoardData = data;
     renderBoard(data, { silent });
+    updateOpenQuotaPanel(data);
     if (isTabOrManual) {
       triggerReveal(document.getElementById('memberRows'));
       triggerReveal(document.getElementById('modelList'));

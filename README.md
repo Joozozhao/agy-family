@@ -17,7 +17,7 @@
 > Google 家庭组（最多 6 人）共享同一个 Antigravity 额度池，但官方**只显示总剩余，不展示每个成员各用了多少**——额度提前见底时根本说不清是谁用超了。
 >
 > **它起什么作用？**
-> 每位成员在本机装一个零依赖客户端，只读取本地**纯数值统计**（时间、模型、Token、参考金额）汇总到你们私有的看板里，把**每人用了多少、占共享池几成、有没有超过约定份额**算得明明白白；还可在后台开启**超额自动中断**，成员用超后在发往模型前直接拦截请求并给出剩余恢复时间；**绝不上传任何聊天内容、代码或账号密码**。
+> 每位成员在本机装一个零依赖客户端，在本地提取**用量统计**（时间、模型、Token、参考金额）汇总到你们私有的看板里，把**每人用了多少、占共享池几成、有没有超过约定份额**算得明明白白；还可在后台开启**超额自动中断**，成员用超后在发往模型前直接拦截请求并给出剩余恢复时间；**绝不上传任何聊天内容、代码或账号密码**。
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/xy-tuoren/agy-family)
 
@@ -42,8 +42,8 @@
 
 - **额度用爆说不清是谁超额 → Gemini / Claude 双池透明核算**：同时统计 **Antigravity 2.0 桌面端、IDE、`agy` CLI** 以及 **Orca / T3 Code / 独立 ACP**，对照共享 5h / 周池拆出 Gemini 与 Claude 两条独立进度条（区分「已满额」与「超额」），支持把仅用网页端的家人设为 **`0%` 不占份额**，并可配置超额群提醒（飞书 / 钉钉 / 企微 / Telegram / Discord）。
 - **只提醒拦不住继续超用 → 超额自动中断请求与按池放行**：后台「配额与规则」支持三档策略（默认仅提醒 / 手动锁定 / **`auto-lock` 超额自动拦截**）。开启后，超额成员在发送消息前会由本地 Hook 直接中断请求并弹出明确提示（不消耗额度）；双池模式下若仅单池超额，只暂停超额池并提示切回仍有额度的另一模型池；切回个人非家庭组号自动放行。
-- **担心监控工具偷看隐私 → 只传纯数字，随时可自查**：仅只读提取时间桶、模型、Token 和参考金额，**绝不上传提示词、回复、代码、文件路径或 Google 凭据**，随时运行 `agy-family audit` 核对原始上报 JSON。
-- **切号混算 / 删记录少报 / 绕过拦截 → 自动免计 + 防篡改对账**：切到非家庭组 Gmail 自动暂停上报避免误算；服务端高水位锁定绝不少算，内置删记录检测、跨时段异常掉额归因、绕过锁定告警（`lock.bypassed`）与逐设备版本门禁（`426` 恢复指引）。
+- **隐私与自查**　用量同步包含小时统计、设备标识、版本、账号校验状态和可用额度。提示词、回复、代码、文件路径和 Google 凭据不会发给看板。可用 `agy-family sync --dry-run` 预览，或用 `agy-family audit` 查看本机最近保存的成员上报内容。
+- **切号混算 / 删记录少报 / 绕过拦截 → 自动免计 + 防篡改对账**：切到非家庭组 Gmail 自动暂停上报避免误算；服务端按已上报的最高累计值对账，内置删记录检测、跨时段异常掉额归因、锁定期间上报提醒（`lock.bypassed`）与逐设备版本门禁（`426` 恢复指引）。
 - **不想专门花钱买服务器 → 零成本私有部署**：零依赖单包，可直接跑在 **Cloudflare Workers + D1 永久免费层**，也支持 **Docker / Node.js SQLite** 自托管。
 
 ---
@@ -54,20 +54,27 @@
 
 - **开启方式**：打开看板右上角 **「家庭组管理」→「配额与规则」→「超额处置策略」**，按需选择：
   1. **仅提醒（默认）**：看板标红并推送 Webhook 提醒，不阻断对话。
-  2. **手动锁定**：管理员在成员列表按需一键「锁定 / 解锁」指定成员。
+  2. **手动锁定**　管理员在「家庭成员」中点击「锁定」，选择全部模型池、仅 Gemini 或仅 Claude，填入可选原因后保存。单池可选手动解除或在该池本周重置时解除。
   3. **超额自动锁定（`auto-lock`）**：成员超出个人配额后，客户端在发出模型请求前自动中断，不消耗额外额度。
 - **被中断时的客户端提示示例**：
   > 🔒 agy-family 已拦截本次请求：本轮家庭组 Gemini 共享额度已超出约定上限（已用个人限额 172.5%，占共享池 34.5% / 分配份额 20%），已按管理员策略自动暂停 Gemini 模型。预计 6d3h 后自动恢复。当前 Claude 池仍有可用额度，请显式切换为 Claude 模型即可继续使用（或切换到非家庭组 Google 账号，输入 `/family` 查看详情）。
 - **核心机制**：
   - **按模型池独立中断**：双池模式下，仅 Gemini 超额只拦 Gemini，切换到仍有额度的 Claude 池可正常继续（反之亦然）。
-  - **即时解锁与自动恢复**：主号周额度重置后自动恢复；管理员在后台调高该成员限额或点击解锁后，下一条消息即时核验放行，同时看板顶部会向成员本人展示锁定状态与恢复倒计时。
-  - **新一周的待核对用量**：还有设备未同步时，Gemini 和 Claude 周池分别估算。若本周全员核实的消耗不足 5 个百分点，服务端可参考同一家庭、同一套餐、同一池上一周期的可信费率。无法解释的掉额暂不摊给成员，补传后重新计算。若本周尚无核实水位且无可用历史样本，仍按已上报用量分摊，进度可能偏高。每池只保留一份内部样本，包含重置时间、套餐、活跃成员 ID 和每个百分点的参考费用。升级时不从旧数据补建样本。服务端按池核对观测时间，迟到或同一时刻重放的套餐变化和余额回升不会清除较新的样本。
+  - **重复拦截提示**　桌面端和 IDE 在同一会话内重复投递相同消息时，同一模型池和锁定策略在 60 秒内只提示一次，每次重试仍会检查并执行拦截。新消息、其他会话或锁定范围变化会重新提示。CLI 重试保留简短错误，方便脚本识别失败。可输入 `/family` 查看当前状态。
+  - **手动暂停的期限**　定时暂停按保存时确认的该池重置时间解除。时间未知或已变化时，请先刷新并确认。手动解除或到期后恢复原自动策略，其他超额限制仍然有效。调高份额不会解除手动暂停。各设备收到策略后生效，自动选模可能命中受限池，请明确选择可用模型。
+  - **新一周的待核对用量**：还有设备未同步时，Gemini 和 Claude 周池分别估算。若本周全员核实的消耗不足 5 个百分点，服务端可参考同一家庭、同一套餐、同一池上一周期的可信费率。无法解释的掉额暂不摊给成员，补传后重新计算。若本周还没有全员核实的读数，也没有可信的历史费率，通常仍按已上报用量分摊。周中重置后，如果看板已标记重置时间、其他成员还没同步且用量有参考价格，看板会按套餐和模型池估算已上报用量能解释的消耗，其余部分留待核对。手填余额不触发这项估算。每池只保留一份内部样本，包含重置时间、套餐、活跃成员 ID 和每个百分点的参考费用。升级时不从旧数据补建样本。服务端按池核对观测时间，迟到或同一时刻重放的套餐变化和余额回升不会清除较新的样本。
   - **设备未同步时的自动锁定**：默认情况下，若暂估超额且已上报用量较大，系统会先锁定，其他成员补传后若不再超额则自动解除。更担心误锁？在「配额与规则 → 超额自动锁」开启「用量同步核实后再自动锁定」（`autoLockRequireFullSync`，默认关闭）。订阅模式下，暂估超额只提醒并显示待同步成员，Gemini 和 Claude 分别核实。设备长期离线可能推迟该池的锁定；手动锁和独立费用上限不受影响。
-  - **安全豁免与防绕过**：家庭组管理员默认豁免，成员切回非家庭组个人 Google 账号自动放行，`/family` 指令始终可用；如果有人手动移除或禁用本地 Hook 硬用，3 分钟宽限期后服务端会记录高危 `lock.bypassed` 审计事件并推送 Webhook 告警。
+  - **豁免与锁定期间上报**　管理员默认豁免，切到个人号时自动放行，`/family` 始终可用。只锁 Claude 时，`lock.bypassed` 提醒仅统计 Claude 增量。小时汇总无法确认请求开始时间，提醒可能包含锁前补报或在途任务。
 
 ---
 
 ## 快速上手（需 Node.js ≥ 22.13）
+
+**从 v0.7.29 升级**　在出现重复拦截提示的设备上运行 `agy-family update` 即可。此次修复作用于客户端，无需重新加入家庭组、重新部署看板或迁移数据库。
+
+**从 v0.7.28 升级**　每个看板由管理员更新一次。先备份数据库，Docker / Node.js 沿用原数据卷或 SQLite 文件，启动后自动迁移。Cloudflare 用新版 `agy-family deploy` 更新原项目，或在发布 Worker 前将原 D1 的迁移依次应用到 [0026](./packages/worker/migrations/0026_device_activity.sql) 和 [0027](./packages/worker/migrations/0027_member_lock_pool.sql)。既有手动锁仍覆盖全部模型池。
+
+普通成员无需部署看板或重新加入。v0.7.28 客户端已能识别单池限制。要看到新增的触发方式、Hook 检查与策略接收时间，或在离线时分别判断同时生效的手动和自动限制，请在运行客户端的设备上执行 `agy-family update`，再执行 `agy-family sync`。
 
 ### 1. 管理员：部署看板（二选一）
 
@@ -109,6 +116,10 @@ agy-family invite "Alice" --email "alice@gmail.com" --quota 20
 
 订阅模式下 Gemini 周池和 Claude（第三方）周池分开核算，可以用 `--quota-gemini <pct>` / `--quota-claude <pct>` 给单个池单独设份额（不传则沿用 `--quota`，`0` 表示不分配该池；每个池各自合计不超过 100%），也可以之后在管理面板的成员编辑里调整。
 
+已有成员要加一台电脑，可在后台点「新增设备码」，或运行 `agy-family invite "Alice" --add-device --label "工作电脑"`。附加码是持续有效的成员凭据，请私下交付。每名成员最多保留 16 个附加码，满额时拒绝新建并保留原码。设备名额另算，最多 8 台。只有确定要让所有旧设备重新加入时才用「重置码」。
+
+成员起计按整小时保留用量。以 UTC+8 看板为例，设置 23:46 起计时，23:45 和 23:47 的两次请求都会计入。后台会显示实际起点 23:00，勾选清理历史记录也只会删除 23:00 之前的小时桶。
+
 ### 3. 成员：一行加入（之后自动同步）
 
 ```sh
@@ -120,16 +131,69 @@ agy-family join "agyfam://join?d=..."
 
 - `/family`（支持 `7d` / `cycle` / `30d`）— 查看排行与个人额度进度
 - `/family open` — 免密打开网页看板
-- `/family audit` — 查看最近一次上报的原始 JSON（验证无隐私）
+- `/family audit` — 预览最近保存的成员上报数据（验证无隐私）
 - `/family sync` · `agy-family update` · `agy-family uninstall` — 手动同步 / 一键升级 / 彻底卸载
 
-> **已绑定 Google 账号的成员（Orca 说明）**：由于 Orca 的会话库不记录逐条步骤的历史账号归属且不触发 CLI Stop 钩子，绑定模式下**默认跳过 Orca 用量**（即使目录里存在本地 OAuth 凭据文件，也不会自动放行），以防同会话切换个人号时混报。若你在这台设备上**仅用家庭账号**使用 Orca，可显式运行 `agy-family trust-hosted on`（或单次 `agy-family sync --trust-hosted`）计入；随时可运行 `agy-family trust-hosted off` 关闭，下次同步会自动清理遗留的未发送 Orca 重试/重放记录（已入库的历史统计保留，且 `v0.7.12+` 升级切换默认排除时服务端自动一次性平滑重设基线，不误报删库）。其他来源与未绑定成员不受影响。
+#### T3 Code、Orca、Paseo 和其他 ACP 客户端
+
+请在**实际运行 `agy acp` 并保存会话库的电脑**上加入家庭组。使用 WSL 或远程主机时，在对应环境里安装。普通加入会启用自动同步，已有成员可以运行 `agy-family hook on`，然后重启已有的客户端会话。每轮对话结束时，`Stop` 钩子把用量放入同步队列，发送间隔由看板控制。
+
+| 客户端 | 用量来源 | 接入方式 |
+| --- | --- | --- |
+| Paseo、Zed、JetBrains 等使用默认 `agy acp` 的客户端 | CLI | 沿用官方 CLI 的会话库和全局钩子，同一份记录只计一次。 |
+| Orca | Orca | 扫描桌面目录和 `~/.orca/agy-sessions`，兼容 `ORCA_USER_DATA_PATH` 和 `ORCA_USER_DATA`。支持全局钩子的会话可自动上报。绑定邮箱时默认跳过，授权方式见下文。 |
+| T3 Code | T3 Code | 在已有的独立账号目录安装 `agy-family-sync` 插件。自定义路径时保持 `T3CODE_HOME` 一致。新增实例后运行一次 `agy-family sync` 补装。 |
+| 独立 ACP | ACP | 自动识别 `~/.gemini/antigravity-acp`、`GEMINI_HOME` 下的会话库和 `ANTIGRAVITY_HOME` 指向的数据目录。独立配置可按下面的命令登记。 |
+
+**Orca 账号授权**　同一会话可能跨账号使用，数据库没有逐步记录历史邮箱。仅当本机 Orca 专用家庭账号时，运行 `agy-family trust-hosted orca`，只允许能核实登录邮箱匹配的 Orca 库。多家庭可追加 `--group <组名或序号>`。用 `agy-family trust-hosted off` 恢复默认并在下一次同步清除未发送的 Orca 重试记录，已入库统计保留。旧的 `trust-hosted on` 和单次 `sync --trust-hosted` 还会信任身份未核实的 Orca、T3 和 ACP 库，仅适合这些客户端都专用家庭账号的设备。
+
+**登记独立配置**　将下面的示例路径换成客户端传给 `agy acp --gemini-dir` 的绝对路径。默认检查其中的 `antigravity-cli/conversations` 和 `antigravity-acp/conversations`。若客户端另设 `--app-data-dir`，在 `acp add` 后追加相同参数，指向包含 `conversations` 的目录。可传绝对路径，或相对于该配置目录的路径。
+
+```sh
+agy-family acp add "/path/to/agent-profile"
+agy-family acp list
+agy-family sync --dry-run --no-probe
+```
+
+- 登记只保存在本机。已启用 Hook 时，独立配置使用只包含 `Stop` 的插件，不修改原有 `config/hooks.json`，不提供发送前拦截或 `/family` 指令。加 `--no-hook` 可只登记扫描目录。用 `agy-family acp remove "/path/to/agent-profile"` 取消登记，保留会话和登录文件。
+- `agy-family hook status` 查看已安装的插件数量，`agy-family doctor --offline` 排查未安装的实例或上次跳过的会话库。插件冲突、只读配置或客户端不执行钩子时，可在后端保持 `agy-family sync --watch --no-probe` 运行。`agy-family hook off` 移除未经修改的托管插件。
+- 绑定模式下，明确使用 API Key 或其他账号的托管库不会计入。客户端在本机记录已观察到的切号时段，防止切回家庭号后把期间的用量补报。两次扫描之间发生又切回的登录变化无法从历史库准确还原，建议分账号使用不同配置。
+
+#### 哪台设备没有同步
+
+展开成员的「设备诊断」，分别查看用量截至时间、最近完整采集、成功上传、触发方式和该设备提交的已核验额度读数。请求前检查与策略接收时间由客户端在下次成功同步时上报，缺少记录时显示「未知」。新增字段只包含时间和预设触发方式。
+
+设备在线表示近期有联系。同步间隔控制上报频率，`Stop` 依赖对话结束事件，`sync --watch` 依赖常驻进程。用 `agy-family doctor --offline` 在对应设备核对最近记录。只有执行 `PreInvocation` 的入口支持发送前拦截，单独的 `Stop` 插件只负责同步。
+
+#### 清理本地旧对话
+
+服务端会保留已上报的用量。完整扫描确认移除的是已同步的历史会话时，只记普通审计信息，不增加风险数或推送告警。当前小时回退、会话内部异常缩减、同步不完整等情况仍按原风控规则处理。首次采集前已删除的内容无法恢复。
 
 #### 分叉后历史用量暴涨怎么办
 
 桌面版、独立 IDE 和 CLI 分别在本机识别分叉。复制的历史步骤只计一次，分叉后新增的步骤正常计入。步骤指纹留在本机。
 
 从旧版升级时，先更新家庭看板（Cloudflare 需应用 `0020_native_fork_dedup.sql`，Node.js 启动时自动迁移），再更新成员端的 `agy-family`。保留原始会话文件，在受影响的设备上运行 `agy-family sync --full --no-probe`，默认覆盖最近 31 天。看板会一次性校正能核实的重复用量和参考金额。文件数减少、有降级记录或重复量不足以解释差额时，原有统计仍受保护。
+
+#### 客户端什么时候调用官方 `agy`？
+
+官方客户端传来的 statusLine 可以直接提供余额。对话结束后若读数缺失或过期，后台也可能启动 `agy` 读取状态；核验登录身份、手动刷新和领取看板刷新请求也可能调用它。`agy-family sync --no-probe` 仅让这一次同步使用现有读数，后续 Hook 仍照常工作。
+
+为区分家庭号与个人号，客户端可能在本机读取登录状态、OAuth 文件或系统凭据中的身份信息。看板会收到账号校验结果、必要的摘要、用量和额度等数据，**不会收到 Google 令牌**。用 `agy-family doctor --offline` 检查各端账号状态，用 `agy-family sync --dry-run` 预览成员上报内容。项目无法保证第三方账号的风控结果。
+
+#### 官方在同一周内重置额度
+
+订阅看板的「本周期」按 Gemini 和 Claude 各自的周池起点统计，优先采用本轮标记的起算时间，否则按下次重置时间往前推 7 天。没有可用的周池起点时沿用月度周期。月度消费上限和 AI Credits 的计算保持原有周期。
+
+看板可识别部分余额回升，管理员也可以手动标记周池重置时间。若重置发生在小时中途，系统按设备、来源和模型扣除重置时已收到的累计值。例如重置前报了 100 步，同小时累计到 105 步，新周期只计 5 步，历史总量仍为 105 步。
+
+服务端临时保存累计读数和接收时间偏移，定期清理超过 15 天的读数。升级前缺少读数、首次离线补传跨过重置时刻，或极密集上报被合并时，拆分只能估算。小时内拆分依赖 [0025](./packages/worker/migrations/0025_quota_checkpoints.sql) 引入的读数。
+
+#### 周池预计何时用尽
+
+展开「周池预测」，查看 Gemini 和 Claude 各自的日均消耗、预计提前用尽时间或重置前预计消耗。进度按本轮全部掉额和经过时间推算，切换图表日期不会改变样本。读数需有效且本轮至少已过 6 小时、消耗至少 5 个百分点。
+
+整池估值按当前模型组合，用已归因用量除以已归因的消耗百分点再乘以 100。参考费用、加权费用和 Tokens 分开显示。已归因消耗需至少 5 个百分点且覆盖总消耗的 80%，设备待同步或读数与用量对不上时会显示原因。成员详情按剩余份额和剩余天数估算日均加权预算，不足一天时显示余下时段预算。预测只供规划，不影响份额、锁定或告警。
 
 #### 只使用 IDE 时如何同步双池额度
 
@@ -148,9 +212,9 @@ agy-family join "agyfam://join?d=..."
 - `agy-family logout` 删除本机独立授权，保留 IDE 和日常 CLI 的登录。多个账号时用 `agy-family logout --email <邮箱>` 或 `agy-family logout --all`。本地删除不会撤销 Google 端的授权。
 - 独立授权需要支持隔离存储的官方 `agy` 1.5.28+。这一做法参考了 [T3 Code 的账号隔离方案](https://github.com/pingdotgg/t3code/issues/41973)。若无法确认隔离，程序会停止授权。官方 `agy` 在 `~/.config/agy-family/quota-profiles/` 下保存和刷新登录凭据。该目录含敏感文件，请勿分享或同步到其他设备。程序不保证文件在磁盘上加密，看板不接收 Google 凭据。
 
-客户端会检查 `~/.gemini/bin`、`~/.local/bin`、Windows 的 `%LOCALAPPDATA%\agy\bin` 和 `PATH` 等位置，也可以用 `AGY_BIN` 指定官方可执行文件的绝对路径。Windows 使用 `agy.exe` 和 PowerShell/ConPTY，macOS 优先使用系统 `expect`，其他 POSIX 环境使用 Python 3。后台只在对话结束且数据缺失、已重置或超过 15 分钟时尝试采集，尝试间隔至少 10 分钟。`sync --watch` 不会定时查询 Google。`--no-probe` 只使用已有额度。
+客户端会检查 `~/.gemini/bin`、`~/.local/bin`、Windows 的 `%LOCALAPPDATA%\agy\bin` 和 `PATH` 等位置，也可以用 `AGY_BIN` 指定官方可执行文件的绝对路径。Windows 使用 `agy.exe` 和 PowerShell/ConPTY，macOS 优先使用系统 `expect`，其他 POSIX 环境使用 Python 3。对话结束时若额度缺失、已重置或超过 15 分钟，客户端可尝试探测 statusLine，常规探测间隔至少 10 分钟。手动刷新和看板请求单独处理。
 
-管理面板的「主号订阅 → 请求主号刷新」会发出一条有效期为 10 分钟的请求，由绑定主号的设备在下一次常规同步时领取。看板只接收额度和状态，不接收 Google 令牌。升级旧部署时请同时升级服务端，Cloudflare 部署会应用 `0019_quota_windows.sql`，Node.js 自托管会自动升级数据库。
+管理面板的「主号订阅 → 请求主号刷新」会发出一条有效期为 10 分钟的请求，由允许探测且绑定该主号的设备在下一次常规同步时领取。看板只接收额度和状态，不接收 Google 令牌。升级旧部署时请同时升级服务端，Cloudflare 部署需应用最新 D1 迁移，Node.js 自托管会自动升级数据库。
 
 Gemini 和 Claude 的 5 小时、每周额度分别保留采集时间。某项读数缺失时，不会自动补成 100%。超过 2 小时或来源待核验的旧读数只供参考，不会据此自动锁定。若只有桌面 App、IDE 未提供可用的 `agy` 或官方账号无权查看额度，仍可同步用量，由已核验成员补充共享额度。管理员也可从官方界面核对后手动录入，例如 `agy-family master set --tier Pro --gemini-weekly 68 --3p-weekly 42`，数字为剩余百分比。
 
@@ -170,21 +234,21 @@ npx skills add xy-tuoren/agy-family
 
 ### 1. 不走中转反代，是不是全靠成员自觉？有人换没装插件的电脑偷用怎么办？
 
-Antigravity 成员都是用各自的 Google 官方客户端直连 Google 服务器。为了不触碰 Google 封号红线、也不让车主看到成员的代码和聊天内容，`agy-family` 不做中间人反代——这意味着如果某台陌生设备根本没装客户端，确实没法在它发请求前直接拦住。
+成员通过官方客户端直接连接 Google。看板不代理模型请求，未安装客户端的设备无法在发送前被拦截。
 
 实际拼车里靠两层机制兜底：
 
-- **已登记设备不靠自觉**：开启 `auto-lock` 后，超额成员在发出请求前会被本地 `PreInvocation` Hook 直接中断；手动禁用或移除 Hook 硬用会触发 `lock.bypassed` 告警；本地删对话或“用完即删”有步级摘要暂存、会话水位和服务端 `MAX()` 保护。
-- **未装客户端偷用会被官方总表对账抓出来**：看板同时对齐 Google 官方 5h / 周池的真实剩余百分比。一旦有人在未登记设备上消耗共享额度，官方池掉额与全组上报对不上时，服务端会生成 `quota.unattributed`（未归因掉额）告警，把这部分不明消耗单独剥离（**不会摊给老实上报的成员，也不会误锁他人**），并按当时谁离线、谁切号暂停、谁在线 0 上报列出排查范围。在最多 6 人的家庭组里，未登记消耗很容易定位，车主核实后直接从 Google 家庭组移除即可。
+- **已安装的设备**　启用 `auto-lock` 且 Hook 正常运行时，本地 `PreInvocation` 可以在发送前拦截。锁定后若再次收到新增用量，可能触发 `lock.bypassed`。本地暂存和服务端高水位能保留已记录的用量，无法找回首次扫描前已删除的记录。
+- **未登记的设备**　官方余额变化与用量上报差距较大时可能触发 `quota.unattributed`。网络延迟、设备离线和换号也可能造成差距，告警不能证明具体成员违规。数据不齐时，暂估份额可能偏高。担心误锁可在后台开启「用量同步核实后再自动锁定」。
 
 ### 2. 一台电脑登录多个 Google 账号（或同时加入多个家庭组），统计会串账吗？
 
 日常多账号切换和多端并存已经做了拆分处理，同时也有明确的适用边界：
 
 - **同设备「家庭号 ↔ 个人号」来回切换**：邀请绑定家庭邮箱（SHA-256 哈希）后，客户端通过本地增量账本（`account-ledger.json`）按轮记录水位。就算在同一个小时内先用家庭号、再切个人号，个人号期间的增量也会记入排除项扣除，切回家庭号后继续正常累计。
-- **桌面端 / 2.x IDE / `agy` CLI 同时登录不同账号**：按 `desktopApp`、`ide`、`cli` 分端独立识别当前登录账号，一边登个人号、一边登家庭号不会互相覆盖。
+- **桌面端、IDE 与 CLI**　多家庭或多端并用时，身份不明的增量会留在本机账本，手动同步或预览会提示。之后登录家庭号只计新增长的用量，无法核实的历史用量可能少计。CLI 同一轮迟到的 statusLine 可以确认最近 5 分钟内计数未变的步骤。用 `agy-family doctor --offline` 可查看各端匹配状态。
 - **一台电脑加入多个不同家庭组**：`agy-family join` 支持不同绑定邮箱的多家庭组共存，每组拥有独立状态目录与账本；配合 `agy-family login` 的隔离授权（`quota-profiles/`），日常切在个人号时后台也能正常刷新家庭组额度。
-- **客观局限**：官方本地会话数据库的 `steps` 表没有在每一步里记录邮箱，账号归属依赖每轮对话结束（`Stop` / `statusLine`）时的实时登录状态。如果在禁用 Hook 的情况下离线频繁来回切号，或使用不记录账号归属且无 Hook 的第三方客户端（如默认已排除的 Orca），无法事后从历史旧库中反推每一步属于哪个账号。
+- **客观局限**：官方本地会话数据库的 `steps` 表没有在每一步里记录邮箱，账号归属依赖每轮对话结束（`Stop` / `statusLine`）时的实时登录状态。如果在禁用 Hook 的情况下离线频繁来回切号，或第三方客户端没有触发同步，无法事后从历史旧库中反推每一步属于哪个账号。
 
 ---
 
@@ -219,46 +283,29 @@ Antigravity 成员都是用各自的 Google 官方客户端直连 Google 服务�
   ```sh
   curl -fsSL https://raw.githubusercontent.com/xy-tuoren/agy-family/main/scripts/install.sh | bash -s -- "agyfam://join?d=..."
   ```
-- **单台 VPS 部署多个独立家庭看板（推荐替代单实例多租户）**：为了保证每个家庭的数据库、`AGY_FAMILY_ADMIN_KEY` 与会话 Cookie 物理隔离、零串库风险，单台 VPS 可在 `docker-compose.yml` 中共用同一镜像起多个服务（各自独立数据卷与端口，反代绑定不同域名/子路径），升级时一次 `docker compose pull && docker compose up -d` 即可同步更新，本机用 `agy-family host link` / `agy-family host use` / `agy-family ls` 统一管理：
-  ```yaml
-  services:
-    family-a:
-      image: ghcr.io/xy-tuoren/agy-family:latest
-      restart: unless-stopped
-      ports: ["127.0.0.1:8787:8787"]
-      environment:
-        AGY_FAMILY_ADMIN_KEY: "${ADMIN_KEY_A}"
-        BOARD_TITLE: "家庭组 A"
-      volumes: ["family_a_data:/data"]
-    family-b:
-      image: ghcr.io/xy-tuoren/agy-family:latest
-      restart: unless-stopped
-      ports: ["127.0.0.1:8788:8787"]
-      environment:
-        AGY_FAMILY_ADMIN_KEY: "${ADMIN_KEY_B}"
-        BOARD_TITLE: "家庭组 B"
-      volumes: ["family_b_data:/data"]
-  volumes:
-    family_a_data:
-    family_b_data:
-  ```
-- **无桌面 Linux / VPS 独立主号额度采集器（个人电脑离线时仍持续更新余量）**：主号无需在个人电脑安装管理端，也不占成员席位或读取任何对话记录；在运行面板的 Linux VPS（或独立容器）上安装 Node.js 22+、`agy` 1.5.28+ 与 `agy-family` 后执行一次初始化即可：
+- **同一台 VPS 管理多个家庭**　每个家庭运行独立实例，分别配置数据库、管理员密钥、查看口令和公开地址。用 [Compose 模板](./examples/compose.families.yml) 和 [环境变量示例](./examples/.env.example) 一次管理两组。仓库根目录下执行以下命令。首次配置时为四个密钥分别生成随机值，把两个 URL 改为自己的 HTTPS 地址。
   ```sh
-  # 1. 关联已有自托管看板（不装 IDE/CLI Hook）
-  npm i -g agy-family
-  agy-family host link --url "https://family.example.com" --admin-key "<AGY_FAMILY_ADMIN_KEY>"
-
-  # 2. 独立授权主号（无桌面环境可按官方 agy 登录提示复制 URL 到本地浏览器完成授权，必要时配合 SSH 端口转发）
-  #    凭据仅隔离保存在本机 ~/.config/agy-family/quota-profiles/（0600 权限），绝不上传看板
-  agy-family login
-  agy-family master bind --email "master@gmail.com" --no-hook
-
-  # 3. 首次测试并配置定时刷新（推荐每 20~30 分钟一次，低频省资源）
-  agy-family master sync --refresh
-  # crontab -e 示例（每 20 分钟刷新一次，日志写到 /tmp）：
-  # */20 * * * * AGY_BIN=/usr/local/bin/agy /usr/local/bin/agy-family master sync --refresh >> /tmp/agy-master-sync.log 2>&1
+  cp -n examples/.env.example examples/.env
+  chmod 600 examples/.env
+  # 编辑 examples/.env，可用 openssl rand -hex 32 分别生成各项密钥
+  docker compose -p agy-families --env-file examples/.env -f examples/compose.families.yml config -q
+  docker compose -p agy-families --env-file examples/.env -f examples/compose.families.yml up -d
   ```
-  > 排查与续期：运行 `agy-family master status` 可查看最近采集时间与错误原因；若 Google 授权失效，在 VPS 上重新执行一次 `agy-family login` 即可，无需重绑看板。
+  将两个独立主机名分别反代至 `127.0.0.1:8787` 和 `127.0.0.1:8788`。同一主机名不同端口会[共享 Cookie](https://www.rfc-editor.org/rfc/rfc6265.html#section-8.5)，本项目的会话路径为 `/`。使用两个子域名，避免共用域名下的端口或子路径。已有部署请保留原 Compose 项目名与数据卷，直接换项目名会切换到新卷。升级时在同一命令下先执行 `pull` 再执行 `up -d`。
+- **无桌面 Linux / VPS 主号采集**　使用专用系统用户和持久化的主目录。安装 Node.js ≥ 22.13、官方 `agy` ≥ 1.5.28 以及 `agy-family`。每个家庭先绑定再登录，第二个家庭也能通过本机的账号校验。用官方登录流程完成授权，如有需要可用 SSH 转发回调端口。
+  ```sh
+  agy-family host link --name family-a --url "https://a.example.com" --admin-key "$ADMIN_KEY_A"
+  agy-family master bind --group family-a --email "master-a@example.com" --no-hook --no-probe
+  agy-family login
+  agy-family master sync --group family-a --refresh
+  agy-family master status --group family-a --no-probe
+  ```
+  请在当前终端单独设置 ADMIN_KEY_A，勿写进定时任务。首次检查成功后，可在同一用户的 crontab 配置下例。先用 `command -v node agy agy-family` 确认目录，按需调整 PATH。显式指定组名，避免 `host use` 切换时改投其他看板。
+  ```cron
+  PATH=/usr/local/bin:/usr/bin:/bin
+  */20 * * * * umask 077 && agy-family master sync --group family-a --refresh >> "$HOME/.config/agy-family/collector-a.log" 2>&1
+  ```
+  第二组替换组名、域名、管理员密钥、邮箱和日志名，可错开刷新时间。采集机不需要 `join`，不占成员席位，主号同步不扫描对话。仅在采集机保留 `~/.config/agy-family/`，不要把独立授权挂到看板容器。授权失效后重新运行 `agy-family login`，升级可用 `agy-family update --no-hook`。
 
 </details>
 
@@ -286,10 +333,10 @@ agy-family update --server              # 管理员同时升级本地 CLI 与云
 <summary><strong>隐私保护与防篡改原理</strong></summary>
 
 - **本地处理**　只读解析本机 `conversations/*.db`（含 `.db-wal` 实时帧与压缩历史），提取时间桶、模型、Token 与参考金额。额度查询由本机官方 `agy` 处理，Google 凭据不会上传到看板。
-- **切号自动免计**：成员邮箱仅做 SHA-256 哈希比对，切到非家庭组号时自动跳过上报（看板显示 `非家庭组号 · 免计`）。
-- **超额拦截与按池子分模型放行**：后台开启 `auto-lock` 或手动锁定后，客户端 `PreInvocation` Hook 在发给模型前 0-Token 拦截并显示恢复倒计时（主号/管理员默认豁免，切回非家庭组号自动放行，`/family` 始终可用）；双池订阅模式下若仅单池（如 Claude）超额，显式切回仍有额度的 Gemini 模型直接放行。若有人卸载/禁用本地 Hook 硬用，3 分钟宽限期后会记录高危 `lock.bypassed` 事件并推 Webhook 告警。
+- **切号自动免计**　绑定邮箱后，客户端用 SHA-256 摘要核对账号。已识别的个人号增量会被排除，同时使用家庭号的其他客户端仍可正常上报。
+- **超额拦截与按池子分模型放行**：后台开启 `auto-lock` 或手动锁定后，客户端 `PreInvocation` Hook 在发给模型前 0-Token 拦截并显示恢复倒计时（主号/管理员默认豁免，切回非家庭组号自动放行，`/family` 始终可用）；双池订阅模式下若仅单池（如 Claude）超额，显式切回仍有额度的 Gemini 模型直接放行。 锁定期间收到的增量会按锁定范围核对。
 - **多层防篡改**　常规同步用 `MAX()` 保留已上报的最高值。看板还提供匿名会话级里程表（抓 `session.wipe` 删记录）、14 天跨时段掉额交集排查、**单人活跃时段掉额换算率对比**（`rate.underreport` 辅助排查按比例缩水上报）、协同额度离群拦截（`quota.outlier`）、设备指纹尾号 `#xxxx` 以及逐设备版本落后提醒与最低版本门禁（`426` 拒收旧版并给出恢复指引）。
-- **低写入省额度**：增量脏桶同步 + D1 批量写入将写入量压缩 98%+，满员 6 人家庭组可稳跑 Cloudflare 免费层。
+- **减少重复写入**　常规同步只发送有变化的小时统计，D1 批量写入。实际开销取决于活跃设备数、模型数量和同步频率。
 
 </details>
 

@@ -2,6 +2,7 @@
 // inverse fair-use quota rebalancing (mean-reversion carryover with floor).
 // IMPORTANT: Keep free of `node:*` imports so Cloudflare Workers bundles cleanly.
 
+import { usageAfterFloor, usageBeforeReset } from './quota-boundary.mjs';
 import { normalizeModelName } from '../../core/src/protobuf.mjs';
 import { ARCHIVED_DEVICE_ID, runBatchedWrites } from './http-utils.mjs';
 import {
@@ -1045,34 +1046,30 @@ function aggregatePoolBucketsInWindow({
   let totalRawTokens = 0;
   let totalSteps = 0;
   const startHourFloor = Math.floor(startMs / HOUR_MS) * HOUR_MS;
-  const hasMidHourStartFloor = startMs > startHourFloor;
+  const naturalStart = strictResetCapMs != null && startMs === strictResetCapMs - 7 * DAY_MS;
+  const startFloor = startMs > startHourFloor ? startMs - (naturalStart ? 1 : 0) : 0;
   const resetHourFloor =
     strictResetCapMs != null && Number.isFinite(strictResetCapMs)
       ? Math.floor(strictResetCapMs / HOUR_MS) * HOUR_MS
       : null;
 
-  for (const b of buckets || []) {
-    if (!b || !b.member_id) continue;
-    if (memberIdSet && !memberIdSet.has(b.member_id)) continue;
-    const h = Number(b.bucket_hour_ms);
+  for (const row of buckets || []) {
+    if (!row?.member_id || (memberIdSet && !memberIdSet.has(row.member_id))) continue;
+    const h = Number(row.bucket_hour_ms);
     if (!Number.isFinite(h) || h < startHourFloor) continue;
-    if (hasMidHourStartFloor && h === startHourFloor) {
-      const upd = Number(b.updated_at);
-      if (Number.isFinite(upd) && upd <= startMs) continue;
-    }
+    let b = row;
     if (resetHourFloor != null) {
       if (h > resetHourFloor) continue;
-      // When resetAt sits mid-hour (e.g. 14:37), Week 2's cycleStartMs floors to 14:00; only keep
-      // the boundary hour in Week 1 if it was already synced before strictResetCapMs so post-reset
-      // activity in 14:37..14:59 belongs exclusively to Week 2.
       if (h === resetHourFloor) {
         if (strictResetCapMs === resetHourFloor) continue;
-        const upd = Number(b.updated_at);
-        if (!Number.isFinite(upd) || upd > strictResetCapMs) continue;
+        b = usageBeforeReset(row, strictResetCapMs);
+        if (!b) continue;
       }
     } else if (h >= endMs) {
       continue;
     }
+    b = usageAfterFloor(b, startFloor);
+    if (!b) continue;
     if (b.device_id && b.device_id !== ARCHIVED_DEVICE_ID) {
       let dSet = cycleDevicesByMember.get(b.member_id);
       if (!dSet) {
@@ -1751,6 +1748,7 @@ export function buildAdminQuotaHistory({
       poolKey,
       startMs: refStartMs,
       endMs: refEndMs,
+      strictResetCapMs: livePool?.available ? refEndMs + (livePool.cycleFloorAt ? 1 : 0) : null,
       settings,
     });
     const basis =
@@ -2134,7 +2132,7 @@ export function buildAdminQuotaHistory({
       available: true,
       kind: 'current',
       isRelativeOnly: false,
-      cycleStartMs: Number(poolInfo.cycleStartMs) || null,
+      cycleStartMs: Number(poolInfo.cycleFloorAt) || Number(poolInfo.cycleStartMs) || null,
       cycleResetAt: Number(poolInfo.resetAt) || null,
       sealedAt: null,
       remainingPct: roundPct(Number(poolInfo.remainingPct) || 0),

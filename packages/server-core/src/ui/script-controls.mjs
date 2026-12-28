@@ -873,7 +873,19 @@ function updateRangeTriggerLabel(winObj) {
     '30d': t('days30'),
   };
 
-  if (period === 'custom' && wFrom) {
+  const starts = period === 'cycle' ? winObj?.poolStarts : null;
+  const split = Boolean(starts?.gemini && starts?.thirdParty && starts.gemini !== starts.thirdParty);
+  datesEl.classList.toggle('split-cycle', split);
+  datesEl.title = '';
+  if (starts) {
+    lblEl.textContent = t('cycle');
+    const toNow = lang === 'zh' ? '–至今' : '–now';
+    datesEl.textContent = split
+      ? 'Gemini ' + fmtBoardTime(starts.gemini) + toNow + '\\nClaude ' + fmtBoardTime(starts.thirdParty) + toNow
+      : fmtBoardTime(winObj.startMs) + toNow;
+    datesEl.title = lang === 'zh' ? '按看板时区和各池起点统计。缺少小时内读数时为估算。'
+      : 'Each pool uses its own start in board time. Partial hours without earlier readings are estimates.';
+  } else if (period === 'custom' && wFrom) {
     const s = fmtShortDate(wFrom);
     const e = fmtShortDate(wTo || wFrom);
     const days = winObj?.days || isoDateDiffDays(wFrom, wTo || wFrom);
@@ -1498,7 +1510,8 @@ document.getElementById('createMemberBtn').addEventListener('click', async () =>
       if (document.getElementById('newMemberEmail')) document.getElementById('newMemberEmail').value = '';
       if (document.getElementById('newMemberUsageSinceNow')) document.getElementById('newMemberUsageSinceNow').checked = false;
       showInvite(res.inviteUri, res.member.name);
-      showToast(lang === 'zh' ? '成员已创建，点击按钮即可复制接入命令' : 'Member created');
+      const created = lang === 'zh' ? '成员已创建，点击按钮即可复制接入命令' : 'Member created';
+      showToast([created, usageStartHint(res.member.usageSince)].filter(Boolean).join(' · '));
       await loadAdmin();
       await fetchBoard({ silent: true });
     } catch (e) {

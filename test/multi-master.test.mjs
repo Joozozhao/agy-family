@@ -1671,3 +1671,33 @@ test('round-10 regression: unified upfront lock commit across cache contention, 
     assert.equal((await bz.overview()).masterSubscriptionQuota?.configured ?? false, false);
   }
 });
+
+test('#58 #59: a headless collector can refresh two empty boards by name regardless of the active host',
+  { skip: process.platform === 'win32' }, async t => {
+    const device = makeDevice(t, 'collector');
+    const a = await startBoard(t, 'A', 'fixture-a');
+    const b = await startBoard(t, 'B', 'fixture-b');
+    for (const [group, board, email] of [['family-a', a, EMAIL_X], ['family-b', b, EMAIL_Y]]) {
+      await device.cli(['host', 'link', '--name', group, '--url', board.url, '--admin-key', board.adminKey]);
+      await device.cli(['master', 'bind', '--group', group, '--email', email, '--no-hook', '--no-probe']);
+      device.setChosenLogin(email);
+      await device.cli(['login']);
+    }
+    await device.cli(['host', 'use', 'family-b']);
+    await device.cli(['master', 'sync', '--group', 'family-a', '--refresh']);
+    const first = await a.overview();
+    assert.equal(first.masterSubscriptionQuota.gemini.weeklyPct, 71);
+    assert.equal((await b.overview()).masterSubscriptionQuota.configured, false);
+    await device.cli(['host', 'use', 'family-a']);
+    await device.cli(['master', 'sync', '--group', 'family-b', '--refresh']);
+    const second = await b.overview();
+    assert.equal(second.masterSubscriptionQuota.gemini.weeklyPct, 24);
+    assert.equal((await a.overview()).masterSubscriptionQuota.observedAt, first.masterSubscriptionQuota.observedAt);
+    assert.equal(first.members.length + second.members.length, 0);
+    assert.equal(existsSync(join(clientConfigDir(device.home), 'client.json')), false);
+    assert.equal(existsSync(join(clientConfigDir(device.home), 'scan-cache.json')), false);
+    const { inspectAntigravityIntegration } = await import('../packages/cli/src/hook.mjs');
+    const { inspectStatusLineTap } = await import('../packages/core/src/quota.mjs');
+    assert.equal(inspectAntigravityIntegration(device).hookInstalled, false);
+    assert.equal(inspectStatusLineTap(device).installed, false);
+  });

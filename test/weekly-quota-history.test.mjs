@@ -416,6 +416,41 @@ test('dashboard HTML/JS bundle includes historyBatchQuotaBtn, compiles cleanly, 
   assert.deepEqual({ ...browserFn(sample, 5) }, computeInverseQuotaAllocation(sample, 5));
 });
 
+test('dashboard separates current readings from earlier refresh failures and uses board time for cutoffs (#68, #16)', () => {
+  const js = renderDashboardJs();
+  const names = ['fmtBoardTime', 'usageStartHour', 'usageStartHint', 'boardDateTimeValue',
+    'quotaReadings', 'quotaTierLabel', 'showQuotaRefresh'];
+  const source = names.map(name => js.match(new RegExp('^function ' + name + '\\([\\s\\S]*?^\\}', 'm'))[0]).join('\n');
+  const now = Date.UTC(2026, 11, 27, 11, 21);
+  const box = {};
+  const quota = {
+    planTier: 'Antigravity Starter Quota', planTierReference: { source: 'member', observedAt: now },
+    observedAt: now, gemini: { weeklyPct: 95.8 }, thirdParty: { fiveHourPct: 19 },
+    windowVerified: { 'gemini-weekly': false, '3p-5h': true }, windowSource: { '3p-5h': 'manual' },
+  };
+  const ctx = vm.createContext({
+    lang: 'zh', boardTzOffsetMin: 480, panelQuota: quota, quotaRefreshTimer: null, clearTimeout,
+    fmtAgo: () => '54 分钟前', document: { getElementById: id => id === 'quotaRefreshState' ? box : {} },
+  });
+  vm.runInContext(source, ctx);
+  assert.equal(ctx.quotaTierLabel(quota), '套餐待核验');
+  const expired = { state: 'expired', updatedAt: now - 54 * 60_000 };
+  ctx.showQuotaRefresh(expired);
+  assert.match(box.textContent, /请确认主号/);
+  quota.windowSource['3p-5h'] = 'agy-usage';
+  ctx.showQuotaRefresh(expired);
+  assert.match(box.textContent, /历史刷新请求已过期.*Gemini 周池.*Gemini 5 小时.*Claude 周池/);
+  assert.doesNotMatch(box.textContent, /请确认主号|Claude 5 小时/);
+  quota.windowStale = { '3p-5h': true };
+  ctx.showQuotaRefresh(expired);
+  assert.match(box.textContent, /请确认主号/);
+  const valueAsNumber = Date.UTC(2026, 11, 27, 23, 46);
+  for (const [tzMin, time] of [[480, '23:00'], [330, '23:30'], [0, '23:00']]) {
+    const ms = ctx.boardDateTimeValue({ valueAsNumber, dataset: { tzMin: String(tzMin) } });
+    assert.ok(ctx.usageStartHint(ms, tzMin).includes('12/27 ' + time));
+  }
+});
+
 test('weekly_pool_snapshots: early full reset (100% with null resetAt) seals active pre-reset snapshot', async (t) => {
   const db = createSqliteAdapter(':memory:');
   t.after(() => db.close());
