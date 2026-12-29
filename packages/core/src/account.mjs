@@ -660,7 +660,6 @@ export async function detectLocalActiveAccountHash({
 
   const guiSurfaces = [];
   let desktopAppHash = '';
-  let desktopAppMtimeMs = 0;
 
   // 1. Antigravity 2.0 Desktop App (`app_storage.json` -> `agy.onboarding.lastLoginUsername`)
   for (const appStoragePath of defaultDesktopAppStoragePaths({ home, platform, env })) {
@@ -668,7 +667,6 @@ export async function detectLocalActiveAccountHash({
     const h = hashEmailSha256(res.email) || '';
     if (h) {
       desktopAppHash = h;
-      desktopAppMtimeMs = res.mtimeMs;
       guiSurfaces.push({
         hash: h,
         source: 'desktop-app-storage',
@@ -682,17 +680,25 @@ export async function detectLocalActiveAccountHash({
   // 2. Antigravity 2.x standalone IDE & 1.x VS Code fork (`state.vscdb`)
   // Always inspect alongside Desktop App storage so a stale Desktop App login never shadows
   // an active Antigravity 2.x IDE family login (and multi-group hooks can route per surface).
+  const idePaths = defaultIdeStateDbPaths({ home, platform, env });
+  const legacyIdePath = idePaths[IDE_USER_DATA_DIR_NAMES.indexOf('Antigravity')];
+  let legacyIdeHash = '';
   const ideDbCandidates = [
     ...(ideStateDbPath ? [ideStateDbPath] : []),
-    ...defaultIdeStateDbPaths({ home, platform, env }),
+    ...idePaths,
   ];
   const seenIdePaths = new Set();
   const ideDbMatches = [];
   for (const candidate of ideDbCandidates) {
     if (!candidate || seenIdePaths.has(candidate)) continue;
     seenIdePaths.add(candidate);
+    // The original IDE owns ~/.gemini/antigravity, the same store used by
+    // the Desktop App. A live app login wins over leftover IDE state (#73).
+    const legacy = candidate === legacyIdePath;
+    if (legacy && desktopAppHash) continue;
     const h = hashEmailSha256(await readEmailFromIdeStateDb(candidate, sqlJsModule)) || '';
     if (!h) continue;
+    if (legacy) legacyIdeHash = h;
     const mtimeMs = safeMtimeMs(candidate);
     const entry = {
       hash: h,
@@ -701,7 +707,7 @@ export async function detectLocalActiveAccountHash({
       kind: 'ide',
     };
     guiSurfaces.push(entry);
-    ideDbMatches.push(entry);
+    if (!legacy) ideDbMatches.push(entry);
   }
   let ideStateHash = '';
   if (ideDbMatches.length > 0) {
@@ -762,7 +768,7 @@ export async function detectLocalActiveAccountHash({
   }
 
   const resolvedDesktop = ideHash || cached.desktop || cached.ide || explicitHint || cliHash || cached.any || null;
-  const resolvedDesktopApp = desktopAppHash || (ideStateHash ? null : cached.desktop || null);
+  const resolvedDesktopApp = desktopAppHash || legacyIdeHash || (ideStateHash ? null : cached.desktop || null);
   const resolvedIde = ideStateHash || cached.ide || null;
   const resolvedCli = explicitHint || cliHash || cached.cli || null;
   // Surface-strict hashes with zero cross-surface fallback (used by PreInvocation lock & version-gate
@@ -824,6 +830,7 @@ export async function detectLocalActiveAccountHash({
   return {
     emailHash: primaryHash,
     source: primarySource,
+    legacyIde: Boolean(legacyIdeHash),
     cliSource,
     cliStatusAt: cliSource === 'statusline' && resolvedCli === cliHash ? cliInfo.observedAt : null,
     bySource: {
@@ -887,6 +894,12 @@ function pruneMapByHour(obj, minHourMs) {
   return out;
 }
 
+export function pendingLegacyIdeSteps(ledger, expectedEmailHash, now = Date.now()) {
+  if (!expectedEmailHash || ledger?.expectedEmailHash !== expectedEmailHash) return 0;
+  const held = pruneMapByHour(ledger.legacyIdeHeld, now - LEDGER_RETENTION_MS);
+  return Object.values(held).reduce((sum, row) => sum + row.steps, 0);
+}
+
 function mergeAttributedBuckets(list) {
   const map = new Map();
   for (const b of list || []) {
@@ -935,6 +948,8 @@ export function applyAccountAttributionFilter(
     syncedHashes = null,
     ledger = null,
     multiGroup = false,
+    legacyIde = false,
+    recoverLegacyIdeSince = null,
     cliStatusAt = null,
     entries = [],
     now = Date.now(),
@@ -969,6 +984,12 @@ export function applyAccountAttributionFilter(
   const nextExcluded = validPrev ? pruneMapByHour(ledger.excluded, minHourMs) : {};
   const unknown = validPrev ? pruneMapByHour(ledger.unknown, minHourMs) : {};
   const prevSynced = syncedHashes && typeof syncedHashes === 'object' ? syncedHashes : {};
+  // Pre-0.7.31 ledgers could hold a confirmed 1.x IDE store as "unknown".
+  // Keep the withheld subset of excluded counters separately identifiable.
+  // Even an empty map marks the upgrade, so later gaps cannot be reclaimed.
+  const upgrading = validPrev && !Object.hasOwn(ledger, 'legacyIdeHeld');
+  const legacyIdeHeld = validPrev ? pruneMapByHour(ledger.legacyIdeHeld, minHourMs) : {};
+  let legacyIdeRecoveredSteps = 0;
 
   // A delayed statusLine can identify a recent CLI turn (#43). Check actual
   // step times because re-scanning an old DB also advances ledger.updatedAt.
@@ -1041,6 +1062,9 @@ export function applyAccountAttributionFilter(
     const mismatch = sourceActive && sourceActive !== expected;
     const verifiedSibling = !isSingleDesktopSurface && normalizeSha256Hex(sibling) === expected;
     let cur = makeRawSnap(b);
+    const legacyMatch = legacyIde && hasSurface && b.surface === 'desktopApp' && sourceActive === expected;
+    const canRecover = legacyMatch && recoverLegacyIdeSince != null && b.hourMs >= recoverLegacyIdeSince &&
+      usageCounters.every(k => cur[k] >= (pending?.[k] || 0) && cur[k] >= (nextLastRaw[key]?.[k] || 0));
     if (deferred || mismatch || pending) {
       const prev = nextLastRaw[key] || (isSingleDesktopSurface ? parseFingerprintSnap(prevSynced[legacyKey]) : emptySnap);
       const unchanged = pending && usageCounters.every(k => cur[k] === pending[k]);
@@ -1062,6 +1086,10 @@ export function applyAccountAttributionFilter(
           (recentCliSteps.get(key) || 0) >= cur.steps - prev.steps;
         if (mismatch || !lateStatus) {
           const observed = mismatch ? cur : pending;
+          // Older hooks only read excluded, so always preserve that offset.
+          if (upgrading && legacyMatch && pending && isSingleDesktopSurface && pending.steps > prev.steps) {
+            legacyIdeHeld[key] = excludeGrowth(null, prev, pending);
+          }
           nextExcluded[key] = excludeGrowth(nextExcluded[key], prev, observed);
         }
         delete unknown[key];
@@ -1079,6 +1107,13 @@ export function applyAccountAttributionFilter(
 
     nextLastRaw[key] = cur;
     const ex = nextExcluded[key] || emptySnap;
+    const held = legacyIdeHeld[key];
+    if (canRecover && held && usageCounters.every(k => held[k] <= ex[k] && ex[k] <= cur[k])) {
+      for (const field of usageCounters) ex[field] -= held[field];
+      if (!usageCounters.some(field => ex[field])) delete nextExcluded[key];
+      legacyIdeRecoveredSteps += held.steps;
+      delete legacyIdeHeld[key];
+    }
     const inputTokens = Math.max(0, cur.in - ex.in);
     const outputTokens = Math.max(0, cur.out - ex.out);
     const cacheReadTokens = Math.max(0, cur.cache - ex.cache);
@@ -1128,12 +1163,15 @@ export function applyAccountAttributionFilter(
     pausedByMismatch,
     hasMismatchSource,
     hasDeferredUnknown,
+    legacyIdeRecoveredSteps,
+    legacyIdePendingSteps: Object.values(legacyIdeHeld).reduce((sum, row) => sum + row.steps, 0),
     verifiedBucketKeys,
     nextLedger: {
       expectedEmailHash: expected,
       initialized: true,
       lastRaw: nextLastRaw,
       excluded: nextExcluded,
+      legacyIdeHeld,
       ...(Object.keys(unknown).length ? { unknown } : {}),
       updatedAt: now,
     },

@@ -1614,6 +1614,25 @@ export function buildWindowsNodeInvocation(executable, argsTail) {
   return /\s/.test(exe) ? `call "${exe}" ${argsTail}` : `${exe} ${argsTail}`;
 }
 
+// On macOS process.execPath can be a versioned Homebrew Cellar path.
+// Pin a stable absolute path only when it resolves to the very same binary.
+export function stableHookExecutable(executable, platform = process.platform) {
+  if (platform !== 'darwin' || typeof executable !== 'string') return executable;
+  const match = executable.match(/^(\/.+)\/Cellar\/(node(?:@\d+)?)\/\d[\w.-]*\/bin\/node$/);
+  if (!match) return executable;
+  const [, prefix, formula] = match;
+  const linked = join(prefix, 'bin', 'node');
+  const opt = join(prefix, 'opt', formula, 'bin', 'node');
+  for (const candidate of formula === 'node' ? [linked, opt] : [opt, linked]) {
+    try {
+      if (realpathSync(candidate) === realpathSync(executable)) return candidate;
+    } catch {
+      // Unlinked and keg-only installations may not have both aliases.
+    }
+  }
+  return executable;
+}
+
 export function buildStatusLineTapCommand(executable, cliPath, platform = process.platform, { home = '', env = process.env } = {}) {
   if (platform === 'win32') {
     const encoded = Buffer.from(winPathToFileUrlHref(cliPath)).toString('base64');
@@ -1629,7 +1648,7 @@ export function buildStatusLineTapCommand(executable, cliPath, platform = proces
     }
     return buildWindowsNodeInvocation(executable, `-e "${inlineEval}"`);
   }
-  return `${shQuote(executable)} ${shQuote(cliPath)} hook-run statusline`;
+  return `${shQuote(stableHookExecutable(executable, platform))} ${shQuote(cliPath)} hook-run statusline`;
 }
 
 export function isManagedStatusLineCommand(cmd) {

@@ -70,6 +70,12 @@
 
 ## 快速上手（需 Node.js ≥ 22.13）
 
+**升级到 v0.7.32**　在受影响的设备上运行 `agy-family update`，再运行 `agy-family sync --no-probe`。待传任务会由新版接管。如果用 v0.7.31 或更早的版本启动了 `agy-family sync --watch`，请用原参数重启一次。成员无需重新加入。管理员更新原看板后即可启用版本记录和告警修复，相对 v0.7.31 无新增数据库迁移。
+
+**升级到 v0.7.31**　旧版 Antigravity IDE 停传或 macOS 上 Homebrew 更新 Node 后 Hook 失效时，在该设备运行 `agy-family update`，再运行 `agy-family sync`。已启用的 Hook 会跟随更新。用 npm 手动安装的用户可运行 `agy-family hook on` 刷新命令。只要稳定路径指向当前 Node，就会优先使用该路径。
+
+成员无需重新加入或部署。使用 Cloudflare Workers 的管理员如需修复 Webhook 投递，请更新原 Worker。相对 v0.7.30 无新增数据库迁移。
+
 **从 v0.7.29 升级**　在出现重复拦截提示的设备上运行 `agy-family update` 即可。此次修复作用于客户端，无需重新加入家庭组、重新部署看板或迁移数据库。
 
 **从 v0.7.28 升级**　每个看板由管理员更新一次。先备份数据库，Docker / Node.js 沿用原数据卷或 SQLite 文件，启动后自动迁移。Cloudflare 用新版 `agy-family deploy` 更新原项目，或在发布 Worker 前将原 D1 的迁移依次应用到 [0026](./packages/worker/migrations/0026_device_activity.sql) 和 [0027](./packages/worker/migrations/0027_member_lock_pool.sql)。既有手动锁仍覆盖全部模型池。
@@ -164,6 +170,25 @@ agy-family sync --dry-run --no-probe
 展开成员的「设备诊断」，分别查看用量截至时间、最近完整采集、成功上传、触发方式和该设备提交的已核验额度读数。请求前检查与策略接收时间由客户端在下次成功同步时上报，缺少记录时显示「未知」。新增字段只包含时间和预设触发方式。
 
 设备在线表示近期有联系。同步间隔控制上报频率，`Stop` 依赖对话结束事件，`sync --watch` 依赖常驻进程。用 `agy-family doctor --offline` 在对应设备核对最近记录。只有执行 `PreInvocation` 的入口支持发送前拦截，单独的 `Stop` 插件只负责同步。
+
+#### 升级后仍显示旧版本
+
+在受影响的设备上运行 `agy-family --version` 和 `agy-family sync --no-probe`。升级时，新版会接管已启用的 Stop 同步队列，保留待传用量。可以用 `agy-family doctor --offline` 检查队列。请保留本地账本和队列文件。
+
+如果 `agy-family sync --watch` 是用 v0.7.31 或更早的版本启动的，升级后请用原参数重启一次。新版启动的常驻同步会在下次定时同步时加载更新。
+
+同一设备刚用新版完成前台同步后，看板可能收到旧版后台进程的迟到上报。符合条件的首次上报仅作普通记录。重复回退或手动降级仍会告警，最低版本要求始终生效。
+
+#### 旧版 IDE 在线但用量不再更新
+
+v0.7.27 至 v0.7.30 可能把旧版 IDE 的用量留在本机。更新后，当桌面端没有有效登录时，客户端使用 `Antigravity/User/globalStorage/state.vscdb` 的账号核对 `~/.gemini/antigravity/conversations`。独立的 `Antigravity IDE` 只核对 `antigravity-ide` 的会话。两端登录不同账号时，各自核算。
+
+先运行 `agy-family sync` 和 `agy-family doctor --offline`。新用量会按核实的账号同步。旧记录没有逐轮账号标记，待确认部分默认留在本机。请保留原会话库与本地账本，按以下顺序操作。
+
+1. 用 `agy-family sync --recover-legacy-ide --dry-run` 预览。终端会显示本次可补报轮数，JSON 显示同步后的小时累计值。
+2. **只有确认待补报时段全部使用该家庭账号后**，才运行 `agy-family sync --recover-legacy-ide`。用过个人号或无法确认时，继续普通同步即可。
+
+多家庭在两条命令中都加 `--group <组名或序号>`，每次只选一组。默认回看 31 天，补报遵守成员起计时间。仅可补报仍有本地会话可核对的旧版待确认增量。已清理的会话、旧版本已合并到个人排除量且无法区分来源的记录，都无法由此命令恢复。
 
 #### 清理本地旧对话
 

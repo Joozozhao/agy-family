@@ -14,6 +14,7 @@ import {
   extractEmailFromHookPayload,
   extractLocalSubscriptionQuota,
   fetchBoardSummary,
+  fetchMemberIdentity,
   formatCompactStatusLineOutput,
   formatMasterBindingLabel,
   formatResetCountdown,
@@ -67,6 +68,7 @@ import {
   clearLastSyncError,
   drainPendingSync,
   hasHttpProxyEnv,
+  installedCliVersion,
   recordLastSyncError,
   supportsNodeUseEnvProxy,
   wakePendingSync,
@@ -348,6 +350,8 @@ Join a Family Group (Member — supports multiple bound family groups on one dev
                                                 Join a Google Family Group board & enable /family in IDE + CLI (distinct bound emails coexist automatically)
   agy-family sync [--group <name|index>] [--dry-run] [--watch] [--full] [--refresh-quota] [--no-probe] [--trust-hosted] [--quiet]
                                                 Sync usage and cached quota. --refresh-quota requests a verified live reading once
+  agy-family sync --recover-legacy-ide [--group <name|index>] [--dry-run]
+                                                Include old pending IDE usage once, only if it all belongs to this family
   agy-family trust-hosted [orca|on|off|status] [--group <name|index>]
                                                 orca allows matching Orca logins only. on also trusts unverified Orca/T3/ACP stores.
   agy-family status [--period today|7d|cycle|30d] [--group <name|index>] [--url <url>] [--view-key <key>]
@@ -729,6 +733,33 @@ function hostedSkipNotice(stats) {
   return `ℹ Skipped ${stats.skippedHostedDbs} unverified hosted DB(s) (${sources.join(', ') || 'hosted'}) under bound-account mode. ${advice}`;
 }
 
+// A previous release's updater invokes the *new* CLI via "hook on". Recover
+// here too so pre-upgrade workers can be replaced even without another turn.
+function recoverPendingSyncs({ targets, noProbe = false } = {}) {
+  const home = homedir();
+  if (!inspectAntigravityIntegration({ home }).hookEnabled) return;
+  for (const cfg of targets ?? readClientMemberships(home).memberships) {
+    try {
+      wakePendingSync({ home, cfg, stateDir: resolveMembershipStateDir(home, cfg),
+        membershipId: cfg.id, cliPath: THIS_CLI_PATH, noProbe, replaceOnly: noProbe });
+    } catch { /* A busy queue must not block other groups or the foreground command. */ }
+  }
+}
+
+// Keep the original watch process as the scheduler after an in-place update.
+// A one-shot child loads the new module graph, never another nested watcher.
+function runUpdatedWatchTick(args) {
+  return new Promise((resolveTick, reject) => {
+    const tick = args.map(arg => arg === '--watch' ? '--watch-tick' : arg);
+    const child = spawn(process.execPath, [THIS_CLI_PATH, ...tick], { stdio: 'inherit', windowsHide: true });
+    child.once('error', reject);
+    child.once('close', (code, signal) => {
+      if (code === 0) resolveTick();
+      else reject(new Error(`Updated sync exited with ${signal || code}.`));
+    });
+  });
+}
+
 function runSyncOnce(options) {
   if (options.dryRun) return uploadUsage(options);
   const home = options.home || homedir();
@@ -748,6 +779,7 @@ async function uploadUsage({
   automatic = false,
   requests,
   trustHosted = false,
+  recoverLegacyIde = false,
   trigger = 'manual',
   multiLabel = '',
   assertCurrent,
@@ -757,6 +789,9 @@ async function uploadUsage({
   const checkSession = () => {
     if (!dryRun && cfg?.token) assertCurrentClient(cfg, home);
     assertCurrent?.();
+    if (!dryRun && trigger === 'watch' && installedCliVersion() !== CLI_VERSION) {
+      throw new Error('CLI changed during sync. The next watch tick will use the installed version.');
+    }
   };
   checkSession();
   if (quiet && !dryRun && !assertCurrent) {
@@ -768,7 +803,16 @@ async function uploadUsage({
     if (!slot.claimed) return null;
   }
   const deviceId = getOrCreateSharedDeviceId({ home, fallbackId: cfg.deviceId || '', persist: !dryRun });
-  if (!dryRun && cfg.url && cfg.token) await maybeRefreshSyncBinding(cfg, home, deviceId);
+  if (!dryRun && recoverLegacyIde) {
+    // A saved account may have been reassigned since the last successful upload.
+    const identity = await fetchMemberIdentity({ url: cfg.url, token: cfg.token, deviceId });
+    if (identity.memberId !== cfg.memberId || identity.expectedEmailHash !== cfg.expectedEmailHash ||
+        (identity.usageSince !== undefined && identity.usageSince !== (cfg.usageSince ?? null))) {
+      throw new Error('Family binding changed or usage start moved. Run a normal sync and review the preview again.');
+    }
+  } else if (!dryRun && cfg.url && cfg.token) {
+    await maybeRefreshSyncBinding(cfg, home, deviceId);
+  }
   let probe;
   if (!dryRun && !noProbe && cfg.url && cfg.token) {
     const key = normalizeSha256Hex(cfg.expectedEmailHash);
@@ -785,11 +829,11 @@ async function uploadUsage({
   }
 
   const cache = readJsonSafe(scanCachePath(home, cfg));
-  const prevHashes = dryRun ? null : readJsonSafe(syncedHashesPath(home, cfg));
+  const prevHashes = readJsonSafe(syncedHashesPath(home, cfg));
   const prevLedger = readJsonSafe(accountLedgerPath(home, cfg));
 
   const effectiveTrustHosted = Boolean(trustHosted || cfg.trustHostedSources);
-  const { payload, scan, nextSyncedHashes, attributedHashes, nextAccountLedger, stats } = await buildSyncPayload({
+  const { payload, scan, nextSyncedHashes, attributedHashes, nextAccountLedger, stats, detectedAccount } = await buildSyncPayload({
     deviceId,
     clientKind: 'cli',
     clientVersion: CLI_VERSION,
@@ -798,6 +842,7 @@ async function uploadUsage({
     syncedHashes: prevHashes,
     expectedEmailHash: cfg.expectedEmailHash || '',
     accountLedger: prevLedger,
+    recoverLegacyIde,
     trustHostedSources: effectiveTrustHosted,
     trustVerifiedOrca: cfg.trustVerifiedOrca === true,
     fullSync: dryRun || fullSync,
@@ -818,6 +863,16 @@ async function uploadUsage({
 
   checkSession();
   if (scan.readFailed) throw new Error('Conversation scan incomplete. Usage will be retried.');
+  if (recoverLegacyIde && (!detectedAccount.legacyIde ||
+      detectedAccount.bySource.desktopApp !== normalizeSha256Hex(cfg.expectedEmailHash))) {
+    throw new Error('Recovery requires the original Antigravity IDE profile signed into the bound family account.');
+  }
+  if (!quiet && stats.legacyIdePendingSteps) {
+    console.error(`ℹ ${stats.legacyIdePendingSteps} pending legacy IDE step(s) kept locally. Preview with "agy-family sync --recover-legacy-ide --dry-run". Only recover usage belonging to this family.`);
+  }
+  if (recoverLegacyIde && !quiet) {
+    console.error(`${dryRun ? '[dry-run] Would include' : 'Including'} ${stats.legacyIdeRecoveredSteps} pending legacy IDE step(s) in this sync.`);
+  }
   if (dryRun) {
     console.log(JSON.stringify(payload, null, 2));
     console.error(
@@ -854,6 +909,8 @@ async function uploadUsage({
       assertCurrent: checkSession,
     });
   } catch (err) {
+    // An old in-flight 426 must not block the newly installed client.
+    checkSession();
     if (isVersionBlockedError(err)) {
       recordVersionBlockResult({ home, stateDir, err });
     }
@@ -1474,7 +1531,8 @@ async function main() {
   if (cmd === 'master' && args[1]?.toLowerCase() === 'login') return runQuotaAuthCommand('login', args.slice(2));
 
   if (cmd === 'drain-pending') {
-    const membershipId = args[2] || '';
+    const membershipId = args[2] && args[2] !== '--no-probe' ? args[2] : '';
+    const noProbe = args.includes('--no-probe');
     const resolveDrainCfg = () =>
       inspectAntigravityIntegration().hookEnabled &&
       (membershipId ? getMembershipById(homedir(), membershipId) : getRootMembership(homedir()));
@@ -1483,6 +1541,8 @@ async function main() {
     await drainPendingSync({
       stateDir,
       worker: args[1],
+      cliPath: THIS_CLI_PATH,
+      noProbe,
       getConfig: resolveDrainCfg,
       stage: (cfg, assertCurrent) =>
         withClientSyncLock(
@@ -1504,11 +1564,12 @@ async function main() {
             urlOverride: matchedHost.url,
             adminKeyOverride: matchedHost.adminKey,
             automatic: true,
+            noProbe,
             requests,
           }).catch(() => {});
         }
         const trigger = process.env.AGY_FAMILY_WAKE_REASON === 'stop' ? 'stop' : 'retry';
-        return runSyncOnce({ cfg, quiet: true, automatic: true, requests, assertCurrent, trigger });
+        return runSyncOnce({ cfg, quiet: true, automatic: true, requests, assertCurrent, trigger, noProbe });
       },
     });
     return;
@@ -1522,23 +1583,7 @@ async function main() {
     !['audit', 'join', 'leave', 'uninstall', 'hook', 'update', 'upgrade', 'doctor', 'help', '--help', '-h', '--version', '-v'].includes(cmd) &&
     cmd !== 'hook-run'
   ) {
-    try {
-      if (inspectAntigravityIntegration().hookEnabled) {
-        const { memberships } = readClientMemberships();
-        for (const m of memberships) {
-          const mDir = resolveMembershipStateDir(homedir(), m);
-          if (existsSync(join(mDir, 'pending-sync.db'))) {
-            wakePendingSync({
-              home: homedir(),
-              cfg: m,
-              stateDir: mDir,
-              membershipId: m.id,
-              cliPath: THIS_CLI_PATH,
-            });
-          }
-        }
-      }
-    } catch { /* Recovery must not interrupt the foreground command. */ }
+    try { recoverPendingSyncs(); } catch { /* Recovery must not interrupt the foreground command. */ }
   }
   if (cmd === 'hook-run') {
     await runHookCommand(args[1] || '');
@@ -1636,7 +1681,10 @@ async function main() {
 
   if (cmd === 'sync') {
     const dryRun = args.includes('--dry-run');
-    const watch = args.includes('--watch');
+    const watchTick = args.includes('--watch-tick');
+    const watch = watchTick || args.includes('--watch');
+    const recoverLegacyIde = args.includes('--recover-legacy-ide');
+    if (recoverLegacyIde && watch) throw new Error('One-time IDE recovery cannot be combined with --watch.');
     const fullSync = args.includes('--full');
     const quiet = args.includes('--quiet');
     const refreshQuota = args.includes('--refresh-quota') || args.includes('--refresh');
@@ -1644,7 +1692,7 @@ async function main() {
     const trustHosted = args.includes('--trust-hosted');
     const groupSelector = readSingleFlag(args, ['--group', '--host'], '--group/--host');
     const membershipIdSelector = readSingleFlag(args, ['--membership-id'], '--membership-id');
-    const memberOnly = args.includes('--member-only') || Boolean(membershipIdSelector);
+    const memberOnly = args.includes('--member-only') || Boolean(membershipIdSelector) || recoverLegacyIde;
     const daysIdx = args.indexOf('--days');
     const lookbackDays = daysIdx >= 0 ? Number(args[daysIdx + 1]) || 31 : 31;
     if (args.includes('--interval') && !quiet) {
@@ -1653,6 +1701,9 @@ async function main() {
 
     const resolveSyncTargets = async () => {
       const state = readClientMemberships();
+      if (recoverLegacyIde && !groupSelector && !membershipIdSelector && state.memberships.length !== 1) {
+        throw new Error('Choose a single joined family with --group for legacy IDE recovery.');
+      }
       if (membershipIdSelector) {
         const found = state.memberships.find((m) => m?.id === membershipIdSelector) || null;
         if (!found) {
@@ -1754,6 +1805,10 @@ async function main() {
       const requests = new Map();
       const { targets, masterOnlyHost, skipSilent } = await resolveSyncTargets();
       if (skipSilent) return;
+      if (recoverLegacyIde && (targets.length !== 1 || !targets[0].expectedEmailHash)) {
+        throw new Error('Choose a single email-bound family with --group for legacy IDE recovery.');
+      }
+      if ((isFirst || watchTick) && noProbe && !dryRun) recoverPendingSyncs({ targets, noProbe });
       const hostReg = readHostsRegistry();
       if (!dryRun && hostReg.hosts.length >= 2) {
         const froze = withClientConfigLock(homedir(), () => freezeLegacyMasterIfAmbiguous({ hostCount: hostReg.hosts.length }));
@@ -1812,6 +1867,7 @@ async function main() {
               forceQuota: forceProbeNow,
               requests,
               trustHosted,
+              recoverLegacyIde,
               multiLabel,
             });
           } catch (err) {
@@ -1830,8 +1886,8 @@ async function main() {
       }
     };
 
-    await runTick(true);
-    if (watch && !dryRun) {
+    await runTick(!watchTick);
+    if (watch && !watchTick && !dryRun) {
       let announced = 0;
       const armWatch = () => {
         const liveState = readClientMemberships();
@@ -1846,12 +1902,17 @@ async function main() {
           announced = sec;
           console.log(`Watching local usage every ${sec}s with delta sync (Ctrl+C to stop)...`);
         }
-        setTimeout(() => {
-          runTick(false)
-            .catch((err) => {
-              if (!quiet) console.error(`Sync error: ${err.message}`);
-            })
-            .finally(armWatch);
+        setTimeout(async () => {
+          try {
+            const installed = installedCliVersion();
+            if (!installed) throw new Error('CLI installation incomplete. Will retry next interval.');
+            if (installed === CLI_VERSION) await runTick(false);
+            else await runUpdatedWatchTick(args);
+          } catch (err) {
+            if (!quiet) console.error(`Sync error: ${err.message}`);
+          } finally {
+            armWatch();
+          }
         }, sec * 1000);
       };
       armWatch();
@@ -1870,6 +1931,7 @@ async function main() {
         executable: process.execPath,
         cliPath: THIS_CLI_PATH,
       });
+      recoverPendingSyncs();
       reportHostedPlugins(info);
       console.log(
         `✓ Enabled /family slash command, Stop auto-sync & zero-secret statusLine quota capture:\n  Skill      : ${info.skillFile}\n  Hooks      : ${info.hooksFile}\n  statusLine : active (${tap.chained ? 'chained with existing statusLine' : 'standalone'})`,

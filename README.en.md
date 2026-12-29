@@ -70,6 +70,12 @@ Beyond transparent tracking and Webhook alerts, `agy-family` can **automatically
 
 ## Quick Start (Node.js ≥ 22.13)
 
+**Upgrading to v0.7.32** — Run `agy-family update` and `agy-family sync --no-probe` on affected devices. The updated CLI takes over queued uploads. Restart any `agy-family sync --watch` process started with v0.7.31 or earlier once, using the same options. Members keep their enrollment. Update the board to apply the version reporting and alert fixes. No new database migration is required from v0.7.31.
+
+**Upgrading to v0.7.31** — On devices affected by stalled original IDE uploads or Homebrew Node upgrades, run `agy-family update` followed by `agy-family sync`. The updater refreshes enabled hooks. After a manual npm installation, use `agy-family hook on` to refresh commands. On macOS, a stable Homebrew path is used only when it resolves to the current Node binary.
+
+Members keep their enrollment without deploying a board. Cloudflare Workers managers should update the existing Worker for the webhook delivery fix. There are no new database migrations since v0.7.30.
+
 **Upgrading from v0.7.29** — Run `agy-family update` on each device showing repeated lock notices. This client fix requires no re-enrollment, board deployment or database migration.
 
 **Upgrading from v0.7.28** — One manager upgrades each board. Back up the database first. Docker and Node.js migrate the existing volume or SQLite file on startup. On Cloudflare, update the original project with the new `agy-family deploy` or apply [0026](./packages/worker/migrations/0026_device_activity.sql) and [0027](./packages/worker/migrations/0027_member_lock_pool.sql) to the existing D1 database before deploying the Worker. Existing manual locks still cover all pools.
@@ -164,6 +170,25 @@ agy-family sync --dry-run --no-probe
 Expand **Device activity** under a member to compare usage coverage, the last complete scan, its successful upload, the trigger and the device’s last verified quota observation. The next successful sync reports the previous pre-invocation check and policy receipt. Missing signals show as unknown. The new fields carry only timestamps and a predefined trigger.
 
 Online status indicates recent contact. The sync interval controls upload frequency. `Stop` needs a turn to finish, and `sync --watch` needs a running process. Run `agy-family doctor --offline` on the device to inspect local activity. Only clients running `PreInvocation` can block before sending. A Stop-only plugin handles uploads.
+
+#### An older version still appears after an upgrade
+
+On the affected device, run `agy-family --version` and `agy-family sync --no-probe`. The updated CLI takes over pending Stop uploads when hooks are enabled. Check the queue with `agy-family doctor --offline`. Keep the local ledger and queue files.
+
+If you started `agy-family sync --watch` with v0.7.31 or earlier, restart it once with the same arguments after upgrading. Watchers started with the updated CLI load subsequent upgrades on the next scheduled sync.
+
+An older background process can report just after a newer foreground sync on the same device. The board records a qualifying first occurrence as informational. Repeated or manual downgrades still raise warnings, and the minimum version remains enforced.
+
+#### Original IDE online with no new usage
+
+Versions 0.7.27 through 0.7.30 could hold back original IDE activity. When the desktop app has no valid login, the updated client checks `~/.gemini/antigravity/conversations` against the account in `Antigravity/User/globalStorage/state.vscdb`. The separate `Antigravity IDE` profile identifies the `antigravity-ide` store independently.
+
+Run `agy-family sync` and `agy-family doctor --offline`. New usage syncs under the verified account. Older steps lack individual account labels, so pending usage stays local by default. Keep the original conversation databases and local account ledger.
+
+1. Preview with `agy-family sync --recover-legacy-ide --dry-run`. The terminal shows the recoverable step count. The JSON contains cumulative hourly totals.
+2. **Only if the pending activity was entirely on this family account**, run `agy-family sync --recover-legacy-ide`. Continue normal sync if you used a personal account or are unsure.
+
+For multiple families, add `--group <name-or-index>` to both commands and select one family at a time. The default lookback is 31 days. Recovery respects the member’s start time and needs the original local counters. It cannot restore deleted conversations or distinguish older exclusions already combined with personal usage.
 
 #### Clearing local conversations
 

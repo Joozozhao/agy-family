@@ -250,7 +250,7 @@ export async function dispatchWebhook({
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
-      redirect: 'error',
+      redirect: 'manual',
       signal: controller.signal,
     });
     if (res.status >= 300 && res.status < 400) {

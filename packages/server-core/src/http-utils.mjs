@@ -437,6 +437,29 @@ export async function runBatchRead(db, statements = []) {
   return out;
 }
 
+// Requests can read the same old version and commit in either order. Compare
+// numeric components at write time too (0.7.10 > 0.7.9). Only constant SQL
+// column names are interpolated here. The common equal-version case is cheap.
+function versionCanAdvance(column) {
+  const tuple = ref => {
+    const major = `ltrim(${ref}, ' vV')`;
+    const minor = `substr(${major}, instr(${major}, '.') + 1)`;
+    const patch = `substr(${minor}, instr(${minor}, '.') + 1)`;
+    return `(CAST(${major} AS INTEGER), CAST(${minor} AS INTEGER), CAST(${patch} AS INTEGER))`;
+  };
+  const incoming = 'excluded.' + column;
+  return `CASE WHEN ${column} IS NULL OR ${column} = ${incoming} THEN 1
+    WHEN ltrim(${column}, ' vV') NOT GLOB '[0-9]*.[0-9]*.[0-9]*' THEN 1
+    WHEN ltrim(${incoming}, ' vV') NOT GLOB '[0-9]*.[0-9]*.[0-9]*' THEN 0
+    ELSE ${tuple(incoming)} >= ${tuple(column)} END`;
+}
+
+export const UPSERT_SUCCESSFUL_VERSION_SQL = `INSERT INTO device_version_state (member_id, device_id, success_version, success_at)
+  VALUES (?, ?, ?, ?) ON CONFLICT(member_id, device_id) DO UPDATE SET
+    success_version=excluded.success_version, success_at=excluded.success_at
+  WHERE block_revision=? AND excluded.success_at > COALESCE(blocked_at,0)
+    AND excluded.success_at >= COALESCE(success_at,0) AND ${versionCanAdvance('success_version')}`;
+
 export const UPSERT_MEMBER_DEVICE_SQL = `INSERT INTO member_devices
   (member_id, device_id, platform, client_kind, client_version, last_ip, last_country, last_city, last_seen_at, first_seen_at, downgraded_at, retired_at)
  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
@@ -444,7 +467,8 @@ export const UPSERT_MEMBER_DEVICE_SQL = `INSERT INTO member_devices
  DO UPDATE SET
    platform = CASE WHEN excluded.platform != '' THEN excluded.platform ELSE member_devices.platform END,
    client_kind = excluded.client_kind,
-   client_version = CASE WHEN excluded.client_version != '' THEN excluded.client_version ELSE member_devices.client_version END,
+   client_version = CASE WHEN excluded.client_version != '' AND ${versionCanAdvance('client_version')}
+     THEN excluded.client_version ELSE member_devices.client_version END,
    last_ip = CASE WHEN excluded.last_ip != '' AND excluded.last_ip != 'local' THEN excluded.last_ip ELSE COALESCE(member_devices.last_ip, excluded.last_ip) END,
    last_country = CASE WHEN excluded.last_country != '' THEN excluded.last_country ELSE member_devices.last_country END,
    last_city = CASE WHEN excluded.last_city != '' THEN excluded.last_city ELSE member_devices.last_city END,

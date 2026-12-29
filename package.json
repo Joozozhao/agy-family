@@ -1,6 +1,6 @@
 {
   "name": "agy-family",
-  "version": "0.7.30",
+  "version": "0.7.32",
   "description": "Usage dashboard, /family slash command, and shared quota management for Google One / Antigravity family groups.",
   "license": "MIT",
   "type": "module",

@@ -241,13 +241,21 @@ function describeIntegrityEvent(ev) {
       fallbackZh: '该设备上报了多轮对话但 Token 数为 0 或极低，疑似本地修改或缩水上报数据。',
       fallbackEn: 'Device reported multiple turns with zero or implausibly low tokens per step.',
     },
+    'version.overlap': {
+      tagZh: '旧版后台同步',
+      tagEn: 'Background sync',
+      titleZh: '收到旧版后台进程的同步',
+      titleEn: 'Sync received from an older background process',
+      fallbackZh: '升级前启动的进程可能仍在运行。如果使用 sync --watch，请重启该进程。',
+      fallbackEn: 'A background process may still be running from before the upgrade. Restart sync --watch if you use it.',
+    },
     'version.downgrade': {
       tagZh: '版本回退',
       tagEn: 'Version downgrade',
       titleZh: '客户端版本异常回退',
       titleEn: 'Client version downgraded',
-      fallbackZh: '该设备客户端版本比之前上报的版本更旧，可能是手动降级或使用了修改版客户端。',
-      fallbackEn: 'Device reverted to an older client version than previously observed.',
+      fallbackZh: '该设备上报的版本比之前更旧，请检查旧后台进程、安装路径或手动降级。',
+      fallbackEn: 'The device reported an older version. Check for older background processes, multiple installations or a downgrade.',
     },
     'session.wipe': ev?.severity === 'info'
       ? {

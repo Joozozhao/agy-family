@@ -17,6 +17,7 @@ import {
   listMasterConfigs,
   normalizeBaseUrl,
   normalizeSha256Hex,
+  pendingLegacyIdeSteps,
   readJsonSafe,
   readLocalActiveEmailHint,
   statusLineChainPath,
@@ -199,6 +200,9 @@ export async function runFamilyDoctor({
     const accountBySource = Object.fromEntries(['desktopApp', 'ide', 'cli'].map(source =>
       [source, compare(detected?.strictBySource?.[source])]));
     const states = new Set(Object.values(accountBySource));
+    const legacyIde = Boolean(detected?.legacyIde);
+    const legacyIdePendingSteps = legacyIde && accountBySource.desktopApp === 'matched'
+      ? pendingLegacyIdeSteps(readJsonSafe(join(stateDir, 'account-ledger.json')), expectedHash, now) : 0;
     const accountStatus = states.has('matched') && states.has('mismatch') ? 'mixed' : compare(detectedHash);
 
     let health = null;
@@ -258,6 +262,8 @@ export async function runFamilyDoctor({
       memberName: m.memberName || '',
       accountStatus,
       accountBySource,
+      legacyIde,
+      legacyIdePendingSteps,
       lastSyncedAt: Number(lastRes?.localSavedAt || lastRes?.syncedAt || 0) || null,
       diagnostics: {
         ...syncDiagnostics(stateDir, m, sent?.diagnostics?.trigger, now),
@@ -296,9 +302,9 @@ export async function runFamilyDoctor({
   };
 }
 
-function formatSourceAccounts(sources = {}) {
+function formatSourceAccounts(sources = {}, legacyIde = false) {
   const label = status => status === 'matched' ? '匹配' : status === 'mismatch' ? '非绑定号' : '待确认';
-  return `桌面端 ${label(sources.desktopApp)} · IDE ${label(sources.ide)} · CLI ${label(sources.cli)}`;
+  return `${legacyIde ? '旧版 IDE' : '桌面端'} ${label(sources.desktopApp)} · ${legacyIde ? '独立 IDE' : 'IDE'} ${label(sources.ide)} · CLI ${label(sources.cli)}`;
 }
 
 export function formatDoctorReport(report) {
@@ -317,7 +323,7 @@ export function formatDoctorReport(report) {
         const parts = [
           `[${m.index}] ${m.boardTitle || m.url}`,
           m.memberName ? `成员 ${m.memberName}` : '',
-          m.accountStatus === 'unbound' ? '未绑邮箱' : formatSourceAccounts(m.accountBySource),
+          m.accountStatus === 'unbound' ? '未绑邮箱' : formatSourceAccounts(m.accountBySource, m.legacyIde),
           m.boardHealth
             ? m.boardHealth.ok
               ? `看板在线 (v${m.boardHealth.serverVersion || '?'})`
@@ -329,6 +335,10 @@ export function formatDoctorReport(report) {
           m.lastSyncError ? `错误: ${m.lastSyncError.message}` : '',
         ].filter(Boolean);
         lines.push(`    - ${parts.join(' · ')}`);
+        if (m.legacyIdePendingSteps > 0) {
+          const group = c.joinedCount > 1 ? ' --group ' + m.index : '';
+          lines.push(`      旧版 IDE 有 ${m.legacyIdePendingSteps} 轮待确认。先运行 agy-family sync${group} --recover-legacy-ide --dry-run 预览，仅在全部属于家庭账号时补报。`);
+        }
         const d = m.diagnostics || {};
         const when = at => at ? new Date(at).toISOString() : '未知';
         lines.push(`      最近采集 ${when(d.collectedAt)}（${d.trigger || '来源未知'}） · 成功上传 ${when(d.uploadedAt)}`);

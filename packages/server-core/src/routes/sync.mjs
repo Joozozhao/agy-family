@@ -35,6 +35,7 @@ import {
   SERVER_VERSION,
   UPSERT_BUCKET_SQL,
   UPSERT_MEMBER_DEVICE_SQL,
+  UPSERT_SUCCESSFUL_VERSION_SQL,
   UPSERT_ODOMETER_SQL,
   UPSERT_SUBSCRIPTION_QUOTA_SQL,
 } from '../http-utils.mjs';
@@ -69,6 +70,25 @@ import { acceptedCoverage, invalidateWeeklyBaselines, recordCoveredWatermarks, r
 import { coverageWrite } from '../device-activity.mjs';
 import { sendDedupedAlert } from '../webhooks.mjs';
 import { matchesNativeFork, nativeForkUpgrade } from '../native-fork-upgrade.mjs';
+
+// A Stop/retry/watch process can outlive an install. Only consider one late
+// CLI report after a confirmed foreground sync on this device. Use server
+// receipt times, never a client timestamp, to bound the overlap.
+function possibleWorkerOverlap(previous, coverage, body, now, intervalSeconds) {
+  const current = safeVersion(previous.client_version);
+  const incoming = safeVersion(body.client?.version);
+  const elapsed = now - previous.success_at;
+  const windowMs = Math.min(300_000, clampSyncIntervalSeconds(intervalSeconds) * 1000 + 30_000);
+  return previous.client_kind === 'cli' && body.client?.kind === 'cli' &&
+    !previous.downgraded_at && !body.incompleteSync && current && incoming &&
+    // Per-scan triggers first shipped in v0.7.29.
+    compareSemverStr(incoming, '0.7.29') >= 0 &&
+    current.slice(0, current.lastIndexOf('.')) === incoming.slice(0, incoming.lastIndexOf('.')) &&
+    ['stop', 'retry', 'watch'].includes(body.diagnostics?.trigger) &&
+    ['manual', 'join', 'slash'].includes(coverage?.sync_trigger) &&
+    previous.success_version === current && previous.success_at === coverage.uploaded_at &&
+    elapsed >= 0 && elapsed <= windowMs;
+}
 
 function significantUsage(deltas, pools = null) {
   let addedSteps = 0, addedTokens = 0, addedUsd = 0;
@@ -464,7 +484,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       },
       {
         key: 'prevCov',
-        sql: 'SELECT through_at FROM device_sync_coverage WHERE member_id = ? AND device_id = ?',
+        sql: 'SELECT through_at, sync_trigger, uploaded_at FROM device_sync_coverage WHERE member_id = ? AND device_id = ?',
         params: [member.id, deviceId],
         optional: true,
       },
@@ -560,6 +580,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     let observation;
     let versionDowngradeSummary = '';
     let isClientVersionDowngrade = false;
+    let workerOverlap = false;
     if (clientVersion) {
       const prevDev = (preReadByKey.prevDev || [])[0] || null;
       observation = prevDev;
@@ -569,12 +590,19 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         compareSemverStr(clientVersion, prevDev.client_version) < 0
       ) {
         isClientVersionDowngrade = true;
-        const recentDown = await db.get(
-          `SELECT id FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'version.downgrade' AND detected_at >= ? LIMIT 1`,
+        const recent = await db.get(
+          `SELECT kind FROM integrity_events WHERE member_id = ? AND device_id = ?
+            AND kind IN ('version.downgrade', 'version.overlap') AND detected_at >= ?
+            ORDER BY (kind = 'version.downgrade') DESC LIMIT 1`,
           [member.id, deviceId, now - 24 * 3_600_000],
         );
-        if (!recentDown) {
-          versionDowngradeSummary = `${member.name} 的设备 #${deviceId.slice(-4)}（${clientKind === 'extension' ? '插件' : 'CLI'}）版本从 v${prevDev.client_version} 回退至 v${clientVersion}，可能是手动降级或使用了修改版客户端。`;
+        if (recent?.kind !== 'version.downgrade') {
+          workerOverlap = !recent && !unverifiedHostedTotals && accountStatus !== 'mismatch' &&
+            possibleWorkerOverlap(prevDev, preReadByKey.prevCov?.[0], body, now, settings.syncIntervalSeconds);
+          const summary = workerOverlap
+            ? `${member.name} 的设备 #${deviceId.slice(-4)} 在 v${prevDev.client_version} 同步后收到 v${clientVersion} 的后台上报。升级前启动的进程可能仍在运行，请检查常驻同步进程。`
+            : `${member.name} 的设备 #${deviceId.slice(-4)}（${clientKind === 'extension' ? '插件' : 'CLI'}）版本从 v${prevDev.client_version} 回退至 v${clientVersion}，请检查旧后台进程、安装路径或手动降级。`;
+          if (!workerOverlap) versionDowngradeSummary = summary;
           writeStmts.push({
             sql: 'INSERT INTO integrity_events (id, member_id, member_name, device_id, kind, severity, summary, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
             params: [
@@ -582,9 +610,9 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
               member.id,
               member.name,
               deviceId,
-              'version.downgrade',
-              'warn',
-              versionDowngradeSummary.slice(0, 400),
+              workerOverlap ? 'version.overlap' : 'version.downgrade',
+              workerOverlap ? 'info' : 'warn',
+              summary.slice(0, 400),
               now,
             ],
           });
@@ -1063,11 +1091,6 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       (isHostedDedupUpgrade && body.incompleteSync === true) ||
       (isOrcaExclusionUpgradeCandidate && (!needOdoRead || accountStatus === 'mismatch'));
     const deviceVersionToStore = deferDeviceVersionStore ? '' : clientVersion;
-
-    writeStmts.push({
-      sql: 'UPDATE members SET last_seen_at = ?, last_client_kind = ?, last_client_version = ?, last_email_hash = COALESCE(?, last_email_hash), last_account_status = ? WHERE id = ?',
-      params: [now, clientKind, clientVersion, reportedEmailHash, accountStatus, member.id],
-    });
     writeStmts.push({
       sql: UPSERT_MEMBER_DEVICE_SQL,
       params: [
@@ -1081,8 +1104,17 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         syncGeo.city,
         now,
         now,
-        isClientVersionDowngrade ? now : null,
+        isClientVersionDowngrade && !workerOverlap ? now : null,
       ],
+    });
+    // Use this device's version after the guarded upsert, including any
+    // upgrade committed while this request was processing its usage.
+    writeStmts.push({
+      sql: `UPDATE members SET last_seen_at = ?, last_client_kind = ?,
+        last_client_version = COALESCE((SELECT NULLIF(client_version, '') FROM member_devices
+          WHERE member_id = members.id AND device_id = ?), ?),
+        last_email_hash = COALESCE(?, last_email_hash), last_account_status = ? WHERE id = ?`,
+      params: [now, clientKind, deviceId, clientVersion, reportedEmailHash, accountStatus, member.id],
     });
 
     // High-water MAX() values are always preserved in `usage_buckets`. Only withhold coverage
@@ -1455,6 +1487,9 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     if (
       version &&
       observation &&
+      // Keep version and receipt time paired. A partial upgrade must never
+      // count as a successful sync, and a 426 clears the prior success.
+      compareSemverStr(version, observation.success_version) >= 0 &&
       finalBatch &&
       !unverifiedHostedTotals &&
       accountStatus !== 'mismatch' &&
@@ -1471,11 +1506,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       if (!skipRedundantVersionTouch) {
         // Compare the observed revision as well as time: two requests can start in the same millisecond.
         await db.run(
-          `INSERT INTO device_version_state (member_id, device_id, success_version, success_at)
-          VALUES (?, ?, ?, ?) ON CONFLICT(member_id, device_id) DO UPDATE SET
-            success_version=excluded.success_version, success_at=excluded.success_at
-          WHERE block_revision=? AND excluded.success_at > COALESCE(blocked_at,0)
-            AND excluded.success_at >= COALESCE(success_at,0)`,
+          UPSERT_SUCCESSFUL_VERSION_SQL,
           [member.id, deviceId, version, now, observation.block_revision ?? 0],
         );
       }

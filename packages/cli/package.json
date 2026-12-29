@@ -1,6 +1,6 @@
 {
   "name": "agy-family",
-  "version": "0.7.30",
+  "version": "0.7.32",
   "type": "module",
   "description": "CLI usage reporter and self-hosted server launcher for Antigravity family groups.",
   "bin": {

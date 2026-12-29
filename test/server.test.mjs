@@ -2059,6 +2059,10 @@ test('dashboard UI renders valid inline script, defined CSS tokens, and no unnec
   const descFnMatch = scriptMatch[1].match(/function describeIntegrityEvent[\s\S]*?\n\}/);
   assert.ok(descFnMatch, 'dashboard script must define describeIntegrityEvent');
   const describeEv = new Function('lang', `${descFnMatch[0]}; return describeIntegrityEvent;`)('zh');
+  const overlap = { kind: 'version.overlap', severity: 'info' };
+  assert.match(describeEv(overlap).title, /旧版后台/);
+  const describeEn = new Function('lang', `${descFnMatch[0]}; return describeIntegrityEvent;`)('en');
+  assert.match(describeEn(overlap).title, /older background/i);
   const legacyRb = describeEv({
     kind: 'bucket.rollback',
     summary: 'lkj 上报数据低于服务端高水位（如 Gemini 4 Hydrogen $3.38 -> $2.57，共 1 桶），已强制锁定原高水位未回退',
@@ -2898,18 +2902,24 @@ test('security audit v0.6.40: webhook SSRF bypass matrix (IPv6-mapped, trailing 
   }
   assert.equal(validateWebhookUrl('https://open.feishu.cn/open-apis/bot/v2/hook/abc').ok, true);
 
-  let seenRedirect = '';
-  const redirectRes = await dispatchWebhook({
-    url: 'https://open.feishu.cn/open-apis/bot/v2/hook/abc',
-    title: 't',
-    message: 'm',
-    fetchFn: async (_u, init) => {
-      seenRedirect = init.redirect;
-      return new Response('', { status: 302, headers: { Location: 'http://127.0.0.1/' } });
-    },
-  });
-  assert.equal(seenRedirect, 'error');
-  assert.equal(redirectRes.sent, false);
+  // The deployed Workers compatibility date accepts only follow and manual.
+  // Surface the first response to the dispatcher without following Location.
+  for (const status of [200, 301, 302, 303, 307, 308]) {
+    const calls = [];
+    const url = 'https://open.feishu.cn/open-apis/bot/v2/hook/abc';
+    const result = await dispatchWebhook({
+      url, title: 't', message: 'm',
+      fetchFn: async (target, init) => {
+        if (init.redirect === 'error') throw new TypeError('Invalid redirect value');
+        calls.push([target, init.method, init.redirect]);
+        return Response.json({ code: 0 }, { status, headers: status === 200 ? {} : { Location: 'https://other.example.com/' } });
+      },
+    });
+    assert.equal(result.sent, status === 200);
+    assert.equal(result.status, status);
+    assert.deepEqual(calls, [[url, 'POST', 'manual']]);
+    if (status !== 200) assert.match(result.error, /redirects are not allowed/i);
+  }
 
   // Huge webhook response is truncated safely to <= 8KB without hanging/OOM
   const bigRes = await dispatchWebhook({
@@ -9920,4 +9930,42 @@ test('Issue #57: additional device invite authenticates second device under same
   assert.equal((await req('/api/sync', { method: 'POST', headers: { Authorization: `Bearer ${alice.token}` }, body: { deviceId: 'home_pc', buckets: [] } })).status, 401);
   assert.equal((await req('/api/sync', { method: 'POST', headers: { Authorization: `Bearer ${addDev.token}` }, body: { deviceId: 'work_pc', buckets: [] } })).status, 401);
   assert.equal((await req('/api/sync', { method: 'POST', headers: { Authorization: `Bearer ${rot.token}` }, body: { deviceId: 'new_pc', buckets: [] } })).status, 200);
+});
+
+test('#74: an older request finishing last cannot revert a concurrent upgrade on the same device', async t => {
+  const db = createSqliteAdapter();
+  t.after(() => db.close());
+  let now = Date.now();
+  const app = createApp({ db, adminKey: 'fixture', nowFn: () => now });
+  const api = async (path, body, token) => {
+    const response = await app(new Request('https://board.test/api/' + path, {
+      method: body ? 'POST' : 'GET', body: JSON.stringify(body),
+      headers: token ? { Authorization: 'Bearer ' + token } : { 'X-Admin-Key': 'fixture' },
+    }));
+    assert.ok(response.ok);
+    return response.json();
+  };
+  const { token } = await api('admin/members', { name: 'Alice' });
+  const send = version => api('sync', { deviceId: 'upgrade-race', client: { kind: 'cli', version },
+    buckets: [], incompleteSync: false }, token);
+  await send('0.7.30');
+  now += 310_000;
+  // Both requests read the old state. Delay the older client's write batch
+  // until the new version has finished, even within the same millisecond.
+  const batch = db.batch;
+  const waiting = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  db.batch = async statements => {
+    db.batch = batch;
+    waiting.resolve();
+    await resume.promise;
+    return batch(statements);
+  };
+  const older = send('0.7.30');
+  await waiting.promise;
+  try { await send('0.7.31'); } finally { resume.resolve(); }
+  await older;
+  const [member] = (await api('admin/overview')).members;
+  assert.deepEqual([member.last_client_version, member.devices[0].clientVersion, member.versionReports[0].version],
+    ['0.7.31', '0.7.31', '0.7.31']);
 });

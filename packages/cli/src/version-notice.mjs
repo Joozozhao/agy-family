@@ -2,33 +2,15 @@
 // Compares local CLI version against the family board's reported serverVersion / minClientVersion
 // with zero extra network calls and strict `X.Y.Z` allowlisting to prevent remote prompt injection.
 
-import { manualRecoveryGuide } from '../../core/src/version-recovery.mjs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { compareSemver, manualRecoveryGuide, normalizeSemver } from '../../core/src/version-recovery.mjs';
 import { clientConfigDir, readJsonSafe, writeJsonAtomic } from './client-state.mjs';
+
+export { compareSemver, normalizeSemver };
 
 export const OUTDATED_REMINDER_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 export const BLOCKED_REMINDER_COOLDOWN_MS = 2 * 60 * 60 * 1000;
-
-const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)$/i;
-
-export function normalizeSemver(raw) {
-  const m = String(raw || '').trim().match(SEMVER_RE);
-  if (!m) return '';
-  return `${Number(m[1])}.${Number(m[2])}.${Number(m[3])}`;
-}
-
-export function compareSemver(a, b) {
-  const na = normalizeSemver(a);
-  const nb = normalizeSemver(b);
-  if (!na || !nb) return 0;
-  const pa = na.split('.').map(Number);
-  const pb = nb.split('.').map(Number);
-  for (let i = 0; i < 3; i++) {
-    if (pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1;
-  }
-  return 0;
-}
 
 export function assessClientVersion({
   localVersion = '',

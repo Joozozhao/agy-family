@@ -2,6 +2,21 @@
 
 All notable changes to **agy-family** are documented in this file.
 
+## [0.7.32] - 2026-12-29
+
+- [#74](https://github.com/xy-tuoren/agy-family/issues/74) Transfer pending Stop uploads to the updated CLI without losing queued usage. A running `sync --watch` started with this version picks up future upgrades on the next scheduled sync.
+- Keep each device's confirmed version and successful sync time consistent when an older request arrives late or finishes last. A qualifying first background overlap is informational. Repeated or manual downgrades still raise warnings, and the minimum version remains enforced.
+
+Run `agy-family update` and `agy-family sync --no-probe` on affected devices. Restart any watcher started with v0.7.31 or earlier once, using the same options. Update the board for the server changes. No new database migration is required from v0.7.31.
+
+## [0.7.31] - 2026-12-28
+
+- [#73](https://github.com/xy-tuoren/agy-family/issues/73) Restore uploads from the original Antigravity IDE when the desktop app has no valid login. Keep standalone IDE credentials separate. Preview eligible pending steps with `agy-family sync --recover-legacy-ide --dry-run`. Remove `--dry-run` only when all pending usage belongs to the bound family account.
+- [#72](https://github.com/xy-tuoren/agy-family/pull/72) Fix webhook delivery under the existing Cloudflare Workers compatibility date. Reject redirects without following them. Thanks to @jalo1991 for the contribution.
+- [#71](https://github.com/xy-tuoren/agy-family/issues/71) Prefer stable Homebrew links to the same Node binary when installing or refreshing macOS hooks and the status line.
+
+Run `agy-family update` and `agy-family sync` on affected clients. Update the existing Worker for the webhook fix. No new database migration is needed from v0.7.30.
+
 ## [0.7.30] - 2026-12-28
 
 - [#71](https://github.com/xy-tuoren/agy-family/issues/71) Show one lock notice per minute when the desktop app or IDE redelivers the same message under the same policy. Each retry still checks the lock. CLI retries keep a brief error for scripts.

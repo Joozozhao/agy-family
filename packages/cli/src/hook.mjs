@@ -38,6 +38,7 @@ import {
   requestWebLoginTicket,
   resolveMasterConfigForBoard,
   sameBoardUrl,
+  stableHookExecutable,
   winPathToFileUrlHref,
   writeActiveAccountCache,
   writeWindowsCmdLauncher,
@@ -201,7 +202,7 @@ export function buildHookCommand(executable, cliPath, eventArg, platform = proce
     }
     return buildWindowsNodeInvocation(executable, `-e "${inlineEval}"`);
   }
-  return `${shQuote(executable)} ${shQuote(cliPath)} hook-run ${eventArg}`;
+  return `${shQuote(stableHookExecutable(executable, platform))} ${shQuote(cliPath)} hook-run ${eventArg}`;
 }
 
 function readHooksFile(filePath) {
