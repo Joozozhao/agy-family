@@ -1808,7 +1808,9 @@ export const STYLES_BASE = `  :root {
     flex-shrink: 0;
   }
   .callout.show { display: flex; }
-  #coverageBanner { flex-direction: column; align-items: stretch; line-height: 1.5; overflow-wrap: anywhere; }
+  #coverageBanner { position: relative; flex-direction: column; align-items: stretch; line-height: 1.5; overflow-wrap: anywhere; padding-right: 38px; }
+  #coverageBanner > .callout-close { position: absolute; top: 7px; right: 8px; margin: 0; }
+  #coverageBanner details > summary { min-height: 22px; line-height: 22px; }
   #coverageBanner summary { cursor: pointer; font-weight: 600; }
   #coverageBanner details > div { margin: 6px 0 0 14px; }
   #coverageBanner details span { display: inline-block; max-width: 100%; }
