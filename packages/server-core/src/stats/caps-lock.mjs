@@ -5,17 +5,23 @@ import { clampSyncIntervalSeconds } from '../../../core/src/sync-interval-policy
 import { DEFAULT_SETTINGS, INTERNAL_SETTING_KEYS } from '../schema.mjs';
 import { computeBucketUsdServer, DAY_MS, HOUR_MS, roundPct, roundUsd } from './pricing-format.mjs';
 
+function clampBillingDayInMonth(year, month0, targetDay) {
+  const maxD = new Date(Date.UTC(year, month0 + 1, 0)).getUTCDate();
+  return Math.min(Math.max(1, targetDay), maxD);
+}
+
 export function computeCycleInfo({ now = Date.now(), timezoneOffsetMin = 480, cycleResetDay = 1 } = {}) {
   const offsetMs = (Number(timezoneOffsetMin) || 0) * 60 * 1000;
   const localNow = new Date(now + offsetMs);
   const y = localNow.getUTCFullYear();
   const m = localNow.getUTCMonth();
   const d = localNow.getUTCDate();
-  const resetDay = Math.max(1, Math.min(28, Math.floor(Number(cycleResetDay) || 1)));
+  const resetDay = Math.max(1, Math.min(31, Math.floor(Number(cycleResetDay) || 1)));
+  const thisMonthDay = clampBillingDayInMonth(y, m, resetDay);
 
   let cy = y;
   let cm = m;
-  if (d < resetDay) {
+  if (d < thisMonthDay) {
     cm -= 1;
     if (cm < 0) {
       cm = 11;
@@ -29,13 +35,15 @@ export function computeCycleInfo({ now = Date.now(), timezoneOffsetMin = 480, cy
     ny += 1;
   }
 
-  const cycleStartMs = Date.UTC(cy, cm, resetDay, 0, 0, 0) - offsetMs;
-  const nextResetMs = Date.UTC(ny, nm, resetDay, 0, 0, 0) - offsetMs;
+  const startDay = clampBillingDayInMonth(cy, cm, resetDay);
+  const nextDay = clampBillingDayInMonth(ny, nm, resetDay);
+  const cycleStartMs = Date.UTC(cy, cm, startDay, 0, 0, 0) - offsetMs;
+  const nextResetMs = Date.UTC(ny, nm, nextDay, 0, 0, 0) - offsetMs;
   const daysTotal = Math.max(28, Math.round((nextResetMs - cycleStartMs) / DAY_MS));
   const daysElapsedExact = Math.max(0.05, (now - cycleStartMs) / DAY_MS);
   const daysRemainingExact = Math.max(0, (nextResetMs - now) / DAY_MS);
   const daysRemaining = Math.max(0, Math.ceil(daysRemainingExact));
-  const nextResetLabel = `${nm + 1}/${resetDay}`;
+  const nextResetLabel = `${nm + 1}/${nextDay}`;
 
   return {
     resetDay,
@@ -162,18 +170,20 @@ export function getPeriodWindow(
   }
 
   if (period === 'cycle') {
-    const resetDay = Math.max(1, Math.min(28, Math.floor(Number(cycleResetDay) || 1)));
+    const resetDay = Math.max(1, Math.min(31, Math.floor(Number(cycleResetDay) || 1)));
+    const thisMonthDay = clampBillingDayInMonth(y, m, resetDay);
     let cy = y;
     let cm = m;
-    if (d < resetDay) {
+    if (d < thisMonthDay) {
       cm -= 1;
       if (cm < 0) {
         cm = 11;
         cy -= 1;
       }
     }
-    const startMs = Date.UTC(cy, cm, resetDay, 0, 0, 0) - offsetMs;
-    const cycleKey = `${cy}-${String(cm + 1).padStart(2, '0')}-${String(resetDay).padStart(2, '0')}`;
+    const startDay = clampBillingDayInMonth(cy, cm, resetDay);
+    const startMs = Date.UTC(cy, cm, startDay, 0, 0, 0) - offsetMs;
+    const cycleKey = `${cy}-${String(cm + 1).padStart(2, '0')}-${String(startDay).padStart(2, '0')}`;
     const days = Math.max(1, Math.floor((localDayStartUtc - startMs) / DAY_MS) + 1);
     return {
       period: 'cycle',
