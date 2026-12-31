@@ -170,20 +170,8 @@ export function getPeriodWindow(
   }
 
   if (period === 'cycle') {
-    const resetDay = Math.max(1, Math.min(31, Math.floor(Number(cycleResetDay) || 1)));
-    const thisMonthDay = clampBillingDayInMonth(y, m, resetDay);
-    let cy = y;
-    let cm = m;
-    if (d < thisMonthDay) {
-      cm -= 1;
-      if (cm < 0) {
-        cm = 11;
-        cy -= 1;
-      }
-    }
-    const startDay = clampBillingDayInMonth(cy, cm, resetDay);
-    const startMs = Date.UTC(cy, cm, startDay, 0, 0, 0) - offsetMs;
-    const cycleKey = `${cy}-${String(cm + 1).padStart(2, '0')}-${String(startDay).padStart(2, '0')}`;
+    const { cycleStartMs: startMs } = computeCycleInfo({ now, timezoneOffsetMin, cycleResetDay });
+    const cycleKey = formatLocalDateKey(startMs, offsetMs);
     const days = Math.max(1, Math.floor((localDayStartUtc - startMs) / DAY_MS) + 1);
     return {
       period: 'cycle',

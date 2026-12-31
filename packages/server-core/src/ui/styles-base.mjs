@@ -1809,7 +1809,13 @@ export const STYLES_BASE = `  :root {
   }
   .callout.show { display: flex; }
   #coverageBanner { position: relative; flex-direction: column; align-items: stretch; line-height: 1.5; overflow-wrap: anywhere; padding-right: 38px; }
-  #coverageBanner > .callout-close { position: absolute; top: 7px; right: 8px; margin: 0; }
+  #coverageBanner > .callout-close {
+    position: absolute; top: 5px; right: 6px; margin: 0; width: 26px; height: 26px;
+    display: grid; place-items: center; padding: 0; border: none; border-radius: var(--r-xs);
+    background: transparent; color: var(--body); font: inherit; cursor: pointer;
+  }
+  #coverageBanner > .callout-close:hover { background: var(--hover); color: var(--ink); }
+  #coverageBanner > .callout-close:focus-visible { outline: 2px solid var(--primary); }
   #coverageBanner details > summary { min-height: 22px; line-height: 22px; }
   #coverageBanner summary { cursor: pointer; font-weight: 600; }
   #coverageBanner details > div { margin: 6px 0 0 14px; }
@@ -2027,7 +2033,38 @@ export const STYLES_BASE = `  :root {
   .forecast-note { margin: 6px 16px 10px; }
   .pool-budget { margin-top: 5px; overflow-wrap: anywhere; }
   .shell:has(.weekly-forecast[open]:not([hidden])) { overflow-y: auto; }
-  .weekly-forecast[open]:not([hidden]) + .workspace-grid { min-height: 380px; }
+  .weekly-forecast[open]:not([hidden]) ~ .workspace-grid { min-height: 380px; }
+  .billing-list {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 205px), 1fr));
+    gap: 8px; list-style: none; padding: 0; margin: 0;
+  }
+  #billingEstimateBody { padding: 0 14px 10px; }
+  .billing-list li { padding: 9px 12px; background: var(--canvas-soft); border-radius: var(--r-md); min-width: 0; }
+  .billing-row {
+    display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 2px 10px;
+    font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; line-height: 1.6;
+  }
+  .billing-row strong, .billing-row b { font-weight: 600; font-size: 13px; color: var(--ink); }
+  .billing-row b { font-variant-numeric: tabular-nums; }
+  .billing-row .mono { font-family: var(--font-mono); }
+  .billing-note, .billing-detail { color: var(--muted); font-size: 11.5px; line-height: 1.55; }
+  .billing-empty, .billing-note { margin: 8px 0 0; }
+  .billing-empty { color: var(--body); font-size: 12px; margin: 6px 0 10px; }
+  .billing-pending { color: var(--warn); }
+  .billing-fields { display: grid; grid-template-columns: 1.2fr 1fr 1fr; gap: 10px; margin-top: 14px; }
+  .billing-fields .field { margin: 0; min-width: 0; }
+  .billing-actions { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .billing-actions [hidden] { display: none; }
+  .billing-actions .billing-selector { margin: 0; flex: 1; min-width: min(100%, 180px); }
+  .billing-history { margin-top: 24px; }
+  .billing-history .msg-line { color: var(--body); line-height: 1.5; }
+  .billing-total { margin: 12px 0; color: var(--body); font-size: 12px; }
+  .billing-total strong { font-size: 16px; }
+  .billing-alert { background: var(--warn-bg); color: var(--ink); font-size: 12px; line-height: 1.6; padding: 10px; border-radius: var(--r-md); }
+  @media (max-width: 480px) {
+    .billing-fields { grid-template-columns: 1fr 1fr; }
+    .billing-fields .field:first-child { grid-column: 1 / -1; }
+  }
   @media (max-width: 620px) {
     .weekly-forecast summary { display: grid; grid-template-columns: 1fr auto; gap: 2px; }
     .weekly-forecast summary::after { grid-row: 1; grid-column: 2; }

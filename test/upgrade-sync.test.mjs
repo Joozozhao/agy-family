@@ -11,7 +11,7 @@ import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { joinFamilyBoard, readClientMemberships } from '../packages/cli/src/client-state.mjs';
 import { adminApiRequest } from '../packages/cli/src/host.mjs';
-import { cancelPendingSync, drainPendingSync, inspectPendingSyncQueue, readLastSyncError, wakePendingSync } from '../packages/cli/src/pending-sync.mjs';
+import { cancelPendingSync, drainPendingSync, inspectPendingSyncQueue, readLastSyncError, recordLastSyncError, wakePendingSync } from '../packages/cli/src/pending-sync.mjs';
 import { startNodeServer } from '../packages/server-node/src/server.mjs';
 import { noteAutoSyncCompleted } from '../packages/core/src/sync-interval.mjs';
 import { makeStepMetadata } from './fixtures/usage.mjs';
@@ -305,4 +305,82 @@ test('#74: a partially replaced installation waits for matching runtime files be
     } });
   assert.equal(waits, 1);
   assert.equal(workers.length, 2);
+});
+
+test('#77: a new proxy takes over a live retry, keeps the queued turn and never logs proxy credentials', async t => {
+  const { home, cliPath } = fixture(t);
+  const cfg = { url: 'https://board.test', token: 'fixture' };
+  const workers = [];
+  const launch = (port, enqueue) => wakePendingSync({ home, cfg, cliPath, enqueue,
+    env: { HTTPS_PROXY: 'http://fixture:proxy-password@127.0.0.1:' + port, NODE_USE_ENV_PROXY: '1' },
+    spawnFn(_exe, args, opts) {
+      assert.doesNotMatch(args.join(' '), /proxy-password|127\.0\.0\.1/);
+      workers.push({ token: args[2], proxy: opts.env.HTTPS_PROXY });
+      return { pid: process.pid, unref() {} };
+    } });
+  let now = 500_000;
+  const options = { home, getConfig: () => cfg, now: () => now };
+  launch(11201, true);
+  launch(11201, true);
+  assert.equal(workers.length, 1);
+  await drainPendingSync({ ...options, worker: workers[0].token, sync: async () => {
+    const cause = Object.assign(new Error('connect ECONNREFUSED http://u:proxy-password@127.0.0.1:11201'), { code: 'ECONNREFUSED' });
+    throw new TypeError('fetch failed', { cause });
+  }, wait: async () => {
+    const failure = readLastSyncError({ home });
+    assert.equal(failure.code, 'ECONNREFUSED');
+    assert.match(failure.message, /ECONNREFUSED/);
+    assert.doesNotMatch(failure.message, /proxy-password|127\.0\.0\.1/);
+    launch(11201, false);
+    assert.equal(workers.length, 1);
+    launch(11202, false);
+    launch(11202, true);
+    assert.equal(workers.length, 2);
+    assert.match(workers[1].proxy, /:11202$/);
+    now += 200_000;
+  } });
+  let uploads = 0;
+  await drainPendingSync({ ...options, worker: workers[1].token, sync: async () => {
+    uploads++;
+    return { usageSyncComplete: true };
+  } });
+  assert.equal(uploads, 1);
+  assert.equal(inspectPendingSyncQueue({ home }), null);
+  assert.equal(readLastSyncError({ home }), null);
+});
+
+test('#77: a Stop can replace a stale proxy before failure and the old ACK cannot erase it', async t => {
+  const { home, cliPath } = fixture(t);
+  const cfg = { url: 'https://board.test', token: 'fixture' };
+  const workers = [];
+  const stop = env => wakePendingSync({ home, cliPath, cfg, enqueue: true, env, spawnFn(_exe, args) {
+    workers.push(args[2]);
+    return { pid: process.pid, unref() {} };
+  } });
+  const env = { http_proxy: 'http://localhost:1234', NODE_USE_ENV_PROXY: '1' };
+  stop(env);
+  await drainPendingSync({ home, worker: workers[0], getConfig: () => cfg, sync: async () => {
+    stop({ ...env, no_proxy: 'board.test' });
+    assert.equal(workers.length, 2);
+    return { usageSyncComplete: true };
+  }, wait: async () => assert.fail('old worker did not release the queue') });
+  assert.equal(inspectPendingSyncQueue({ home }).workerAlive, true);
+  stop({ ...env, NODE_USE_ENV_PROXY: '0' });
+  stop({ ...env, http_proxy: 'http://localhost:5678', NODE_USE_ENV_PROXY: '0' });
+  assert.equal(workers.length, 3, 'changing an explicitly disabled proxy is a no-op');
+});
+
+test('#77: nested fetch diagnostics keep useful error codes while omitting untrusted cause text', t => {
+  const { home } = fixture(t);
+  for (const code of ['ENOTFOUND', 'UND_ERR_CONNECT_TIMEOUT', 'CERT_HAS_EXPIRED']) {
+    const nested = Object.assign(new Error('private-host Bearer very.secret'), { code });
+    const error = new TypeError('fetch failed', { cause: new AggregateError([nested], 'private-host') });
+    recordLastSyncError({ home, error });
+    const saved = readLastSyncError({ home });
+    assert.equal(saved.code, code);
+    assert.ok(saved.message.includes(code));
+    assert.doesNotMatch(saved.message, /private-host|very.secret/);
+  }
+  recordLastSyncError({ home, error: Object.assign(new Error('request failed'), { status: 503 }) });
+  assert.equal(readLastSyncError({ home }).code, 'HTTP_503');
 });

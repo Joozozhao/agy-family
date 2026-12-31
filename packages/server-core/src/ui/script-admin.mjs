@@ -80,6 +80,7 @@ function showInvite(uri, name, opts = {}) {
 
 function setAdminUnlockedState(unlocked) {
   if (!unlocked) {
+    clearBillingHistory();
     clearTimeout(quotaRefreshTimer);
     quotaRefreshState = null;
     panelQuota = null;
@@ -118,6 +119,7 @@ async function loadAdmin() {
   updateAdminHeaderTitle();
 
   document.getElementById('setBoardTitle').value = data.settings.boardTitle || '';
+  setBillingSettings(data.settings);
   const oqaSel = document.getElementById('setOverQuotaAction');
   if (oqaSel) oqaSel.value = ['auto-lock', 'manual-lock', 'notify'].includes(data.settings.overQuotaAction) ? data.settings.overQuotaAction : 'notify';
   const fullSyncChk = document.getElementById('setAutoLockRequireFullSync');
@@ -646,6 +648,7 @@ document.getElementById('newMemberColor').addEventListener('input', (e) => {
 function activateAdminTab(tab) {
   if (typeof closeMinClientVerMenu === 'function') closeMinClientVerMenu(false);
   currentAdminTab = tab;
+  if (tab === 'billing' && hasAdminAuth()) loadBillingHistory();
   if (tab === 'master' && quotaRefreshState) showQuotaRefresh(quotaRefreshState);
   if (tab !== 'master') clearTimeout(quotaRefreshTimer);
   document.querySelectorAll('#adminTabs button').forEach((b) => b.classList.toggle('active', b.getAttribute('data-tab') === tab));
@@ -1700,7 +1703,7 @@ function renderAdminQuotaSummaryBar(previewId, previewRaw) {
           histBadge = '<span class="quota-batch-hist-tag mono" title="' + esc(newTip) + '">' + esc(lang === 'zh' ? '新加入' : 'New') + '</span>';
         } else {
           const isRelHist = Boolean(scopeHist.isRelativeOnly);
-          const usedVal = roundQuota1(Number(mh.poolUsedPct) || 0);
+          const usedVal = roundQuota1((Number(mh.poolUsedPct) || 0) / Math.max(1, Number(scopeHist.segmentCount) || 1));
           const shareVal = roundQuota1(Number(mh.usageSharePct) || 0);
           const badgeNum = isRelHist ? shareVal : usedVal;
           const pPrefix = histCtx.key === 'previous'
@@ -2001,7 +2004,7 @@ function applyInverseHistoryToBatchDraft({ active, targetScope, histData, labelZ
       id: m.id,
       excludedZero: draftEffectiveScopePin(m, scKey) === 0,
       neutral: Boolean(scopeHistObj?.byMember?.[m.id]?.neutral),
-      usedPct: Number(scopeHistObj?.byMember?.[m.id]?.poolUsedPct ?? 0),
+      usedPct: Number(scopeHistObj?.byMember?.[m.id]?.poolUsedPct ?? 0) / Math.max(1, Number(scopeHistObj?.segmentCount) || 1),
     }));
     return computeInverseQuotaAllocation(entries, 5);
   };
@@ -2806,7 +2809,6 @@ function fmtMonthlyDateSpan(startMs, endMs, tzMin) {
   if (a && b) return a + ' – ' + b;
   return b || a || '';
 }
-
 function resolvePlanPoolScale(tier) {
   const s = String(tier || '');
   if (/\\bultra\\b/i.test(s)) return 20;

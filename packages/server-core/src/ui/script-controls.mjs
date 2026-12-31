@@ -1234,6 +1234,17 @@ document.getElementById('memberTableHead')?.addEventListener('click', (e) => {
   }
 });
 
+function downloadCsv(blob, filename) {
+  const objUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = objUrl;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(objUrl);
+}
+
 document.getElementById('exportCsvBtn').addEventListener('click', async () => {
   const btn = document.getElementById('exportCsvBtn');
   await withBtnLoading(btn, async () => {
@@ -1242,15 +1253,8 @@ document.getElementById('exportCsvBtn').addEventListener('click', async () => {
       const res = await fetch('/api/board/export.csv?' + qs.toString(), { headers: viewHeaders(), credentials: 'same-origin', redirect: 'error' });
       if (!res.ok) return;
       const blob = await res.blob();
-      const objUrl = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = objUrl;
       const tag = period === 'custom' && customFrom ? (customFrom + '_' + (customTo || customFrom)) : period;
-      a.download = 'agy-family-' + tag + (sourceFilter !== 'all' ? '-' + sourceFilter : '') + '.csv';
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(objUrl);
+      downloadCsv(blob, 'agy-family-' + tag + (sourceFilter !== 'all' ? '-' + sourceFilter : '') + '.csv');
       showToast(lang === 'zh' ? 'CSV 报表已导出' : 'CSV exported');
     } catch {}
   });

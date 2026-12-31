@@ -8675,7 +8675,6 @@ test('dashboard UI polish: vertical semi-transparent bottom-right icon dock, foo
   assert.match(scriptMatch[1], /class="ribbon-label"/);
   assert.match(scriptMatch[1], /data-dismiss-reconcile=/);
   assert.match(scriptMatch[1], /agf_dismiss_reconcile_key/);
-  assert.match(scriptMatch[1], /data-dismiss-coverage=/);
   assert.match(scriptMatch[1], /agf_dismiss_coverage_key/);
   assert.match(scriptMatch[1], /function layoutShareLegend\(\)/);
   assert.match(scriptMatch[1], /function syncLegendActiveState\(\)/);

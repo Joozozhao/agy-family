@@ -10,6 +10,7 @@ import { SERVER_VERSION } from './http-utils.mjs';
 import { renderBodyMarkup } from './ui/markup.mjs';
 import { SCRIPT_ADMIN } from './ui/script-admin.mjs';
 import { SCRIPT_BOARD } from './ui/script-board.mjs';
+import { SCRIPT_BILLING } from './ui/script-billing.mjs';
 import { SCRIPT_CONTROLS } from './ui/script-controls.mjs';
 import { renderScriptCore } from './ui/script-core.mjs';
 import { STYLES_BASE } from './ui/styles-base.mjs';
@@ -39,7 +40,7 @@ export function renderDashboardJs({ serverVersion = SERVER_VERSION } = {}) {
   const cleanVer = String(serverVersion || SERVER_VERSION).replace(/^v/i, '').trim();
   const hit = cachedJsByVersion.get(cleanVer);
   if (hit) return hit;
-  const bundle = `${renderScriptCore({ serverVersion: cleanVer })}\n${SCRIPT_BOARD}\n${SCRIPT_ADMIN}\n${SCRIPT_CONTROLS}`;
+  const bundle = `${renderScriptCore({ serverVersion: cleanVer })}\n${SCRIPT_BOARD}\n${SCRIPT_ADMIN}\n${SCRIPT_BILLING}\n${SCRIPT_CONTROLS}`;
   if (cachedJsByVersion.size >= 4) cachedJsByVersion.clear();
   cachedJsByVersion.set(cleanVer, bundle);
   return bundle;

@@ -2065,7 +2065,7 @@ async function uploadHeadless({ cfg, fullSync = false, home = homedir(), fetchFn
     if (isVersionBlockedError(err)) {
       recordVersionBlockResult({ home, stateDir, err });
     }
-    recordLastSyncError({ home, stateDir, error: err?.message || String(err), code: err?.code || '' });
+    recordLastSyncError({ home, stateDir, error: err });
     throw err;
   }
   assertCurrentClient(cfg, home);

@@ -1385,7 +1385,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         crossedUnattributedCoverage ||
         usageDeltas.length > 0)
     ) {
-      await recordWeeklyPoolSnapshots(db, todayBoard, { now });
+      await recordWeeklyPoolSnapshots(db, todayBoard, { now, raw: todayRaw });
     }
     const capSnap =
       todayRaw.capsByMemberId?.get(member.id) ||

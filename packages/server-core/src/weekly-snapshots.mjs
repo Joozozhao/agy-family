@@ -846,7 +846,7 @@ function computeLocalWeekStartMs(now, timezoneOffsetMin = 480) {
 export async function recordWeeklyPoolSnapshots(
   db,
   board,
-  { now = Date.now(), preloadedRows = null } = {},
+  { now = Date.now(), preloadedRows = null, adjustedPools = [], raw = null } = {},
 ) {
   let existingRows = Array.isArray(preloadedRows) ? preloadedRows.map((r) => ({ ...r })) : null;
   if (!existingRows) {
@@ -1032,15 +1032,44 @@ export async function recordWeeklyPoolSnapshots(
         ? Math.max(0, (Number(match.consumed_pct) || 0) - sumPrevBankedConsumed)
         : 0;
       const hasNewExplicitFloor =
-        exactFloorMs > prevCurrentStartMs + 60_000 && exactFloorMs < canonicalResetAt;
+        exactFloorMs > prevCurrentStartMs && exactFloorMs < canonicalResetAt;
       const hasBigStartJumpWithRefill =
         liveCycleStartMs > prevCurrentStartMs + 2 * HOUR_MS &&
         (remainingPct > Number(match?.remaining_pct ?? 100) + 1 || liveConsumedPct < prevLiveConsumedPct - 1);
       const midCycleResetDetected = Boolean(
         match && prevCurrentStartMs > 0 && (hasNewExplicitFloor || hasBigStartJumpWithRefill),
       );
-      if (midCycleResetDetected) {
+      if (match && adjustedPools.includes(poolKey)) {
+        // A manual edit moves the last boundary. The stored whole week
+        // already contains the newly visible suffix, so exclude it once.
+        if (!exactFloorMs) banked.length = 0;
+        else if (exactFloorMs !== prevCurrentStartMs) {
+          banked.pop();
+          while (banked.length && banked.at(-1).sealedAt >= exactFloorMs) banked.pop();
+          const prefix = subtractBankedFromRow(match, [...banked, {
+            memberShares: liveMemberShares, totalUsd: totalDisplayUsd, totalWeightUsd, totalTokens, totalSteps,
+            consumedPct: liveConsumedPct, attributedConsumedPct: liveAttributedConsumedPct,
+            unattributedPct: liveUnattributedPct, pendingCoveragePct: livePendingCoveragePct,
+          }]);
+          prefix.cycleStartMs = banked.at(-1)?.sealedAt || Number(match.cycle_start_ms);
+          prefix.sealedAt = exactFloorMs;
+          if (prefix.totalTokens || prefix.totalSteps || prefix.consumedPct) banked.push(prefix);
+        }
+      } else if (midCycleResetDetected) {
         const prevSeg = subtractBankedFromRow(match, banked);
+        if (hasNewExplicitFloor && raw?.buckets) {
+          // The upload that first reports a refill may itself advance
+          // cumulative counters. Its observation at the floor belongs to
+          // the segment being closed, not to the new live pool.
+          const naturalStart = canonicalResetAt - 7 * DAY_MS;
+          const startMs = banked.length ? prevCurrentStartMs : Math.max(prevCurrentStartMs, naturalStart);
+          const observed = aggregatePoolBucketsInWindow({
+            buckets: raw.buckets, settings: raw.settings, poolKey, startMs,
+            endMs: exactFloorMs + 1, strictResetCapMs: exactFloorMs + 1,
+            floorAt: startMs === naturalStart ? startMs - 1 : startMs,
+          });
+          supplementSegmentUsage(prevSeg, observed, liveMemberShares);
+        }
         if (prevSeg.consumedPct > 0.5 || prevSeg.totalTokens > 0 || prevSeg.totalSteps > 0) {
           prevSeg.sealedAt = liveCycleStartMs;
           banked.push(prevSeg);
@@ -1196,6 +1225,26 @@ export async function recordWeeklyPoolSnapshots(
   return { updated, sealed, rows: existingRows };
 }
 
+function supplementSegmentUsage(segment, observed, members) {
+  const saved = new Map(segment.memberShares.map(m => [m.id, m]));
+  for (const m of members) {
+    const sample = observed.byMember.get(m.id);
+    if (!sample) continue;
+    const before = saved.get(m.id);
+    if (sample.tokens <= (before?.tokens || 0) && sample.steps <= (before?.steps || 0)) continue;
+    const row = before || { ...m, poolUsedPct: 0, usageSharePct: 0, tokens: 0, steps: 0, usd: 0, weightUsd: 0 };
+    if (!before) segment.memberShares.push(row);
+    for (const [field, total, value] of [
+      ['tokens', 'totalTokens', sample.tokens], ['steps', 'totalSteps', sample.steps],
+      ['usd', 'totalUsd', roundUsd(sample.displayUsd)], ['weightUsd', 'totalWeightUsd', roundUsd(sample.weightUsd)],
+    ]) {
+      const growth = Math.max(0, value - row[field]);
+      segment[total] += growth;
+      row[field] += growth;
+    }
+  }
+}
+
 function aggregatePoolBucketsInWindow({
   buckets = [],
   memberIdSet = null,
@@ -1203,6 +1252,7 @@ function aggregatePoolBucketsInWindow({
   startMs,
   endMs,
   strictResetCapMs = null,
+  floorAt = null,
   settings = {},
 }) {
   const byMember = new Map();
@@ -1214,7 +1264,7 @@ function aggregatePoolBucketsInWindow({
   let totalSteps = 0;
   const startHourFloor = Math.floor(startMs / HOUR_MS) * HOUR_MS;
   const naturalStart = strictResetCapMs != null && startMs === strictResetCapMs - 7 * DAY_MS;
-  const startFloor = startMs > startHourFloor ? startMs - (naturalStart ? 1 : 0) : 0;
+  const startFloor = floorAt ?? (startMs > startHourFloor ? startMs - (naturalStart ? 1 : 0) : 0);
   const resetHourFloor =
     strictResetCapMs != null && Number.isFinite(strictResetCapMs)
       ? Math.floor(strictResetCapMs / HOUR_MS) * HOUR_MS
@@ -1606,26 +1656,33 @@ export function buildAdminQuotaHistory({
     // (including paused/deactivated members) so a deactivated member's Week 1 burn is never
     // redistributed onto active members or double-counted.
     const allKnownIds = new Set([...memberMetaById.keys(), ...storedById.keys()]);
-    const bucketsCoverFullCycle =
-      bucketsStartMs == null || !Number.isFinite(Number(bucketsStartMs)) || cycleStartMs >= Number(bucketsStartMs);
-    const bankedSegments = parseSegmentsJson(snap.segments_json).banked;
+    const parsedSegs = parseSegmentsJson(snap.segments_json);
+    const bankedSegments = parsedSegs.banked;
     const segmentCount = 1 + bankedSegments.length;
     const hasMultiSegment = bankedSegments.length > 0;
+    const finalSeg = hasMultiSegment ? subtractBankedFromRow(snap, bankedSegments) : null;
+    const backfillStartMs = hasMultiSegment
+      ? (parsedSegs.currentStartMs > 0 ? parsedSegs.currentStartMs : 0)
+      : cycleStartMs;
+    const bucketsCoverBackfill =
+      bucketsStartMs == null ||
+      !Number.isFinite(Number(bucketsStartMs)) ||
+      backfillStartMs >= Number(bucketsStartMs);
     const canBackfill =
       allowLateBackfill &&
-      !hasMultiSegment &&
-      bucketsCoverFullCycle &&
-      cycleStartMs > 0 &&
-      cycleResetAt > cycleStartMs;
+      bucketsCoverBackfill &&
+      backfillStartMs > 0 &&
+      cycleResetAt > backfillStartMs;
 
     const liveAgg = canBackfill
       ? aggregatePoolBucketsInWindow({
           buckets,
           memberIdSet: allKnownIds.size > 0 ? allKnownIds : null,
           poolKey,
-          startMs: cycleStartMs,
+          startMs: backfillStartMs,
           endMs: cycleResetAt,
           strictResetCapMs: cycleResetAt,
+          floorAt: hasMultiSegment ? backfillStartMs : null,
           settings,
         })
       : {
@@ -1644,11 +1701,13 @@ export function buildAdminQuotaHistory({
     const snapTotalSteps = Number(snap.total_steps) || 0;
     // Detect late backfills strictly by monotonic token/step growth (never USD alone),
     // so editing `quotaMultipliers` or `customPricing` never rewrites sealed snapshots (#50).
+    const baseTokensForBackfill = hasMultiSegment ? finalSeg.totalTokens : snapTotalTokens;
+    const baseStepsForBackfill = hasMultiSegment ? finalSeg.totalSteps : snapTotalSteps;
     const hasTokenOrStepBackfill =
       canBackfill &&
-      (liveAgg.totalTokens > snapTotalTokens ||
-        liveAgg.totalSteps > snapTotalSteps ||
-        (snapTotalTokens === 0 && snapTotalSteps === 0 && liveAgg.totalRawTokens > 0));
+      (liveAgg.totalTokens > baseTokensForBackfill ||
+        liveAgg.totalSteps > baseStepsForBackfill ||
+        (baseTokensForBackfill === 0 && baseStepsForBackfill === 0 && liveAgg.totalRawTokens > 0));
 
     const consumedPct = roundPct(Math.max(0, Number(snap.consumed_pct) || 0));
     const unattributedPct = roundPct(Math.max(0, Number(snap.unattributed_pct) || 0));
@@ -1660,12 +1719,108 @@ export function buildAdminQuotaHistory({
     let reconciledById = null;
     let reconciledTotalDisplayUsd = snapTotalDisplayUsd;
     let reconciledTotalWeightUsd = snapTotalWeightUsd;
+    let reconciledTotalTokens = snapTotalTokens;
+    let reconciledTotalSteps = snapTotalSteps;
     let hasReconciliationChange = hasTokenOrStepBackfill;
 
-    if (canBackfill && (hasTokenOrStepBackfill || (pendingCoveragePct > 0 && heldBackPct > 0))) {
+    if (hasMultiSegment && canBackfill && hasTokenOrStepBackfill) {
+      const bankedSharesById = new Map(sumSegmentMemberShares(bankedSegments).map((s) => [s.id, s]));
+      const finalStoredById = new Map((finalSeg.memberShares || []).map((s) => [s.id, s]));
+      const finalReconciledById = new Map();
+      let sumFinalDisp = 0;
+      let sumFinalWeight = 0;
+      let sumFinalTokens = 0;
+      let sumFinalSteps = 0;
+      const allFinalIds = new Set([
+        ...members.map((m) => m.id),
+        ...liveAgg.byMember.keys(),
+        ...finalStoredById.keys(),
+        ...bankedSharesById.keys(),
+      ]);
+      for (const mid of allFinalIds) {
+        const cur = liveAgg.byMember.get(mid) || { displayUsd: 0, weightUsd: 0, tokens: 0, steps: 0 };
+        const prevMeta = finalStoredById.get(mid) || null;
+        const prevTokens = Math.max(0, Math.floor(Number(prevMeta?.tokens) || 0));
+        const prevSteps = Math.max(0, Math.floor(Number(prevMeta?.steps) || 0));
+        const prevDisp = roundUsd(Number(prevMeta?.usd) || 0);
+        const prevWeight = roundUsd(Number(prevMeta?.weightUsd ?? prevMeta?.usd) || 0);
+        const memberGrew = cur.tokens > prevTokens || cur.steps > prevSteps;
+        let effDisp = prevDisp;
+        let effWeight = prevWeight;
+        if (memberGrew) {
+          effDisp = Math.max(prevDisp, roundUsd(cur.displayUsd));
+          if (prevTokens > 0 && prevDisp > 0 && cur.displayUsd >= prevDisp) {
+            const avgCurMult = cur.displayUsd > 0 ? cur.weightUsd / cur.displayUsd : 1;
+            effWeight = roundUsd(prevWeight + Math.max(0, cur.displayUsd - prevDisp) * avgCurMult);
+          } else {
+            effWeight = Math.max(prevWeight, roundUsd(cur.weightUsd));
+          }
+        }
+        const effTokens = Math.max(prevTokens, cur.tokens);
+        const effSteps = Math.max(prevSteps, cur.steps);
+        finalReconciledById.set(mid, {
+          displayUsd: effDisp,
+          weightUsd: effWeight,
+          tokens: effTokens,
+          steps: effSteps,
+        });
+        sumFinalDisp += effDisp;
+        sumFinalWeight += effWeight;
+        sumFinalTokens += effTokens;
+        sumFinalSteps += effSteps;
+      }
+      sumFinalDisp = roundUsd(sumFinalDisp);
+      sumFinalWeight = roundUsd(sumFinalWeight);
+      const finalBasis =
+        sumFinalWeight > 0 ? 'weightUsd' : sumFinalTokens > 0 ? 'tokens' : 'steps';
+      const finalDenom =
+        finalBasis === 'weightUsd'
+          ? sumFinalWeight
+          : finalBasis === 'tokens'
+            ? sumFinalTokens
+            : sumFinalSteps;
+
       reconciledById = new Map();
       reconciledTotalDisplayUsd = 0;
       reconciledTotalWeightUsd = 0;
+      reconciledTotalTokens = 0;
+      reconciledTotalSteps = 0;
+      for (const mid of allFinalIds) {
+        const f = finalReconciledById.get(mid) || { displayUsd: 0, weightUsd: 0, tokens: 0, steps: 0 };
+        const b = bankedSharesById.get(mid) || null;
+        const fVal =
+          finalBasis === 'weightUsd'
+            ? f.weightUsd
+            : finalBasis === 'tokens'
+              ? f.tokens
+              : f.steps;
+        const fWeight = finalDenom > 0 ? fVal / finalDenom : 0;
+        const fPoolUsed = roundPct(finalSeg.attributedConsumedPct * fWeight);
+        const totDisp = roundUsd((Number(b?.usd) || 0) + f.displayUsd);
+        const totWeight = roundUsd((Number(b?.weightUsd) || 0) + f.weightUsd);
+        const totTokens = Math.max(0, Math.floor(Number(b?.tokens) || 0)) + f.tokens;
+        const totSteps = Math.max(0, Math.floor(Number(b?.steps) || 0)) + f.steps;
+        const totPoolUsed = roundPct((Number(b?.poolUsedPct) || 0) + fPoolUsed);
+        reconciledById.set(mid, {
+          displayUsd: totDisp,
+          weightUsd: totWeight,
+          tokens: totTokens,
+          steps: totSteps,
+          poolUsedPct: totPoolUsed,
+        });
+        reconciledTotalDisplayUsd += totDisp;
+        reconciledTotalWeightUsd += totWeight;
+        reconciledTotalTokens += totTokens;
+        reconciledTotalSteps += totSteps;
+      }
+      reconciledTotalDisplayUsd = roundUsd(reconciledTotalDisplayUsd);
+      reconciledTotalWeightUsd = roundUsd(reconciledTotalWeightUsd);
+    } else if (!hasMultiSegment && canBackfill && (hasTokenOrStepBackfill || (pendingCoveragePct > 0 && heldBackPct > 0))) {
+      reconciledById = new Map();
+      reconciledTotalDisplayUsd = 0;
+      reconciledTotalWeightUsd = 0;
+      reconciledTotalTokens = 0;
+      reconciledTotalSteps = 0;
       let addedWeightUsd = 0;
       const allReconcileIds = new Set([
         ...members.map((m) => m.id),
@@ -1702,6 +1857,8 @@ export function buildAdminQuotaHistory({
         });
         reconciledTotalDisplayUsd += effDisp;
         reconciledTotalWeightUsd += effWeight;
+        reconciledTotalTokens += effTokens;
+        reconciledTotalSteps += effSteps;
       }
       reconciledTotalDisplayUsd = roundUsd(reconciledTotalDisplayUsd);
       reconciledTotalWeightUsd = roundUsd(reconciledTotalWeightUsd);
@@ -1796,15 +1953,15 @@ export function buildAdminQuotaHistory({
       const basis =
         reconciledTotalWeightUsd > 0
           ? 'weightUsd'
-          : liveAgg.totalTokens > 0
+          : reconciledTotalTokens > 0
             ? 'tokens'
             : 'steps';
       const denom =
         basis === 'weightUsd'
           ? reconciledTotalWeightUsd
           : basis === 'tokens'
-            ? liveAgg.totalTokens
-            : liveAgg.totalSteps;
+            ? reconciledTotalTokens
+            : reconciledTotalSteps;
       for (const m of members) {
         const cur = reconciledById.get(m.id) || { displayUsd: 0, weightUsd: 0, tokens: 0, steps: 0 };
         const prevMeta = storedById.get(m.id) || null;
@@ -1812,7 +1969,7 @@ export function buildAdminQuotaHistory({
           basis === 'weightUsd' ? cur.weightUsd : basis === 'tokens' ? cur.tokens : cur.steps;
         const weight = denom > 0 ? val / denom : 0;
         const entry = {
-          poolUsedPct: roundPct(effectiveAttributedPct * weight),
+          poolUsedPct: cur.poolUsedPct != null ? cur.poolUsedPct : roundPct(effectiveAttributedPct * weight),
           usageSharePct: roundPct(weight * 100),
           usd: roundUsd(cur.displayUsd),
           weightUsd: roundUsd(cur.weightUsd),
@@ -1837,7 +1994,7 @@ export function buildAdminQuotaHistory({
           id: mid,
           name: prevMeta?.name || memberMetaById.get(mid)?.name || mid,
           quotaPct: prevMeta?.quotaPct ?? null,
-          poolUsedPct: roundPct(effectiveAttributedPct * weight),
+          poolUsedPct: cur.poolUsedPct != null ? cur.poolUsedPct : roundPct(effectiveAttributedPct * weight),
           usageSharePct: roundPct(weight * 100),
           usd: roundUsd(cur.displayUsd),
           weightUsd: roundUsd(cur.weightUsd),
@@ -1866,10 +2023,10 @@ export function buildAdminQuotaHistory({
     const finalTotalUsd = hasReconciliationChange ? reconciledTotalDisplayUsd : snapTotalDisplayUsd;
     const finalTotalWeightUsd = hasReconciliationChange ? reconciledTotalWeightUsd : snapTotalWeightUsd;
     const finalTotalTokens = hasReconciliationChange
-      ? Math.max(snapTotalTokens, liveAgg.totalTokens)
+      ? Math.max(snapTotalTokens, reconciledTotalTokens)
       : snapTotalTokens;
     const finalTotalSteps = hasReconciliationChange
-      ? Math.max(snapTotalSteps, liveAgg.totalSteps)
+      ? Math.max(snapTotalSteps, reconciledTotalSteps)
       : snapTotalSteps;
 
     return {
@@ -2249,9 +2406,13 @@ export function buildAdminQuotaHistory({
   };
 
   // Current in-progress cycle
+  const liveSnapshot = (poolKey, resetAt) => (snapshotRows || []).find(r =>
+    r?.pool === poolKey && r.sealed_at == null &&
+    Math.abs(Number(r.cycle_reset_at) - resetAt) <= SAME_CYCLE_WINDOW_MS);
   const hasPoolLiveActivity = (poolKey) => {
     const poolInfo = board?.summary?.subscriptionPools?.[poolKey] || null;
     if (!poolInfo?.available) return false;
+    if (liveSnapshot(poolKey, poolInfo.resetAt)?.segments_json) return true;
     if (roundPct(Math.max(0, Number(poolInfo.consumedPct) || 0)) > 0) return true;
     const boardMembers = Array.isArray(board?.members) ? board.members : [];
     const boardById = new Map(boardMembers.map((m) => [m.id, m]));
@@ -2269,15 +2430,7 @@ export function buildAdminQuotaHistory({
     const poolInfo = board?.summary?.subscriptionPools?.[poolKey] || null;
     if (!poolInfo?.available || !anyCurrentPoolActive) return buildEmptyPoolHistory();
     const liveResetAt = Number(poolInfo.resetAt) || null;
-    const liveSnapRow = liveResetAt
-      ? (snapshotRows || []).find(
-          (r) =>
-            r &&
-            r.pool === poolKey &&
-            r.sealed_at == null &&
-            Math.abs(Number(r.cycle_reset_at) - liveResetAt) <= SAME_CYCLE_WINDOW_MS,
-        ) || null
-      : null;
+    const liveSnapRow = liveResetAt ? liveSnapshot(poolKey, liveResetAt) : null;
     const bankedSegments = liveSnapRow ? parseSegmentsJson(liveSnapRow.segments_json).banked : [];
     const segmentCount = 1 + bankedSegments.length;
     const bankedSharesById = new Map(sumSegmentMemberShares(bankedSegments).map((s) => [s.id, s]));

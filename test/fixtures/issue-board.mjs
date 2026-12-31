@@ -17,17 +17,18 @@ export function issueBoard(t) {
       return Response.json({ code: 0 });
     },
   });
-  async function api(path, { method = 'GET', body, token, status } = {}) {
+  async function api(path, { method = 'GET', body, token, status, raw = false } = {}) {
     const headers = token ? { Authorization: 'Bearer ' + token } : { 'X-Admin-Key': 'fixture' };
     const result = await app(new Request('https://board.test/api/' + path, {
       method, headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
     }));
+    if (raw) return result;
     const value = await result.json();
     assert.ok(status ? result.status === status : result.ok, path + ' ' + result.status + ' ' + value.error);
     return value;
   }
   return {
-    api, notifications, now: () => clock, advance: ms => clock += ms,
+    api, db, notifications, now: () => clock, advance: ms => clock += ms,
     add: (name, fields) => api('admin/members', { method: 'POST', body: { name, usageSince: null, ...fields } }),
     configure: body => api('admin/settings', { method: 'PATCH', body }),
     sync: (member, body = {}) => api('sync', { method: 'POST', token: member.token, body: {

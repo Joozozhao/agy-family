@@ -46,6 +46,12 @@ const I18N = {
     adminKeyLbl: '输入部署时生成的管理员密钥 (AGY_FAMILY_ADMIN_KEY)', unlock: '解锁控制台',
     tabMembers: '家庭成员', tabMaster: '主号订阅', tabSnapshots: '历史用量快照', tabRules: '配额与规则', tabNotify: '通知设置', tabPrivacy: '访问与隐私', tabAudit: '防篡改审计',
     snapshotsHead: '每周池用量快照',
+    tabBilling: '月费结算', billingEnable: '启用本期预计应摊',
+    billingHint: '所有可查看看板的人都能看到预计金额。按全部来源的模型参考价分摊，不影响配额或自动锁。',
+    billingFeeLbl: '固定月费', billingCurrencyLbl: '币种', billingDayLbl: '每月起始日',
+    billingDayHint: '按看板时区的零点切换，短月取月末。起始日也用于月度额度上限。待确认账单采用当前月费和参考价。',
+    billingSave: '保存月费设置', billingHistory: '历史账单', billingSelect: '已结束的账期', billingRefresh: '刷新',
+    billingConfirm: '确认并冻结账单', billingExport: '导出已确认账单 CSV',
     snapshotsIntro: '系统在每次周额度重置前自动封存 Gemini 与 Claude 各池成员消耗比例；可回看每周明细，或任选一周一键反向生成配额。',
     addMember: '添加家庭成员', name: '成员姓名 / 昵称', roleLbl: '家庭组角色', roleMember: '家庭成员', roleManager: '主号（家庭组管理员）',
     roleManagerShort: '主号', color: '标识色',
@@ -138,6 +144,12 @@ const I18N = {
     adminKeyLbl: 'Enter your manager secret (AGY_FAMILY_ADMIN_KEY)', unlock: 'Unlock console',
     tabMembers: 'Members', tabMaster: 'Master quota', tabSnapshots: 'Usage snapshots', tabRules: 'Quotas & rules', tabNotify: 'Notifications', tabPrivacy: 'Access & privacy', tabAudit: 'Integrity audit',
     snapshotsHead: 'Weekly pool usage snapshots',
+    tabBilling: 'Monthly billing', billingEnable: 'Show current monthly estimates',
+    billingHint: 'Everyone with board access can see the amounts. Estimates use model reference prices across all sources. Quotas and locks are unaffected.',
+    billingFeeLbl: 'Monthly fee', billingCurrencyLbl: 'Currency', billingDayLbl: 'Start day',
+    billingDayHint: 'Starts at midnight in the board time zone, using the last day of shorter months. Monthly spending caps use this day too. Pending periods use the current fee and reference prices.',
+    billingSave: 'Save billing settings', billingHistory: 'Statements', billingSelect: 'Closed period', billingRefresh: 'Refresh',
+    billingConfirm: 'Confirm and freeze', billingExport: 'Export confirmed CSV',
     snapshotsIntro: 'Automatically snapshots per-member Gemini & Claude pool shares before each weekly reset. Review past cycles or rebalance quotas from any week in one click.',
     addMember: 'Add family member', name: 'Name', roleLbl: 'Role', roleMember: 'Family member', roleManager: 'Master (Family Manager)',
     roleManagerShort: 'Master', color: 'Color',
@@ -572,7 +584,7 @@ async function copyText(str) {
 }
 
 function updateAdminHeaderTitle() {
-  const map = { members: 'tabMembers', master: 'tabMaster', snapshots: 'tabSnapshots', rules: 'tabRules', notify: 'tabNotify', privacy: 'tabPrivacy', audit: 'tabAudit' };
+  const map = { members: 'tabMembers', master: 'tabMaster', snapshots: 'tabSnapshots', billing: 'tabBilling', rules: 'tabRules', notify: 'tabNotify', privacy: 'tabPrivacy', audit: 'tabAudit' };
   const el = document.getElementById('adminActiveTitle');
   if (el) el.textContent = hasAdminAuth() ? t(map[currentAdminTab] || 'adminPanel') : t('adminPanel');
 }

@@ -1219,7 +1219,10 @@ function renderMemberRows(d, opts) {
     } else if (isPoolMode && m.usedUsd > 0) {
       subParts.push((lang === 'zh' ? '总池 ' : 'pool ') + (m.poolUsedPct || 0) + '%');
     }
-    if (hasPlanSplit && m.usedUsd > 0) subParts.push((lang === 'zh' ? '分摊 ' : 'split ') + fmtMoney(m.estPlanSplit, planCur));
+    if (hasPlanSplit && m.usedUsd > 0) {
+      const label = d.billing ? (lang === 'zh' ? '筛选分摊 ' : 'filtered split ') : (lang === 'zh' ? '分摊 ' : 'split ');
+      subParts.push(label + fmtMoney(m.estPlanSplit, planCur));
+    }
     subParts.push((lang === 'zh' ? '参考 ' : 'ref ') + fmtUsd(m.usedUsd));
 
     const verifiedCheckSvg = '<span class="acct-check-ico" aria-hidden="true"><svg width="11" height="11" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="6.5" stroke="currentColor" stroke-width="1.5"/><path d="M5.2 8.2L7.1 10.1L11 6.1" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>';
@@ -1533,14 +1536,38 @@ function buildQuotaTipHtml(memberId) {
     (notes.length ? '<div class="qtip-notes">' + notes.join('') + '</div>' : '');
 }
 
-function renderCoverageBanner(notes, windows) {
+function renderCoverageBanner(notes, windows, notices, fallbackReset) {
   const banner = document.getElementById('coverageBanner');
   const zh = lang === 'zh';
   const open = banner.querySelector('details')?.open;
-  banner.className = notes.length || windows.length ? 'callout show amber-box' : 'callout';
-  const heading = zh ? '家庭额度待核对' : 'Family quota pending reconciliation';
+  const hide = () => {
+    banner.className = 'callout';
+    banner.textContent = '';
+  };
+  if (!notes.length && !windows.length) return hide();
+  const key = JSON.stringify(notices.map(w => [
+    w.pool, w.resetAt || fallbackReset, w.cycleFloorAt, w.reason, w.unattributedPct > 0, w.pendingCoveragePct > 0,
+    (w.uncoveredMemberIds || []).slice().sort(),
+  ]));
+  const storageKey = 'agf_dismiss_coverage_key';
+  let dismissed = banner.dismissedKey;
+  try { dismissed = localStorage.getItem(storageKey); } catch {}
+  if (key === dismissed) return hide();
+  banner.className = 'callout show amber-box';
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'callout-close';
+  close.textContent = '✕';
+  close.title = close.ariaLabel = zh ? '本轮关闭此提示' : 'Dismiss this notice for this cycle';
+  close.onclick = () => {
+    banner.dismissedKey = key;
+    try { localStorage.setItem(storageKey, key); } catch {}
+    hide();
+  };
+  const heading = zh ? '家庭额度待核对' : 'Check family quota';
   if (!windows.length) {
-    banner.textContent = notes.length ? [heading, ...notes].join(' · ') : '';
+    banner.textContent = [heading, ...notes].join(' · ');
+    banner.append(close);
     return;
   }
   const unknown = zh ? '未知' : 'unknown';
@@ -1560,8 +1587,9 @@ function renderCoverageBanner(notes, windows) {
     return '<div><strong>' + esc(target) + '</strong>' + lines.map(line => '<div>' + line + '</div>').join('') + '</div>';
   });
   banner.innerHTML = '<details' + (open ? ' open' : '') + '><summary>' +
-    esc(heading + (zh ? ' · 查看待同步设备' : ' · View pending devices')) + '</summary>' + items.join('') + '</details>' +
+    esc(heading + (zh ? ' · 查看待同步设备' : ' · Pending devices')) + '</summary>' + items.join('') + '</details>' +
     (notes.length ? '<div>' + esc(notes.join(' / ')) + '</div>' : '');
+  banner.append(close);
 }
 
 function formatMemberBudget(budget, resetInMs) {
@@ -1644,6 +1672,7 @@ function renderBoard(d, opts) {
 
   const s = d.summary || {};
   const tb = d.tokensBreakdown || {};
+  renderBillingEstimate(d.billing);
   const rec = d.creditsReconciliation || {};
   const cyc = d.cycleInfo || {};
   const isPoolMode = s.quotaMode === 'pool';
@@ -1687,25 +1716,10 @@ function renderBoard(d, opts) {
     ...separatedUnattrNotes,
     ...pendingCoverageNotes,
   ];
-  const coverageBanner = document.getElementById('coverageBanner');
-  const covMq = d.masterSubscriptionQuota || null;
-  const covG = covMq?.gemini || {};
-  const covTp = covMq?.thirdParty || {};
-  const covCycleKey = (covG.weeklyResetAt || covTp.weeklyResetAt)
-    ? (covG.weeklyResetAt || '') + '|' + (covTp.weeklyResetAt || '')
-    : String(cyc.nextResetMs || 'current');
-  let dismissedCovKey = '';
-  try { dismissedCovKey = localStorage.getItem('agf_dismiss_coverage_key') || ''; } catch {}
-  if (bannerParts.length && dismissedCovKey && dismissedCovKey === covCycleKey) {
-    coverageBanner.className = 'callout';
-    coverageBanner.innerHTML = '';
-  } else {
-    renderCoverageBanner(bannerParts, pendingWeeklyWindows);
-    if (coverageBanner.classList.contains('show')) {
-      coverageBanner.innerHTML +=
-        '<button type="button" class="callout-close" data-dismiss-coverage="' + esc(covCycleKey) + '" title="' + esc(lang === 'zh' ? '本计费周期内不再提示' : 'Dismiss for this cycle') + '" aria-label="' + esc(lang === 'zh' ? '本计费周期内关闭提示' : 'Dismiss notice for this cycle') + '">✕</button>';
-    }
-  }
+  const coverageNotices = (s.quotaWindows || []).filter(w => !w.unlimited &&
+    (unattrWindowKeys.has(w.pool) || pendingWeeklyWindows.includes(w) ||
+      (w.pool?.endsWith('weekly') && (w.unattributedPct > 0 || w.pendingCoveragePct > 0))));
+  renderCoverageBanner(bannerParts, pendingWeeklyWindows, coverageNotices, cyc.nextResetMs);
 
   const myBanner = document.getElementById('myStatusBanner');
   if (myBanner) {
@@ -2342,19 +2356,6 @@ if (typeof window !== 'undefined') {
       try { localStorage.setItem('agf_dismiss_reconcile_key', key); } catch {}
     }
     const bannerEl = document.getElementById('reconcileBanner');
-    if (bannerEl) {
-      bannerEl.className = 'callout';
-      bannerEl.innerHTML = '';
-    }
-  });
-  document.getElementById('coverageBanner')?.addEventListener('click', (e) => {
-    const btn = e.target.closest('button[data-dismiss-coverage]');
-    if (!btn) return;
-    const key = btn.getAttribute('data-dismiss-coverage') || '';
-    if (key) {
-      try { localStorage.setItem('agf_dismiss_coverage_key', key); } catch {}
-    }
-    const bannerEl = document.getElementById('coverageBanner');
     if (bannerEl) {
       bannerEl.className = 'callout';
       bannerEl.innerHTML = '';

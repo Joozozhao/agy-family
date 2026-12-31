@@ -130,6 +130,11 @@ export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER
     <div id="weeklyForecastBody"></div>
   </details>
 
+  <details class="weekly-forecast" id="billingEstimate" hidden>
+    <summary id="billingEstimateSummary"></summary>
+    <div id="billingEstimateBody"></div>
+  </details>
+
   <!-- Row 2: Left Member Ledger + Right Telemetry Stack -->
   <section class="workspace-grid">
     <div class="panel-card">
@@ -307,6 +312,7 @@ export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER
           <button data-tab="members" class="active"><span data-i18n="tabMembers">家庭成员</span></button>
           <button data-tab="master"><span data-i18n="tabMaster">主号订阅</span></button>
           <button data-tab="snapshots"><span data-i18n="tabSnapshots">历史用量快照</span></button>
+          <button data-tab="billing"><span data-i18n="tabBilling">月费结算</span></button>
           <button data-tab="rules"><span data-i18n="tabRules">配额与规则</span></button>
           <button data-tab="notify"><span data-i18n="tabNotify">通知设置</span></button>
           <button data-tab="privacy"><span data-i18n="tabPrivacy">访问与隐私</span></button>
@@ -479,6 +485,56 @@ export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER
           </div>
           <div id="adminMonthlyWeightBar" class="mo-weight-bar" style="display:none"></div>
           <div id="adminSnapshotsList" class="wk-snap-list"></div>
+        </div>
+
+        <div class="tab-pane" id="pane-billing">
+          <form id="billingSettings" class="settings-group">
+            <label class="setting-row setting-switch-row" for="billingEnabled">
+              <span class="setting-row-copy">
+                <span class="setting-row-title" data-i18n="billingEnable">启用本期预计应摊</span>
+                <span class="setting-row-desc" data-i18n="billingHint">所有可查看看板的人都能看到预计金额。按全部来源的模型参考价分摊，不影响配额或自动锁。</span>
+              </span>
+              <span class="agf-switch">
+                <input type="checkbox" role="switch" id="billingEnabled" class="agf-switch-input" />
+                <span class="agf-switch-track" aria-hidden="true"><span class="agf-switch-thumb"></span></span>
+              </span>
+            </label>
+            <div class="billing-fields">
+              <div class="field">
+                <label for="billingFee" data-i18n="billingFeeLbl">固定月费</label>
+                <input id="billingFee" class="mono" type="number" min="0" step="0.01" required />
+              </div>
+              <div class="field">
+                <label for="billingCurrency" data-i18n="billingCurrencyLbl">币种</label>
+                <select id="billingCurrency"><option>USD</option><option>CNY</option><option>EUR</option><option>JPY</option></select>
+              </div>
+              <div class="field">
+                <label for="billingDay" data-i18n="billingDayLbl">每月起始日</label>
+                <input id="billingDay" class="mono" type="number" min="1" max="31" step="1" required />
+              </div>
+            </div>
+            <div class="settings-inline-hint" data-i18n="billingDayHint">按看板时区的零点切换，短月取月末。起始日也用于月度额度上限。待确认账单采用当前月费和参考价。</div>
+            <div class="billing-actions">
+              <button type="submit" class="btn btn-primary" id="billingSave" data-i18n="billingSave">保存月费设置</button>
+              <span class="msg-line" id="billingSaveMsg" role="status"></span>
+            </div>
+          </form>
+          <section class="billing-history">
+            <div class="sec-h" data-i18n="billingHistory">历史账单</div>
+            <div class="billing-actions">
+              <div class="field billing-selector">
+                <label for="billingPeriod" data-i18n="billingSelect">已结束的账期</label>
+                <select id="billingPeriod"></select>
+              </div>
+              <button type="button" class="btn" id="billingReload" data-i18n="billingRefresh">刷新</button>
+            </div>
+            <div id="billingStatus" class="msg-line" role="status"></div>
+            <div id="billingStatement"></div>
+            <div class="billing-actions">
+              <button type="button" class="btn btn-primary" id="billingConfirm" data-i18n="billingConfirm" hidden>确认并冻结账单</button>
+              <button type="button" class="btn" id="billingExport" data-i18n="billingExport" hidden>导出已确认账单 CSV</button>
+            </div>
+          </section>
         </div>
 
         <!-- Tab 3: Rules & Notifications -->

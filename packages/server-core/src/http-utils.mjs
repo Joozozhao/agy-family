@@ -55,6 +55,7 @@ export const ALLOWED_SETTINGS_KEYS = new Set([
   'poolTotalCredits',
   'monthlyPlanCost',
   'monthlyPlanCurrency',
+  'billingEnabled',
   'customPricing',
   'quotaMultipliers',
   'webhookUrl',

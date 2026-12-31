@@ -2,6 +2,15 @@
 
 All notable changes to **agy-family** are documented in this file.
 
+## [0.7.33] - 2026-12-31
+
+- [#77](https://github.com/xy-tuoren/agy-family/issues/77) Replace stale background upload workers when the launcher's proxy changes, retaining queued usage and exposing nested network error codes without recording proxy URLs.
+- [#75](https://github.com/xy-tuoren/agy-family/issues/75) Add opt-in fixed monthly estimates across all sources and admin-only historical statements. Allocate by unrounded model reference prices and whole currency units. Review coverage, confirm once, export the frozen CSV and flag late data for manual review.
+- [#78](https://github.com/xy-tuoren/agy-family/pull/78) Preserve observed segments across mid-week refills, normalize quota suggestions per round, display plan multiples and support monthly start days through 31. Monthly billing uses hourly usage timestamps, independent of weekly boundaries.
+- [#76](https://github.com/xy-tuoren/agy-family/pull/76) Dismiss the current quota reconciliation notice with a top-right button. New cycles and changed reasons can surface again.
+
+Thanks to @Joozozhao for the weekly snapshot, calendar and notice contributions. These changes were integrated selectively. Back up the existing board and upgrade it once. Node.js and Docker migrate SQLite on startup. Apply D1 migrations `0028_weekly_snapshot_segments.sql` and `0029_billing_statements.sql` before manually deploying the Worker. Members keep their enrollment and can run `agy-family update` followed by `agy-family sync --no-probe`.
+
 ## [0.7.32] - 2026-12-29
 
 - [#74](https://github.com/xy-tuoren/agy-family/issues/74) Transfer pending Stop uploads to the updated CLI without losing queued usage. A running `sync --watch` started with this version picks up future upgrades on the next scheduled sync.

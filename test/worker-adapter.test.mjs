@@ -806,3 +806,39 @@ test('#60: checkpoint compaction preserves the full 15-second schedule and later
     }
   }
 });
+
+test('#78: v0.7.32 D1 upgrade preserves weekly checkpoints and handles a damaged segment record', async t => {
+  const { quotaCheckpointColumn } = await import('../packages/server-core/src/quota-boundary.mjs');
+  const migrations = new URL('../packages/worker/migrations/', import.meta.url);
+  const files = readdirSync(migrations).filter(f => f.endsWith('.sql')).sort();
+  for (const mode of ['runtime', 'migrations']) {
+    const DB = createMockD1Binding();
+    t.after(() => DB.close());
+    const db = createD1Adapter(DB);
+    const apply = file => DB.exec(readFileSync(new URL(file, migrations), 'utf8'));
+    files.filter(f => f < '0028').forEach(apply);
+    DB.exec(`
+      INSERT INTO settings(key, value, updated_at) VALUES ('schema_version', '2026-12-28.2', 1);
+      INSERT INTO weekly_pool_snapshots (pool, cycle_reset_at, cycle_start_ms, remaining_pct, consumed_pct,
+        attributed_consumed_pct, total_steps, member_shares_json, observed_at, updated_at)
+      VALUES ('gemini', 1800604800010, 1800000000010, 70, 30, 30, 20, '[]', 1800000000015, 1800000000015);
+    `);
+    if (mode === 'migrations') files.filter(f => f >= '0028').forEach(apply);
+    assert.equal(await ensureSchemaVersioned(db), true);
+    assert.equal(await ensureSchemaVersioned(db), false);
+    const row = await db.get('SELECT segments_json, total_steps FROM weekly_pool_snapshots');
+    assert.equal(row.segments_json, null);
+    assert.equal(row.total_steps, 20);
+    assert.equal((await db.get('SELECT count(*) AS n FROM billing_statements')).n, 0);
+    await db.run("UPDATE weekly_pool_snapshots SET segments_json = ?", [JSON.stringify({ currentStartMs: 1800010800020 })]);
+    const getCheckpoint = ms => db.get(`SELECT ${quotaCheckpointColumn}
+      FROM (SELECT ? AS bucket_hour_ms, 'previous reading' AS quota_checkpoints)`, [ms]);
+    for (const ms of [1800000000000, 1800010800000, 1800604800000]) {
+      assert.equal((await getCheckpoint(ms)).quota_checkpoints, 'previous reading');
+    }
+    assert.equal((await getCheckpoint(1800014400000)).quota_checkpoints, null);
+    await db.run("UPDATE weekly_pool_snapshots SET segments_json = 'invalid'");
+    assert.equal((await getCheckpoint(1800010800000)).quota_checkpoints, null);
+    assert.equal((await getCheckpoint(1800000000000)).quota_checkpoints, 'previous reading');
+  }
+});

@@ -39,6 +39,7 @@ function lastSyncErrorPath(home, stateDir = '') {
 
 function sanitizeSyncErrorMessage(raw) {
   return String(raw || '')
+    .replace(/\b(?:https?|socks\d*):\/\/\S+/gi, '[URL]')
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
     .replace(/\b(?:agf|adm|agt|ags)_[A-Za-z0-9_-]+/g, '[REDACTED]')
     .replace(/\s+/g, ' ')
@@ -46,9 +47,28 @@ function sanitizeSyncErrorMessage(raw) {
     .slice(0, 240);
 }
 
+// Node fetch may wrap a socket or TLS error in both a cause and an
+// AggregateError. Never copy their messages (private hosts, proxy URLs).
+function syncErrorCode(error, depth = 0) {
+  if (!error || typeof error !== 'object' || depth > 4) return '';
+  if (typeof error.code === 'string' && /^[A-Z][A-Z0-9_]{1,47}$/.test(error.code)) return error.code;
+  if (/^[1-5]\d\d$/.test(error.status)) return 'HTTP_' + error.status;
+  const cause = syncErrorCode(error.cause, depth + 1);
+  if (cause) return cause;
+  if (Array.isArray(error.errors)) {
+    for (const entry of error.errors.slice(0, 4)) {
+      const code = syncErrorCode(entry, depth + 1);
+      if (code) return code;
+    }
+  }
+  return '';
+}
+
 export function recordLastSyncError({ home = homedir(), stateDir = '', error = '', code = '', now = Date.now() } = {}) {
-  const message = sanitizeSyncErrorMessage(error);
+  code = syncErrorCode({ code }) || syncErrorCode(error);
+  let message = sanitizeSyncErrorMessage(error?.message || error);
   if (!message) return;
+  if (code && !message.includes(code)) message = (code + ': ' + message).slice(0, 240);
   try {
     writeJsonAtomic(
       lastSyncErrorPath(home, stateDir),
@@ -164,14 +184,27 @@ function alive(pid) {
   }
 }
 
-// The opaque worker token already fences every renewal, upload and ACK.
-// Older installations wrote bare UUIDs. Rotate those once without dropping
-// the pending revision, and never steal a live newer installation's lease.
-function shouldWake(row, scope, replaceOnly) {
+// Keep proxy URLs, credentials and bypass lists out of the process arguments and queue.
+function proxyFingerprint(env, salt) {
+  const config = env.NODE_USE_ENV_PROXY === '0' ? ['0'] : [
+    env.NODE_USE_ENV_PROXY, env.HTTP_PROXY, env.http_proxy, env.HTTPS_PROXY, env.https_proxy, env.NO_PROXY, env.no_proxy,
+  ];
+  return createHash('sha256').update(salt).update(JSON.stringify(config)).digest('hex').slice(0, 32);
+}
+
+// The opaque worker token fences every renewal, upload and ACK. Rotate old
+// UUID-only workers once and never steal a live newer installation's lease.
+function shouldWake(row, scope, replaceOnly, env, enqueue) {
   if (!row || row.scope !== scope) return false;
   if (!(row.lease_until > Date.now()) || !alive(row.pid)) return !replaceOnly;
-  const version = safeVersion(row.worker?.split(':', 1)[0]);
-  return !version || compareSemver(version, AGY_FAMILY_VERSION) < 0;
+  const [rawVersion, salt, fingerprint] = (row.worker || '').split(':');
+  const version = safeVersion(rawVersion);
+  if (!version) return true;
+  const order = compareSemver(version, AGY_FAMILY_VERSION);
+  if (order !== 0) return order < 0;
+  // Stop is authoritative for its launcher. An unrelated CLI invocation
+  // should only interrupt the current version if it is already failing.
+  return (enqueue || row.failures > 0) && (!salt || fingerprint !== proxyFingerprint(env, salt));
 }
 
 // npm may temporarily expose only part of an update. Check the release
@@ -189,16 +222,17 @@ export function installedCliVersion() {
   }
 }
 
-function startWorker(db, { cliPath, membershipId, executable = process.execPath, spawnFn = spawn,
+function startWorker(db, { cliPath, membershipId, executable = process.execPath, spawnFn = spawn, env = withNodeEnvProxy(),
   version = AGY_FAMILY_VERSION, enqueue, noProbe }) {
-  const worker = version + ':' + randomUUID();
+  const salt = randomUUID();
+  const worker = [version, salt, proxyFingerprint(env, salt)].join(':');
   const args = [cliPath, 'drain-pending', worker];
   if (membershipId) args.push(membershipId);
   if (noProbe) args.push('--no-probe');
   try {
     const child = spawnFn(executable, args, {
       detached: true, stdio: 'ignore', windowsHide: true,
-      env: { ...withNodeEnvProxy(process.env), AGY_FAMILY_WAKE_REASON: enqueue ? 'stop' : 'retry' },
+      env: { ...env, AGY_FAMILY_WAKE_REASON: enqueue ? 'stop' : 'retry' },
     });
     child.on?.('error', () => {});
     child.unref();
@@ -219,12 +253,14 @@ export function wakePendingSync({
   membershipId = '',
   executable = process.execPath,
   spawnFn = spawn,
+  env = process.env,
   enqueue = false,
   replaceOnly = false,
   noProbe = false,
 }) {
   const scope = pendingScope(cfg);
   if (!scope || !cliPath) return;
+  const workerEnv = withNodeEnvProxy(env);
   const dir = stateDir || (cfg?.stateDir && /^memberships\/[a-zA-Z0-9_-]{1,64}$/.test(cfg.stateDir)
     ? join(home, '.config', 'agy-family', cfg.stateDir)
     : '');
@@ -237,8 +273,8 @@ export function wakePendingSync({
     let roDb;
     try {
       roDb = openLocalDb(home, 'pending-sync.db', resolvedDir, { readOnly: true });
-      const snap = roDb.prepare('SELECT scope, worker, pid, lease_until FROM pending WHERE id = 1').get();
-      if (!shouldWake(snap, scope, replaceOnly)) return;
+      const snap = roDb.prepare('SELECT scope, worker, pid, lease_until, failures FROM pending WHERE id = 1').get();
+      if (!shouldWake(snap, scope, replaceOnly, workerEnv, enqueue)) return;
     } catch {
       // Fall through to transactional recovery if table is mid-init.
     } finally {
@@ -262,8 +298,8 @@ export function wakePendingSync({
         ON CONFLICT(id) DO UPDATE SET revision=excluded.revision, retry_at=0`).run(scope, nextRev);
       row = row ? { ...row, scope, revision: nextRev, retry_at: 0 } : { id: 1, scope, revision: nextRev, lease_until: 0, pid: null };
     }
-    if (!shouldWake(row, scope, replaceOnly)) return;
-    startWorker(db, { cliPath, membershipId: targetMembershipId, executable, spawnFn, enqueue, noProbe });
+    if (!shouldWake(row, scope, replaceOnly, workerEnv, enqueue)) return;
+    startWorker(db, { cliPath, membershipId: targetMembershipId, executable, spawnFn, enqueue, noProbe, env: workerEnv });
   }, dir);
 }
 
@@ -428,8 +464,7 @@ export async function drainPendingSync({
       continue;
     }
     let complete = false;
-    let failureMsg = '';
-    let failureCode = '';
+    let failure;
     const renew = setInterval(() => {
       try {
         readOwn();
@@ -441,13 +476,12 @@ export async function drainPendingSync({
       const syncOut = await sync(cfg, assertCurrent);
       complete = syncOut?.usageSyncComplete === true;
       if (!complete) {
-        failureMsg = 'Partial usage sync (remaining buckets queued for retry)';
+        failure = 'Partial usage sync (remaining buckets queued for retry)';
       }
     } catch (err) {
       if (err instanceof PendingSyncCancelled) continue;
       /* Network interruption: keep both the marker and acknowledged bucket hashes. */
-      failureMsg = err?.message || String(err || 'Background sync failed');
-      failureCode = err?.code || (err?.status ? `HTTP_${err.status}` : '');
+      failure = err || 'Background sync failed';
     } finally {
       clearInterval(renew);
     }
@@ -462,7 +496,7 @@ export async function drainPendingSync({
           db.prepare('DELETE FROM pending WHERE worker=? AND revision=?').run(worker, row.revision);
           db.prepare('UPDATE pending SET failures=0, retry_at=0 WHERE worker=?').run(worker);
         } else {
-          if (failureMsg) recordLastSyncError({ home, stateDir: dir, error: failureMsg, code: failureCode, now: now() });
+          if (failure) recordLastSyncError({ home, stateDir: dir, error: failure, now: now() });
           const base = resolveSyncIntervalSeconds({ home, stateDir: dir }) * 1000;
           const backoff = Math.max(base, Math.min(15 * 60_000, base * 2 ** Math.min(row.failures, 8)));
           db.prepare('UPDATE pending SET failures=failures+1, retry_at=? WHERE worker=?').run(now() + backoff, worker);

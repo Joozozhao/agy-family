@@ -70,6 +70,10 @@ Beyond transparent tracking and Webhook alerts, `agy-family` can **automatically
 
 ## Quick Start (Node.js ≥ 22.13)
 
+**Upgrading to v0.7.33** — Run `agy-family update` and `agy-family sync --no-probe` on affected devices. Members keep their enrollment and do not need to deploy a board. After a launcher changes local proxy ports, the next Stop takes over pending uploads. Check recent network error codes such as `ECONNREFUSED` with `agy-family doctor --offline`.
+
+Managers should back up and update the existing board once. Node.js and Docker migrate SQLite at startup. For manual Worker deployments, apply [0028](./packages/worker/migrations/0028_weekly_snapshot_segments.sql) and [0029](./packages/worker/migrations/0029_billing_statements.sql) to the existing D1 database before deploying. Monthly billing is off by default.
+
 **Upgrading to v0.7.32** — Run `agy-family update` and `agy-family sync --no-probe` on affected devices. The updated CLI takes over queued uploads. Restart any `agy-family sync --watch` process started with v0.7.31 or earlier once, using the same options. Members keep their enrollment. Update the board to apply the version reporting and alert fixes. No new database migration is required from v0.7.31.
 
 **Upgrading to v0.7.31** — On devices affected by stalled original IDE uploads or Homebrew Node upgrades, run `agy-family update` followed by `agy-family sync`. The updater refreshes enabled hooks. After a manual npm installation, use `agy-family hook on` to refresh commands. On macOS, a stable Homebrew path is used only when it resolves to the current Node binary.
@@ -206,11 +210,23 @@ Incoming statusLine events can supply balances directly. When readings are missi
 
 To distinguish accounts, the client may read identity information from local login state, OAuth files or system credentials. The board receives verification results, necessary digests, usage and balances. **Google tokens stay off the board.** Inspect identities with `agy-family doctor --offline` and preview a member payload with `agy-family sync --dry-run`. The project cannot guarantee how a provider will treat an account.
 
+#### Share a fixed monthly fee
+
+Open **Manage family → Monthly billing**, enter a fee, currency and start day, enable **Show current monthly estimates** and save. **Everyone with board access can see estimates.** The fee and currency also apply to the filtered member breakdown. Monthly spending caps use the same start day. Choose a day from 1 to 31. Shorter months use their final day. A period starting on the 19th runs from midnight on the 19th up to, but excluding, midnight on the next 19th in the board time zone.
+
+- Expand **Monthly estimate** for the total, member shares and estimated amounts. All sources count by the start time of each hourly usage bucket. Input, output and cache-read reference prices determine the weights, independent of quota multipliers and weekly resets. The existing member breakdown and board CSV still follow the selected dates and source.
+- Unrounded weights determine whole cents or yen. The largest remainders receive leftover units first, with ties resolved by member ID. Percentages are allocated separately to 0.01%. A period without priced usage stays unallocated.
+- An online device can have missing usage. The current estimate flags devices with no usage watermark or a delay beyond one sync interval. Closed periods check coverage through the actual end. Review older gaps even when recent uploads are present.
+- Under **Statements**, review the period, fee, model prices, device coverage and backfills before selecting **Confirm and freeze**. Pending periods use current settings and retained usage. Deactivated members keep their reported usage. Confirm before deleting a member, since deletion removes raw usage. After changes to the start day or time zone, periods overlapping a confirmed statement are skipped.
+- Confirmed statements retain member identifiers, weights, amounts, coverage summaries and the confirmation time. Managers can export a read-only CSV. Price changes and departures leave confirmed amounts intact. Changes to retained source data prompt manual review. Late uploads never carry a charge into the next period. The system does not process payments.
+
 #### A provider reset partway through a week
 
 The subscription board's **Cycle** filter counts Gemini and Claude from their respective weekly starts. A marked start takes precedence. Otherwise the board uses the next reset minus seven days. If no weekly start is available, the filter uses the billing month. Monthly spending caps and AI Credits keep their existing billing period.
 
 The board detects some rebounds automatically. Managers can also mark the reset time. When a reset splits an hour, the weekly calculation subtracts the last observed counters per device, source and model at the reset. For example, if 100 steps were reported before the reset and the hourly total reaches 105, the new cycle counts 5 steps. Historical reports still show 105.
+
+**Usage snapshots** adds up recorded rounds within the same week. The display uses 20x per Ultra round, 5x per Pro round, and percentages for unknown plans. Rebalancing uses average consumption per round. Segments already overwritten by older versions cannot be recovered automatically. Dismiss a reconciliation notice for this round. A reset or change of reason will bring it back.
 
 The server periodically removes temporary readings and receipt time offsets older than 15 days. Splits are approximate if readings are missing from before an upgrade, the first upload spans a reset, or rapid updates were combined. Mid-hour splits use the readings introduced in [0025](./packages/worker/migrations/0025_quota_checkpoints.sql).
 

@@ -914,7 +914,7 @@ async function uploadUsage({
     if (isVersionBlockedError(err)) {
       recordVersionBlockResult({ home, stateDir, err });
     }
-    recordLastSyncError({ home, stateDir, error: err?.message || String(err), code: err?.code || '' });
+    recordLastSyncError({ home, stateDir, error: err });
     throw err;
   }
   checkSession();
