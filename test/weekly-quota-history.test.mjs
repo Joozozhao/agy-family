@@ -1218,4 +1218,51 @@ test('weekly_pool_snapshots: mid-cycle resets under the same cycle_reset_at bank
   assert.equal(shares.find((s) => s.id === 'alice').poolUsedPct, 70); // 40 + 10 + 20
   assert.equal(shares.find((s) => s.id === 'bob').poolUsedPct, 35);   // 20 + 15 + 0
   assert.equal(JSON.parse(snap.segments_json).banked.length, 2);
+
+  // Verify buildAdminQuotaHistory exposes segmentCount = 3 on both live & sealed pools,
+  // normalizes inverse suggestedQuotas per pool (not 3x inflated), and computeMonthlyPoolShares scales to Ultra 20x
+  const { buildAdminQuotaHistory } = await import('../packages/server-core/src/weekly-snapshots.mjs');
+  const activeMembers = [
+    { id: 'alice', name: 'Alice', active: 1, quota_pct: 50, created_at: start1 - DAY_MS },
+    { id: 'bob', name: 'Bob', active: 1, quota_pct: 50, created_at: start1 - DAY_MS },
+  ];
+  const liveHist = buildAdminQuotaHistory({
+    snapshotRows: [snap],
+    activeMembers,
+    board: mkBoard({
+      cycleStartMs: start3,
+      remainingPct: 80,
+      consumedPct: 20,
+      observedAt: start3 + 2 * HOUR_MS,
+      alice: { memberUsd: 200, memberDisplayUsd: 200, memberTokens: 200_000_000, memberSteps: 1000, memberPoolPct: 20, quotaPct: 50 },
+      bob: { memberUsd: 0, memberDisplayUsd: 0, memberTokens: 0, memberSteps: 0, memberPoolPct: 0, quotaPct: 50 },
+    }),
+    now: start3 + 2 * HOUR_MS,
+  });
+  assert.equal(liveHist.periods.current.pools.gemini.segmentCount, 3);
+  assert.equal(liveHist.periods.current.pools.gemini.consumedPct, 105);
+  assert.equal(liveHist.periods.current.pools.gemini.byMember.alice.poolUsedPct, 70);
+  // Normalized per-pool usage: Alice 70/3 = 23.33%, Bob 35/3 = 11.67% -> avg 17.5% -> Alice ~44.2%, Bob ~55.8%
+  assert.equal(liveHist.periods.current.pools.gemini.suggestedQuotas.alice, 44.2);
+  assert.equal(liveHist.periods.current.pools.gemini.suggestedQuotas.bob, 55.8);
+
+  const monthlyX = computeMonthlyPoolShares(liveHist.episodes, {
+    mode: 'ratio',
+    geminiWeight: 6,
+    timezoneOffsetMin: 480,
+    activeMembers,
+  });
+  assert.equal(monthlyX.months[0].planScale, 20);
+  assert.equal(monthlyX.months[0].geminiPoolSegments, 3);
+  assert.equal(monthlyX.months[0].geminiCapacityX, 60);    // 3 * 20x
+  assert.equal(monthlyX.months[0].geminiPoolConsumedX, 21); // 105% of 20x = 21x
+  const aliceMo = monthlyX.months[0].members.find((m) => m.id === 'alice');
+  const bobMo = monthlyX.months[0].members.find((m) => m.id === 'bob');
+  assert.equal(aliceMo.geminiUsedX, 14); // 70% of 20x = 14x
+  assert.equal(bobMo.geminiUsedX, 7);    // 35% of 20x = 7x
+
+  const js = renderDashboardJs();
+  assert.ok(js.includes('function resolvePlanPoolScale'));
+  assert.ok(js.includes('function fmtPoolX'));
+  new vm.Script(js);
 });

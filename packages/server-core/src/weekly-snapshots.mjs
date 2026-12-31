@@ -190,6 +190,14 @@ export function computeMonthlyPoolShares(episodes = [], opts = {}) {
     const maxD = new Date(Date.UTC(year, month0 + 1, 0)).getUTCDate();
     return Math.min(Math.max(1, targetDay), maxD);
   };
+  const resolveScale = (tier) => {
+    const s = String(tier || '');
+    if (/\bultra\b/i.test(s)) return 20;
+    if (/\bpro\b/i.test(s)) return 5;
+    return null;
+  };
+  const toX = (pct, scale) => (scale ? r1(((Number(pct) || 0) / 100) * scale) : null);
+  const fallbackTier = String(opts?.planTier || '');
 
   const cleanMode = opts && opts.mode === 'weight_usd' ? 'weight_usd' : 'ratio';
   const rawK = Number(opts?.geminiWeight);
@@ -370,6 +378,8 @@ export function computeMonthlyPoolShares(episodes = [], opts = {}) {
     let planTier = '';
     let geminiAvailableWeeks = 0;
     let claudeAvailableWeeks = 0;
+    let geminiPoolSegments = 0;
+    let claudePoolSegments = 0;
     let geminiPoolConsumedRaw = 0;
     let geminiAttributedRaw = 0;
     let claudePoolConsumedRaw = 0;
@@ -392,16 +402,20 @@ export function computeMonthlyPoolShares(episodes = [], opts = {}) {
       if (gAvail) {
         geminiAvailableWeeks += 1;
         const gp = ep.pools.gemini;
+        geminiPoolSegments += Math.max(1, Math.floor(Number(gp.segmentCount) || 1));
         geminiPoolConsumedRaw += Math.max(0, Number(gp.consumedPct) || 0);
         geminiAttributedRaw += Math.max(0, Number(gp.attributedConsumedPct ?? gp.consumedPct) || 0);
       }
       if (cAvail) {
         claudeAvailableWeeks += 1;
         const cp = ep.pools.thirdParty;
+        claudePoolSegments += Math.max(1, Math.floor(Number(cp.segmentCount) || 1));
         claudePoolConsumedRaw += Math.max(0, Number(cp.consumedPct) || 0);
         claudeAttributedRaw += Math.max(0, Number(cp.attributedConsumedPct ?? cp.consumedPct) || 0);
       }
     }
+    if (!planTier && fallbackTier) planTier = fallbackTier;
+    const planScale = resolveScale(planTier);
 
     const hasPreExistingBeforeMonthEnd =
       windowEndMs !== null &&
@@ -619,6 +633,8 @@ export function computeMonthlyPoolShares(episodes = [], opts = {}) {
         isZeroQuota: isZeroPin,
         geminiUsedPct: r1(acc.geminiUsedRaw),
         claudeUsedPct: r1(acc.claudeUsedRaw),
+        geminiUsedX: toX(acc.geminiUsedRaw, planScale),
+        claudeUsedX: toX(acc.claudeUsedRaw, planScale),
         geminiSharePct: sumGeminiRaw > 0 ? r1((acc.geminiUsedRaw / sumGeminiRaw) * 100) : 0,
         claudeSharePct: sumClaudeRaw > 0 ? r1((acc.claudeUsedRaw / sumClaudeRaw) * 100) : 0,
         combinedSharePct,
@@ -655,14 +671,21 @@ export function computeMonthlyPoolShares(episodes = [], opts = {}) {
       hasCurrent,
       hasBucketFallback,
       planTier,
+      planScale,
       windowStartMs,
       windowEndMs,
       effectiveBasis,
       geminiAvailableWeeks,
       claudeAvailableWeeks,
+      geminiPoolSegments,
+      claudePoolSegments,
       geminiPoolConsumedPct: r1(geminiPoolConsumedRaw),
+      geminiPoolConsumedX: toX(geminiPoolConsumedRaw, planScale),
+      geminiCapacityX: planScale ? r1(geminiPoolSegments * planScale) : null,
       geminiAttributedPct: r1(Math.max(geminiAttributedRaw, sumGeminiRaw)),
       claudePoolConsumedPct: r1(claudePoolConsumedRaw),
+      claudePoolConsumedX: toX(claudePoolConsumedRaw, planScale),
+      claudeCapacityX: planScale ? r1(claudePoolSegments * planScale) : null,
       claudeAttributedPct: r1(Math.max(claudeAttributedRaw, sumClaudeRaw)),
       totalUsd: r2(sumUsdRaw),
       totalWeightUsd: r2(sumWeightUsdRaw),
@@ -1411,6 +1434,7 @@ function buildEmptyPoolHistory() {
     available: false,
     kind: null,
     isRelativeOnly: false,
+    segmentCount: 0,
     cycleStartMs: null,
     cycleResetAt: null,
     sealedAt: null,
@@ -1485,16 +1509,22 @@ export function buildAdminQuotaHistory({
     return true;
   };
 
-  const suggestForScope = (scopeKey, byMemberMap, { cycleEndMs = null, storedById = null } = {}) =>
-    computeInverseQuotaAllocation(
+  const suggestForScope = (
+    scopeKey,
+    byMemberMap,
+    { cycleEndMs = null, storedById = null, segmentCount = 1 } = {},
+  ) => {
+    const segDiv = Math.max(1, Number(segmentCount) || 1);
+    return computeInverseQuotaAllocation(
       members.map((m) => ({
         id: m.id,
         excludedZero: isExcludedZero(m, scopeKey),
         neutral: isNewcomerAfterCycle(m, cycleEndMs, byMemberMap, storedById),
-        usedPct: Number(byMemberMap?.[m.id]?.poolUsedPct ?? 0),
+        usedPct: Number(byMemberMap?.[m.id]?.poolUsedPct ?? 0) / segDiv,
       })),
       5,
     );
+  };
 
   const buildOrderedMemberList = (byMemberMap, extraStored = []) => {
     const out = [];
@@ -1578,7 +1608,9 @@ export function buildAdminQuotaHistory({
     const allKnownIds = new Set([...memberMetaById.keys(), ...storedById.keys()]);
     const bucketsCoverFullCycle =
       bucketsStartMs == null || !Number.isFinite(Number(bucketsStartMs)) || cycleStartMs >= Number(bucketsStartMs);
-    const hasMultiSegment = parseSegmentsJson(snap.segments_json).banked.length > 0;
+    const bankedSegments = parseSegmentsJson(snap.segments_json).banked;
+    const segmentCount = 1 + bankedSegments.length;
+    const hasMultiSegment = bankedSegments.length > 0;
     const canBackfill =
       allowLateBackfill &&
       !hasMultiSegment &&
@@ -1844,6 +1876,7 @@ export function buildAdminQuotaHistory({
       available: true,
       kind: 'snapshot',
       isRelativeOnly: false,
+      segmentCount,
       planTier,
       cycleStartMs,
       cycleResetAt,
@@ -1857,7 +1890,11 @@ export function buildAdminQuotaHistory({
       totalSteps: finalTotalSteps,
       byMember,
       members: buildOrderedMemberList(byMember, extraForList),
-      suggestedQuotas: suggestForScope(poolKey, byMember, { cycleEndMs: cycleResetAt, storedById }),
+      suggestedQuotas: suggestForScope(poolKey, byMember, {
+        cycleEndMs: cycleResetAt,
+        storedById,
+        segmentCount,
+      }),
     };
   };
 
@@ -1982,6 +2019,7 @@ export function buildAdminQuotaHistory({
       available: true,
       kind: 'buckets_7d',
       isRelativeOnly: !hasMeasuredRate,
+      segmentCount: 1,
       cycleStartMs: refStartMs,
       cycleResetAt: refEndMs,
       sealedAt: refEndMs,
@@ -2024,7 +2062,10 @@ export function buildAdminQuotaHistory({
       for (const m of members) {
         const avgPoolUsed =
           denomPools.reduce(
-            (s, p) => s + (Number(p.byMember?.[m.id]?.poolUsedPct) || 0),
+            (s, p) =>
+              s +
+              (Number(p.byMember?.[m.id]?.poolUsedPct) || 0) /
+                Math.max(1, Number(p.segmentCount) || 1),
             0,
           ) / denomPools.length;
         const mUsd = roundUsd(
@@ -2227,59 +2268,121 @@ export function buildAdminQuotaHistory({
   const buildCurrentPool = (poolKey) => {
     const poolInfo = board?.summary?.subscriptionPools?.[poolKey] || null;
     if (!poolInfo?.available || !anyCurrentPoolActive) return buildEmptyPoolHistory();
+    const liveResetAt = Number(poolInfo.resetAt) || null;
+    const liveSnapRow = liveResetAt
+      ? (snapshotRows || []).find(
+          (r) =>
+            r &&
+            r.pool === poolKey &&
+            r.sealed_at == null &&
+            Math.abs(Number(r.cycle_reset_at) - liveResetAt) <= SAME_CYCLE_WINDOW_MS,
+        ) || null
+      : null;
+    const bankedSegments = liveSnapRow ? parseSegmentsJson(liveSnapRow.segments_json).banked : [];
+    const segmentCount = 1 + bankedSegments.length;
+    const bankedSharesById = new Map(sumSegmentMemberShares(bankedSegments).map((s) => [s.id, s]));
+    const sumBanked = (fn) => bankedSegments.reduce((acc, g) => acc + (Number(fn(g)) || 0), 0);
+
     const boardMembers = Array.isArray(board?.members) ? board.members : [];
     const boardById = new Map(boardMembers.map((m) => [m.id, m]));
-    let totalDisplayUsd = 0;
-    let totalWeightUsd = 0;
-    let totalTokens = 0;
-    let totalSteps = 0;
+    let liveDisplayUsd = 0;
+    let liveWeightUsd = 0;
+    let liveTokens = 0;
+    let liveSteps = 0;
     for (const m of members) {
       const sp = boardById.get(m.id)?.subscriptionUsage?.[poolKey] || null;
-      totalWeightUsd += Number(sp?.memberUsd) || 0;
-      totalDisplayUsd += Number(sp?.memberDisplayUsd ?? sp?.memberUsd) || 0;
-      totalTokens += Math.max(0, Math.floor(Number(sp?.memberTokens) || 0));
-      totalSteps += Math.max(0, Math.floor(Number(sp?.memberSteps) || 0));
+      liveWeightUsd += Number(sp?.memberUsd) || 0;
+      liveDisplayUsd += Number(sp?.memberDisplayUsd ?? sp?.memberUsd) || 0;
+      liveTokens += Math.max(0, Math.floor(Number(sp?.memberTokens) || 0));
+      liveSteps += Math.max(0, Math.floor(Number(sp?.memberSteps) || 0));
     }
-    totalDisplayUsd = roundUsd(totalDisplayUsd);
-    totalWeightUsd = roundUsd(totalWeightUsd);
-    const consumedPct = roundPct(Math.max(0, Number(poolInfo.consumedPct) || 0));
-    const attributedConsumedPct = roundPct(
-      Math.max(0, Number(poolInfo.attributedConsumedPct ?? consumedPct) || 0),
+    liveDisplayUsd = roundUsd(liveDisplayUsd);
+    liveWeightUsd = roundUsd(liveWeightUsd);
+    const liveConsumedPct = roundPct(Math.max(0, Number(poolInfo.consumedPct) || 0));
+    const liveAttributedPct = roundPct(
+      Math.max(0, Number(poolInfo.attributedConsumedPct ?? liveConsumedPct) || 0),
     );
+    const consumedPct = roundPct(sumBanked((g) => g.consumedPct) + liveConsumedPct);
+    const attributedConsumedPct = roundPct(sumBanked((g) => g.attributedConsumedPct) + liveAttributedPct);
+    const totalDisplayUsd = roundUsd(sumBanked((g) => g.totalUsd) + liveDisplayUsd);
+    const totalWeightUsd = roundUsd(sumBanked((g) => g.totalWeightUsd) + liveWeightUsd);
+    const totalTokens = Math.max(0, Math.floor(sumBanked((g) => g.totalTokens)) + liveTokens);
+    const totalSteps = Math.max(0, Math.floor(sumBanked((g) => g.totalSteps)) + liveSteps);
 
-    const basis = totalWeightUsd > 0 ? 'weightUsd' : totalTokens > 0 ? 'tokens' : 'steps';
-    const denom =
-      basis === 'weightUsd' ? totalWeightUsd : basis === 'tokens' ? totalTokens : totalSteps;
+    const liveBasis = liveWeightUsd > 0 ? 'weightUsd' : liveTokens > 0 ? 'tokens' : 'steps';
+    const liveDenom =
+      liveBasis === 'weightUsd' ? liveWeightUsd : liveBasis === 'tokens' ? liveTokens : liveSteps;
+    const totalBasis = totalWeightUsd > 0 ? 'weightUsd' : totalTokens > 0 ? 'tokens' : 'steps';
+    const totalDenom =
+      totalBasis === 'weightUsd' ? totalWeightUsd : totalBasis === 'tokens' ? totalTokens : totalSteps;
+
     const byMember = {};
     for (const m of members) {
       const sp = boardById.get(m.id)?.subscriptionUsage?.[poolKey] || null;
-      const weightUsd = roundUsd(sp?.memberUsd || 0);
-      const displayUsd = roundUsd(sp?.memberDisplayUsd ?? sp?.memberUsd ?? 0);
-      const tokens = Math.max(0, Math.floor(Number(sp?.memberTokens) || 0));
-      const steps = Math.max(0, Math.floor(Number(sp?.memberSteps) || 0));
-      const val = basis === 'weightUsd' ? weightUsd : basis === 'tokens' ? tokens : steps;
-      const weight = denom > 0 ? val / denom : 0;
+      const bShare = bankedSharesById.get(m.id) || null;
+      const mLiveWeightUsd = roundUsd(sp?.memberUsd || 0);
+      const mLiveDisplayUsd = roundUsd(sp?.memberDisplayUsd ?? sp?.memberUsd ?? 0);
+      const mLiveTokens = Math.max(0, Math.floor(Number(sp?.memberTokens) || 0));
+      const mLiveSteps = Math.max(0, Math.floor(Number(sp?.memberSteps) || 0));
+      const liveVal =
+        liveBasis === 'weightUsd' ? mLiveWeightUsd : liveBasis === 'tokens' ? mLiveTokens : mLiveSteps;
+      const liveWeight = liveDenom > 0 ? liveVal / liveDenom : 0;
+      const livePoolUsed =
+        sp?.memberPoolPct != null
+          ? roundPct(sp.memberPoolPct)
+          : roundPct(liveAttributedPct * liveWeight);
+
+      const mPoolUsed = roundPct((Number(bShare?.poolUsedPct) || 0) + livePoolUsed);
+      const mDisplayUsd = roundUsd((Number(bShare?.usd) || 0) + mLiveDisplayUsd);
+      const mWeightUsd = roundUsd((Number(bShare?.weightUsd) || 0) + mLiveWeightUsd);
+      const mTokens = Math.max(0, Math.floor(Number(bShare?.tokens) || 0)) + mLiveTokens;
+      const mSteps = Math.max(0, Math.floor(Number(bShare?.steps) || 0)) + mLiveSteps;
+      const totVal =
+        totalBasis === 'weightUsd' ? mWeightUsd : totalBasis === 'tokens' ? mTokens : mSteps;
+      const totWeight = totalDenom > 0 ? totVal / totalDenom : 0;
       byMember[m.id] = {
-        poolUsedPct:
-          sp?.memberPoolPct != null
-            ? roundPct(sp.memberPoolPct)
-            : roundPct(attributedConsumedPct * weight),
-        usageSharePct: roundPct(weight * 100),
-        usd: displayUsd,
-        weightUsd,
-        tokens,
-        steps,
+        poolUsedPct: mPoolUsed,
+        usageSharePct: roundPct(totWeight * 100),
+        usd: mDisplayUsd,
+        weightUsd: mWeightUsd,
+        tokens: mTokens,
+        steps: mSteps,
         prevQuotaPct: sp?.quotaPct ?? null,
         neutral: false,
       };
     }
 
+    const extraBanked = [];
+    for (const [mid, bShare] of bankedSharesById.entries()) {
+      if (activeIdSet.has(mid)) continue;
+      const totVal =
+        totalBasis === 'weightUsd'
+          ? bShare.weightUsd
+          : totalBasis === 'tokens'
+            ? bShare.tokens
+            : bShare.steps;
+      extraBanked.push({
+        ...bShare,
+        usageSharePct: totalDenom > 0 ? roundPct((totVal / totalDenom) * 100) : 0,
+      });
+    }
+
+    const liveStartMs = Number(poolInfo.cycleFloorAt) || Number(poolInfo.cycleStartMs) || null;
+    const canonicalStartMs = bankedSegments.length
+      ? Math.min(
+          ...(liveStartMs ? [liveStartMs] : []),
+          ...bankedSegments.map((g) => Number(g.cycleStartMs)).filter((v) => v > 0),
+        )
+      : liveStartMs;
+
     return {
       available: true,
       kind: 'current',
       isRelativeOnly: false,
-      cycleStartMs: Number(poolInfo.cycleFloorAt) || Number(poolInfo.cycleStartMs) || null,
-      cycleResetAt: Number(poolInfo.resetAt) || null,
+      segmentCount,
+      planTier: String(board?.masterSubscriptionQuota?.planTier || ''),
+      cycleStartMs: Number.isFinite(canonicalStartMs) && canonicalStartMs > 0 ? canonicalStartMs : null,
+      cycleResetAt: liveResetAt,
       sealedAt: null,
       remainingPct: roundPct(Number(poolInfo.remainingPct) || 0),
       consumedPct,
@@ -2289,8 +2392,8 @@ export function buildAdminQuotaHistory({
       totalTokens,
       totalSteps,
       byMember,
-      members: buildOrderedMemberList(byMember),
-      suggestedQuotas: suggestForScope(poolKey, byMember),
+      members: buildOrderedMemberList(byMember, extraBanked),
+      suggestedQuotas: suggestForScope(poolKey, byMember, { segmentCount }),
     };
   };
 

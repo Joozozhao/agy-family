@@ -267,6 +267,7 @@ let adminMonthlyPlanCost = 0;
 let adminMonthlyPlanCurrency = 'USD';
 let adminBillingResetDay = 1;
 let adminBillingDaySaveTimer = null;
+let adminMasterPlanTier = '';
 let adminPricingTable = [];
 let adminCustomPricing = {};
 let adminQuotaMultipliers = {};
