@@ -39,6 +39,7 @@ export const quotaCheckpointColumn = `CASE WHEN quota_checkpoints IS NOT NULL AN
   UNION SELECT gemini_weekly_reset_at - gemini_weekly_reset_at % 3600000 - ${WEEK} FROM subscription_quotas WHERE gemini_weekly_reset_at % 3600000 != 0
   UNION SELECT third_party_weekly_reset_at - third_party_weekly_reset_at % 3600000 - ${WEEK} FROM subscription_quotas WHERE third_party_weekly_reset_at % 3600000 != 0
   UNION SELECT cycle_start_ms - cycle_start_ms % 3600000 FROM weekly_pool_snapshots WHERE cycle_start_ms % 3600000 != 0
+  UNION SELECT CAST(json_extract(segments_json, '$.currentStartMs') AS INTEGER) - CAST(json_extract(segments_json, '$.currentStartMs') AS INTEGER) % 3600000 FROM weekly_pool_snapshots WHERE segments_json IS NOT NULL AND CAST(json_extract(segments_json, '$.currentStartMs') AS INTEGER) % 3600000 != 0
   UNION SELECT cycle_reset_at - cycle_reset_at % 3600000 FROM weekly_pool_snapshots WHERE cycle_reset_at % 3600000 != 0
 ) THEN quota_checkpoints END AS quota_checkpoints`;
 

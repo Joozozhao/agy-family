@@ -191,6 +191,7 @@ async function loadAdmin() {
 
   adminMembersCache = data.members || [];
   adminQuotaHistory = data.quotaHistory || null;
+  adminMasterPlanTier = String(data.masterSubscriptionQuota?.planTier || '');
   if (batchQuotaOpen) {
     const curSig = computeBatchBaselineSig(getBatchActiveMembers());
     if (curSig !== batchDraftBaselineSig) {
@@ -2742,6 +2743,21 @@ function fmtSnapWindowRange(startMs, endMs, tzMin) {
   return b || a || (lang === 'zh' ? '近期周期' : 'Recent cycle');
 }
 
+function resolvePlanPoolScale(tier) {
+  const s = String(tier || '');
+  if (/\\bultra\\b/i.test(s)) return 20;
+  if (/\\bpro\\b/i.test(s)) return 5;
+  return null;
+}
+
+function fmtPoolX(pct, scale) {
+  const raw = ((Number(pct) || 0) / 100) * scale;
+  if (raw <= 0) return '0x';
+  if (raw < 0.05) return '<0.1x';
+  const r1 = Math.round(raw * 10) / 10;
+  return (Number.isInteger(r1) ? String(r1) : r1.toFixed(1)) + 'x';
+}
+
 function renderWeeklySnapshotsPanel() {
   const tabsEl = document.getElementById('adminSnapshotsPoolTabs');
   const listEl = document.getElementById('adminSnapshotsList');
@@ -2851,11 +2867,30 @@ function renderWeeklySnapshotsPanel() {
         '</div>';
       }
       const isRel = Boolean(pObj.isRelativeOnly);
+      const segCount = Math.max(1, Math.floor(Number(pObj.segmentCount) || 1));
+      const poolScale = resolvePlanPoolScale(pObj.planTier || ep.planTier || adminMasterPlanTier);
       const consumedPct = roundQuota1(Number(pObj.consumedPct) || 0);
       const remPct = pObj.remainingPct != null ? roundQuota1(Number(pObj.remainingPct)) : null;
-      const quotaHeadTxt = !isRel && remPct != null
-        ? (zh ? '已用 ' + consumedPct + '% · 剩 ' + remPct + '%' : 'Used ' + consumedPct + '% · ' + remPct + '% left')
-        : (zh ? '7 天账单汇总' : '7d usage rollup');
+      const totalCapPct = segCount * 100;
+      let quotaHeadTxt = zh ? '7 天账单汇总' : '7d usage rollup';
+      let quotaHeadTip = '';
+      if (!isRel && remPct != null) {
+        if (poolScale) {
+          const usedX = fmtPoolX(consumedPct, poolScale);
+          const capX = fmtPoolX(totalCapPct, poolScale);
+          const remX = fmtPoolX(remPct, poolScale);
+          quotaHeadTxt = segCount > 1
+            ? (zh ? '已用 ' + usedX + ' / ' + capX + ' · ' + segCount + '轮' : 'Used ' + usedX + ' / ' + capX + ' · ' + segCount + '×')
+            : (zh ? '已用 ' + usedX + ' / ' + capX + ' · 剩 ' + remX : 'Used ' + usedX + ' / ' + capX + ' · ' + remX + ' left');
+          quotaHeadTip = segCount > 1
+            ? (zh ? '本周含 ' + segCount + ' 轮重置累计 ' + consumedPct + '%（末轮剩 ' + remX + ' / ' + remPct + '%）' : segCount + ' resets total ' + consumedPct + '% (last pool ' + remX + ' / ' + remPct + '% left)')
+            : (zh ? '已用 ' + consumedPct + '% · 剩 ' + remPct + '%' : 'Used ' + consumedPct + '% · ' + remPct + '% left');
+        } else {
+          quotaHeadTxt = segCount > 1
+            ? (zh ? '已用 ' + consumedPct + '% / ' + totalCapPct + '% · ' + segCount + '轮' : 'Used ' + consumedPct + '% / ' + totalCapPct + '% · ' + segCount + '×')
+            : (zh ? '已用 ' + consumedPct + '% · 剩 ' + remPct + '%' : 'Used ' + consumedPct + '% · ' + remPct + '% left');
+        }
+      }
       const subChips = [];
       if (Number(pObj.totalUsd) > 0) subChips.push(fmtUsd(pObj.totalUsd));
       if (Number(pObj.totalTokens) > 0) subChips.push(fmtTok(pObj.totalTokens));
@@ -2875,25 +2910,44 @@ function renderWeeklySnapshotsPanel() {
 
       let segSum = 0;
       const segsHtml = mList.map((mr) => {
-        const w = isRel ? (Number(mr.usageSharePct) || 0) : (Number(mr.poolUsedPct) || 0);
-        if (!(w > 0)) return '';
+        const rawPct = isRel ? (Number(mr.usageSharePct) || 0) : (Number(mr.poolUsedPct) || 0);
+        if (!(rawPct > 0)) return '';
+        const w = isRel ? rawPct : (rawPct / totalCapPct) * 100;
         const clamped = Math.max(0, Math.min(100 - segSum, w));
         segSum += clamped;
-        return '<div class="quota-budget-seg" style="width:' + roundQuota1(clamped) + '%;background:' + esc(mr.color || 'var(--primary)') + '" title="' + esc(mr.name + ' ' + roundQuota1(w) + '%') + '"></div>';
+        const segTip = !isRel && poolScale
+          ? mr.name + ' ' + fmtPoolX(rawPct, poolScale) + ' (' + roundQuota1(rawPct) + '%)'
+          : mr.name + ' ' + roundQuota1(rawPct) + '%';
+        return '<div class="quota-budget-seg" style="width:' + roundQuota1(clamped) + '%;background:' + esc(mr.color || 'var(--primary)') + '" title="' + esc(segTip) + '"></div>';
       }).join('');
 
       const rowsHtml = mList.map((mr) => {
         const usedPool = roundQuota1(Number(mr.poolUsedPct) || 0);
         const sharePct = roundQuota1(Number(mr.usageSharePct) || 0);
         const prevQ = mr.prevQuotaPct != null && Number.isFinite(Number(mr.prevQuotaPct)) ? roundQuota1(Number(mr.prevQuotaPct)) : null;
-        const isOverPrev = !isRel && prevQ != null && ((prevQ === 0 && (usedPool > 0 || Number(mr.usd) > 0)) || (prevQ > 0 && usedPool > prevQ + 0.05));
-        const primaryMetric = !isRel
-          ? '<span class="wk-snap-pct' + (isOverPrev ? ' is-over' : '') + '">' + esc((zh ? '占池 ' : 'Pool ') + usedPool + '%') +
-              (prevQ != null ? '<span class="wk-snap-quota-ref"> / ' + esc(prevQ + '%') + '</span>' : '') +
-            '</span>'
-          : '<span class="wk-snap-pct">' + esc((zh ? '占比 ' : 'Share ') + sharePct + '%') +
-              (prevQ != null ? '<span class="wk-snap-quota-ref"> / ' + esc(prevQ + '%') + '</span>' : '') +
+        const effQuotaPct = prevQ != null ? roundQuota1(prevQ * segCount) : null;
+        const isOverPrev = !isRel && effQuotaPct != null && ((effQuotaPct === 0 && (usedPool > 0 || Number(mr.usd) > 0)) || (effQuotaPct > 0 && usedPool > effQuotaPct + 0.05));
+        let primaryMetric;
+        let primaryTip = '';
+        if (!isRel) {
+          if (poolScale) {
+            const usedX = fmtPoolX(usedPool, poolScale);
+            const quotaX = effQuotaPct != null ? fmtPoolX(effQuotaPct, poolScale) : null;
+            primaryMetric = '<span class="wk-snap-pct' + (isOverPrev ? ' is-over' : '') + '">' + esc((zh ? '已用 ' : 'Used ') + usedX) +
+              (quotaX != null ? '<span class="wk-snap-quota-ref"> / ' + esc(quotaX) + '</span>' : '') +
             '</span>';
+            primaryTip = (zh ? '累计占池 ' : 'Pool ') + usedPool + '%' + (effQuotaPct != null ? ' / ' + effQuotaPct + '%' + (segCount > 1 ? ' (' + prevQ + '%×' + segCount + ')' : '') : '');
+          } else {
+            primaryMetric = '<span class="wk-snap-pct' + (isOverPrev ? ' is-over' : '') + '">' + esc((zh ? '占池 ' : 'Pool ') + usedPool + '%') +
+              (effQuotaPct != null ? '<span class="wk-snap-quota-ref"> / ' + esc(effQuotaPct + '%') + '</span>' : '') +
+            '</span>';
+          }
+        } else {
+          const quotaLbl = effQuotaPct != null ? (poolScale ? fmtPoolX(effQuotaPct, poolScale) : effQuotaPct + '%') : null;
+          primaryMetric = '<span class="wk-snap-pct">' + esc((zh ? '占比 ' : 'Share ') + sharePct + '%') +
+            (quotaLbl != null ? '<span class="wk-snap-quota-ref"> / ' + esc(quotaLbl) + '</span>' : '') +
+          '</span>';
+        }
         const subLeftTxt = !isRel
           ? (zh ? '组内 ' + sharePct + '%' : 'Share ' + sharePct + '%')
           : (zh ? '参考账单' : '7d rollup');
@@ -2906,7 +2960,7 @@ function renderWeeklySnapshotsPanel() {
           detailParts.push(zh ? '无消耗' : 'idle');
         }
         const inactiveTag = !mr.active ? '<span class="ntag ntag-gray">' + esc(zh ? '已停用' : 'inactive') + '</span>' : '';
-        const zeroTag = prevQ === 0 ? '<span class="ntag ntag-gray">0%</span>' : '';
+        const zeroTag = prevQ === 0 ? '<span class="ntag ntag-gray">' + esc(poolScale ? '0x' : '0%') + '</span>' : '';
         return '<div class="wk-snap-mrow">' +
           '<div class="wk-snap-mrow-top">' +
             '<span class="wk-snap-mname">' +
@@ -2914,7 +2968,7 @@ function renderWeeklySnapshotsPanel() {
               '<span class="wk-snap-mname-txt">' + esc(mr.name) + '</span>' +
               inactiveTag + zeroTag +
             '</span>' +
-            '<span class="wk-snap-primary mono">' + primaryMetric + '</span>' +
+            '<span class="wk-snap-primary mono"' + (primaryTip ? ' title="' + esc(primaryTip) + '"' : '') + '>' + primaryMetric + '</span>' +
           '</div>' +
           '<div class="wk-snap-mrow-sub mono">' +
             '<span class="wk-snap-sub-pct">' + esc(subLeftTxt) + '</span>' +
@@ -2927,7 +2981,7 @@ function renderWeeklySnapshotsPanel() {
         '<div class="wk-snap-pool-head-wrap">' +
           '<div class="wk-snap-pool-head">' +
             '<span class="wk-snap-pool-name">' + esc(zh ? pd.zh : pd.en) + '</span>' +
-            '<span class="mono wk-snap-pool-quota">' + esc(quotaHeadTxt) + '</span>' +
+            '<span class="mono wk-snap-pool-quota"' + (quotaHeadTip ? ' title="' + esc(quotaHeadTip) + '"' : '') + '>' + esc(quotaHeadTxt) + '</span>' +
           '</div>' +
           '<div class="wk-snap-pool-sub mono">' + subHeadHtml + '</div>' +
         '</div>' +

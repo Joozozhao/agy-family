@@ -73,10 +73,13 @@ test('#60: a same-hour cumulative update must not bring pre-reset usage back int
   assert.equal(result.summary.quotaWindows.find(w => w.pool === 'gemini-5h').steps, 105);
   const admin = await overview();
   const current = admin.quotaHistory.periods.current.pools.gemini;
-  assert.equal(current.totalSteps, 5);
-  assert.equal(current.totalTokens, 500_000);
-  assert.equal(admin.auditDiagnostics.pools.find(p => p.key === 'gemini').reportedUsd, current.totalUsd);
-  assert.equal(current.cycleStartMs, pool.cycleFloorAt);
+  // Live board & auditDiagnostics stay isolated to the post-reset segment (5 steps since cycleFloorAt),
+  // while weekly snapshot history banks the pre-reset 100 steps alongside the 5 post-reset steps (segmentCount = 2).
+  assert.equal(current.segmentCount, 2);
+  assert.equal(current.totalSteps, 105);
+  assert.equal(current.totalTokens, 10_500_000);
+  assert.equal(admin.auditDiagnostics.pools.find(p => p.key === 'gemini').reportedUsd, pool.memberUsd);
+  assert.equal(current.cycleStartMs, resetAt - 168 * hour);
   const member = await detail();
   assert.equal(member.quota.subscription.gemini.memberSteps, 5);
   assert.equal(member.quota.subscription.gemini.memberUsd, pool.memberUsd);
@@ -183,11 +186,13 @@ test('#60: independent pool resets survive a weekly rollover and late backfill',
   assert.equal(member.steps, 165);
   assert.equal(member.subscriptionUsage.gemini.memberSteps, 5);
   assert.equal(member.subscriptionUsage.thirdParty.memberSteps, 3);
-  assert.deepEqual(await totals('current'), [5, 3]);
+  // Live board isolates post-reset usage (5, 3); weekly snapshots accumulate banked + post-reset segments
+  // and reconcile late backfills against the final segment without losing banked pre-reset usage.
+  assert.deepEqual(await totals('current'), [105, 60]);
   await both(54 * 60, 0, 0, 1, 1);
-  assert.deepEqual(await totals('previous'), [5, 3]);
+  assert.deepEqual(await totals('previous'), [105, 60]);
   await both(54 * 60 + 15, 107, 64, 1, 1);
-  assert.deepEqual(await totals('previous'), [7, 7]);
+  assert.deepEqual(await totals('previous'), [107, 64]);
 });
 
 test('#60: a reset after 130 of 135 syncs counts exactly five new steps on the board', async t => {
@@ -200,7 +205,8 @@ test('#60: a reset after 130 of 135 syncs counts exactly five new steps on the b
   assert.equal(pool.memberSteps, 5);
   assert.equal(pool.memberTokens, 500_000);
   assert.equal(result.members[0].steps, 135);
-  assert.equal((await overview()).quotaHistory.periods.current.pools.gemini.totalSteps, 5);
+  assert.equal((await overview()).quotaHistory.periods.current.pools.gemini.totalSteps, 135);
+  assert.equal((await overview()).quotaHistory.periods.current.pools.gemini.segmentCount, 2);
   assert.equal((await detail()).quota.subscription.gemini.memberSteps, 5);
   await mark(130 / 3);
   assert.equal((await board()).members[0].subscriptionUsage.gemini.memberSteps, 5);

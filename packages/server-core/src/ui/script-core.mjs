@@ -216,6 +216,7 @@ let latestInviteUri = '';
 let adminMembersCache = [];
 let adminQuotaHistory = null;
 let adminSnapshotPoolFilter = 'all';
+let adminMasterPlanTier = '';
 let adminPricingTable = [];
 let adminCustomPricing = {};
 let adminQuotaMultipliers = {};
