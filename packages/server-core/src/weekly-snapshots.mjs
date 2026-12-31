@@ -695,6 +695,98 @@ function parseMemberSharesJson(raw) {
   }
 }
 
+function parseSegmentsJson(raw) {
+  if (!raw || typeof raw !== 'string') return { currentStartMs: 0, banked: [] };
+  try {
+    const parsed = JSON.parse(raw);
+    const banked = Array.isArray(parsed?.banked) ? parsed.banked.filter((s) => s && typeof s === 'object') : [];
+    const currentStartMs = Number(parsed?.currentStartMs) || 0;
+    return { currentStartMs, banked };
+  } catch {
+    return { currentStartMs: 0, banked: [] };
+  }
+}
+
+function sumSegmentMemberShares(segments = []) {
+  const byId = new Map();
+  for (const seg of segments) {
+    for (const s of seg?.memberShares || []) {
+      if (!s || !s.id) continue;
+      const prev = byId.get(s.id) || {
+        id: s.id,
+        name: s.name || s.id,
+        quotaPct: s.quotaPct ?? 0,
+        isAutoQuota: Boolean(s.isAutoQuota),
+        poolUsedPct: 0,
+        usd: 0,
+        weightUsd: 0,
+        tokens: 0,
+        steps: 0,
+      };
+      if (s.name) prev.name = s.name;
+      if (s.quotaPct != null) prev.quotaPct = s.quotaPct;
+      if (s.isAutoQuota !== undefined) prev.isAutoQuota = Boolean(s.isAutoQuota);
+      prev.poolUsedPct = roundPct(prev.poolUsedPct + (Number(s.poolUsedPct) || 0));
+      prev.usd = roundUsd(prev.usd + (Number(s.usd) || 0));
+      prev.weightUsd = roundUsd(prev.weightUsd + (Number(s.weightUsd ?? s.usd) || 0));
+      prev.tokens += Math.max(0, Math.floor(Number(s.tokens) || 0));
+      prev.steps += Math.max(0, Math.floor(Number(s.steps) || 0));
+      byId.set(s.id, prev);
+    }
+  }
+  const list = Array.from(byId.values()).sort((a, b) => String(a.id).localeCompare(String(b.id)));
+  const totalWeight = roundUsd(list.reduce((s, x) => s + x.weightUsd, 0));
+  const totalTokens = list.reduce((s, x) => s + x.tokens, 0);
+  const totalSteps = list.reduce((s, x) => s + x.steps, 0);
+  const basis = totalWeight > 0 ? 'weightUsd' : totalTokens > 0 ? 'tokens' : 'steps';
+  const denom = basis === 'weightUsd' ? totalWeight : basis === 'tokens' ? totalTokens : totalSteps;
+  return list.map((x) => {
+    const val = basis === 'weightUsd' ? x.weightUsd : basis === 'tokens' ? x.tokens : x.steps;
+    return {
+      ...x,
+      usageSharePct: denom > 0 ? roundPct((val / denom) * 100) : 0,
+    };
+  });
+}
+
+function subtractBankedFromRow(row, banked = []) {
+  const bankedShares = sumSegmentMemberShares(banked);
+  const bankedById = new Map(bankedShares.map((s) => [s.id, s]));
+  const rowShares = parseMemberSharesJson(row.member_shares_json);
+  const diffShares = rowShares
+    .map((s) => {
+      const b = bankedById.get(s.id);
+      return {
+        id: s.id,
+        name: s.name,
+        quotaPct: s.quotaPct,
+        isAutoQuota: Boolean(s.isAutoQuota),
+        poolUsedPct: roundPct(Math.max(0, (Number(s.poolUsedPct) || 0) - (Number(b?.poolUsedPct) || 0))),
+        usageSharePct: 0,
+        usd: roundUsd(Math.max(0, (Number(s.usd) || 0) - (Number(b?.usd) || 0))),
+        weightUsd: roundUsd(Math.max(0, (Number(s.weightUsd ?? s.usd) || 0) - (Number(b?.weightUsd) || 0))),
+        tokens: Math.max(0, Math.floor(Number(s.tokens) || 0) - Math.floor(Number(b?.tokens) || 0)),
+        steps: Math.max(0, Math.floor(Number(s.steps) || 0) - Math.floor(Number(b?.steps) || 0)),
+      };
+    })
+    .filter((s) => s.poolUsedPct > 0 || s.usd > 0 || s.weightUsd > 0 || s.tokens > 0 || s.steps > 0);
+  const sumBanked = (fn) => banked.reduce((acc, seg) => acc + (Number(fn(seg)) || 0), 0);
+  return {
+    cycleStartMs: Number(parseSegmentsJson(row.segments_json).currentStartMs || row.cycle_start_ms) || 0,
+    sealedAt: Number(row.observed_at) || Date.now(),
+    remainingPct: roundPct(Number(row.remaining_pct) || 0),
+    consumedPct: roundPct(Math.max(0, (Number(row.consumed_pct) || 0) - sumBanked((g) => g.consumedPct))),
+    attributedConsumedPct: roundPct(Math.max(0, (Number(row.attributed_consumed_pct) || 0) - sumBanked((g) => g.attributedConsumedPct))),
+    unattributedPct: roundPct(Math.max(0, (Number(row.unattributed_pct) || 0) - sumBanked((g) => g.unattributedPct))),
+    pendingCoveragePct: roundPct(Math.max(0, (Number(row.pending_coverage_pct) || 0) - sumBanked((g) => g.pendingCoveragePct))),
+    totalUsd: roundUsd(Math.max(0, (Number(row.total_usd) || 0) - sumBanked((g) => g.totalUsd))),
+    totalWeightUsd: roundUsd(Math.max(0, (Number(row.total_weight_usd ?? row.total_usd) || 0) - sumBanked((g) => g.totalWeightUsd))),
+    totalTokens: Math.max(0, Math.floor(Number(row.total_tokens) || 0) - sumBanked((g) => g.totalTokens)),
+    totalSteps: Math.max(0, Math.floor(Number(row.total_steps) || 0) - sumBanked((g) => g.totalSteps)),
+    memberShares: diffShares,
+  };
+}
+
 function parseValidatedBaselineUsdPerPct(poolChangeRow, { planTier = '', members = [] } = {}) {
   if (!poolChangeRow?.baseline_json) return null;
   try {
@@ -847,7 +939,7 @@ export async function recordWeeklyPoolSnapshots(
         ? poolInfo.cycleStartMs
         : Math.floor((canonicalResetAt - 168 * HOUR_MS) / HOUR_MS) * HOUR_MS;
       const exactFloorMs = Number(poolInfo.cycleFloorAt) || 0;
-      const cycleStartMs =
+      const liveCycleStartMs =
         exactFloorMs > baseSnapStartMs && exactFloorMs < canonicalResetAt ? exactFloorMs : baseSnapStartMs;
 
       let totalDisplayUsd = 0;
@@ -873,24 +965,24 @@ export async function recordWeeklyPoolSnapshots(
       const denom =
         basis === 'weightUsd' ? totalWeightUsd : basis === 'tokens' ? totalTokens : totalSteps;
       const remainingPct = roundPct(poolInfo.remainingPct);
-      const consumedPct = roundPct(
+      const liveConsumedPct = roundPct(
         poolInfo.consumedPct != null ? poolInfo.consumedPct : Math.max(0, 100 - remainingPct),
       );
-      const attributedConsumedPct = roundPct(
-        Math.max(0, Number(poolInfo.attributedConsumedPct ?? consumedPct) || 0),
+      const liveAttributedConsumedPct = roundPct(
+        Math.max(0, Number(poolInfo.attributedConsumedPct ?? liveConsumedPct) || 0),
       );
-      const unattributedPct = roundPct(Math.max(0, Number(poolInfo.unattributedPct) || 0));
-      const pendingCoveragePct = roundPct(Math.max(0, Number(poolInfo.pendingCoveragePct) || 0));
+      const liveUnattributedPct = roundPct(Math.max(0, Number(poolInfo.unattributedPct) || 0));
+      const livePendingCoveragePct = roundPct(Math.max(0, Number(poolInfo.pendingCoveragePct) || 0));
       const rawObsAt = Number(poolInfo.observedAt) || now;
 
-      const memberShares = perMemberRaw.map(({ m, sp, displayUsd, weightUsd, tokens, steps }) => {
+      const liveMemberShares = perMemberRaw.map(({ m, sp, displayUsd, weightUsd, tokens, steps }) => {
         const val = basis === 'weightUsd' ? weightUsd : basis === 'tokens' ? tokens : steps;
         const usageSharePct = denom > 0 ? roundPct((val / denom) * 100) : 0;
         const poolUsedPct =
           sp?.memberPoolPct != null
             ? roundPct(sp.memberPoolPct)
             : denom > 0
-              ? roundPct(attributedConsumedPct * (val / denom))
+              ? roundPct(liveAttributedConsumedPct * (val / denom))
               : 0;
         return {
           id: m.id,
@@ -905,6 +997,53 @@ export async function recordWeeklyPoolSnapshots(
           steps,
         };
       });
+
+      // Detect unscheduled mid-cycle resets that keep the same `cycle_reset_at` (e.g. Google
+      // refilling a weekly pool mid-week): bank the previous segment instead of overwriting it,
+      // and accumulate `banked + liveSegment` into the canonical weekly snapshot row.
+      const parsedSeg = match ? parseSegmentsJson(match.segments_json) : { currentStartMs: 0, banked: [] };
+      const banked = parsedSeg.banked.slice();
+      const prevCurrentStartMs = match ? Number(parsedSeg.currentStartMs || match.cycle_start_ms || 0) : 0;
+      const sumPrevBankedConsumed = banked.reduce((acc, g) => acc + (Number(g.consumedPct) || 0), 0);
+      const prevLiveConsumedPct = match
+        ? Math.max(0, (Number(match.consumed_pct) || 0) - sumPrevBankedConsumed)
+        : 0;
+      const hasNewExplicitFloor =
+        exactFloorMs > prevCurrentStartMs + 60_000 && exactFloorMs < canonicalResetAt;
+      const hasBigStartJumpWithRefill =
+        liveCycleStartMs > prevCurrentStartMs + 2 * HOUR_MS &&
+        (remainingPct > Number(match?.remaining_pct ?? 100) + 1 || liveConsumedPct < prevLiveConsumedPct - 1);
+      const midCycleResetDetected = Boolean(
+        match && prevCurrentStartMs > 0 && (hasNewExplicitFloor || hasBigStartJumpWithRefill),
+      );
+      if (midCycleResetDetected) {
+        const prevSeg = subtractBankedFromRow(match, banked);
+        if (prevSeg.consumedPct > 0.5 || prevSeg.totalTokens > 0 || prevSeg.totalSteps > 0) {
+          prevSeg.sealedAt = liveCycleStartMs;
+          banked.push(prevSeg);
+        }
+      }
+
+      const hasBanked = banked.length > 0;
+      const segmentsJson = hasBanked
+        ? JSON.stringify({ currentStartMs: liveCycleStartMs, banked })
+        : null;
+      const cycleStartMs = hasBanked
+        ? Math.min(liveCycleStartMs, ...banked.map((g) => Number(g.cycleStartMs) || liveCycleStartMs))
+        : liveCycleStartMs;
+
+      const sumBanked = (fn) => banked.reduce((acc, g) => acc + (Number(fn(g)) || 0), 0);
+      const consumedPct = roundPct(sumBanked((g) => g.consumedPct) + liveConsumedPct);
+      const attributedConsumedPct = roundPct(sumBanked((g) => g.attributedConsumedPct) + liveAttributedConsumedPct);
+      const unattributedPct = roundPct(sumBanked((g) => g.unattributedPct) + liveUnattributedPct);
+      const pendingCoveragePct = roundPct(sumBanked((g) => g.pendingCoveragePct) + livePendingCoveragePct);
+      totalDisplayUsd = roundUsd(sumBanked((g) => g.totalUsd) + totalDisplayUsd);
+      totalWeightUsd = roundUsd(sumBanked((g) => g.totalWeightUsd) + totalWeightUsd);
+      totalTokens = Math.max(0, Math.floor(sumBanked((g) => g.totalTokens)) + totalTokens);
+      totalSteps = Math.max(0, Math.floor(sumBanked((g) => g.totalSteps)) + totalSteps);
+      const memberShares = hasBanked
+        ? sumSegmentMemberShares([...banked, { memberShares: liveMemberShares }])
+        : liveMemberShares;
       const memberSharesJson = JSON.stringify(memberShares);
 
       if (
@@ -920,7 +1059,8 @@ export async function recordWeeklyPoolSnapshots(
         Number(match.total_tokens || 0) === totalTokens &&
         Number(match.total_steps || 0) === totalSteps &&
         String(match.plan_tier || '') === planTier &&
-        String(match.member_shares_json || '') === memberSharesJson
+        String(match.member_shares_json || '') === memberSharesJson &&
+        String(match.segments_json || '') === String(segmentsJson || '')
       ) {
         continue;
       }
@@ -931,6 +1071,7 @@ export async function recordWeeklyPoolSnapshots(
       const prevObsAt = match ? Number(match.observed_at || 0) : 0;
       const hasMonotonicProgress =
         !match ||
+        midCycleResetDetected ||
         Number(match.cycle_start_ms || 0) !== cycleStartMs ||
         remainingPct < Number(match.remaining_pct) - 1e-6 ||
         pendingCoveragePct < Number(match.pending_coverage_pct || 0) - 1e-6 ||
@@ -947,8 +1088,8 @@ export async function recordWeeklyPoolSnapshots(
                 pool, cycle_reset_at, cycle_start_ms, plan_tier, remaining_pct, consumed_pct,
                 attributed_consumed_pct, unattributed_pct, pending_coverage_pct,
                 total_usd, total_weight_usd, total_tokens, total_steps,
-                member_shares_json, observed_at, sealed_at, updated_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                member_shares_json, segments_json, observed_at, sealed_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
               ON CONFLICT (pool, cycle_reset_at) DO UPDATE SET
                 cycle_start_ms = excluded.cycle_start_ms,
                 plan_tier = excluded.plan_tier,
@@ -962,6 +1103,7 @@ export async function recordWeeklyPoolSnapshots(
                 total_tokens = excluded.total_tokens,
                 total_steps = excluded.total_steps,
                 member_shares_json = excluded.member_shares_json,
+                segments_json = excluded.segments_json,
                 observed_at = excluded.observed_at,
                 updated_at = excluded.updated_at
               WHERE weekly_pool_snapshots.sealed_at IS NULL
@@ -981,6 +1123,7 @@ export async function recordWeeklyPoolSnapshots(
           totalTokens,
           totalSteps,
           memberSharesJson,
+          segmentsJson,
           effectiveObsAt,
           now,
         ],
@@ -1001,6 +1144,7 @@ export async function recordWeeklyPoolSnapshots(
         total_tokens: totalTokens,
         total_steps: totalSteps,
         member_shares_json: memberSharesJson,
+        segments_json: segmentsJson,
         observed_at: effectiveObsAt,
         sealed_at: null,
         updated_at: now,
@@ -1434,8 +1578,10 @@ export function buildAdminQuotaHistory({
     const allKnownIds = new Set([...memberMetaById.keys(), ...storedById.keys()]);
     const bucketsCoverFullCycle =
       bucketsStartMs == null || !Number.isFinite(Number(bucketsStartMs)) || cycleStartMs >= Number(bucketsStartMs);
+    const hasMultiSegment = parseSegmentsJson(snap.segments_json).banked.length > 0;
     const canBackfill =
       allowLateBackfill &&
+      !hasMultiSegment &&
       bucketsCoverFullCycle &&
       cycleStartMs > 0 &&
       cycleResetAt > cycleStartMs;

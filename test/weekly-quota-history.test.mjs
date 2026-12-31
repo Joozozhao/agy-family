@@ -1122,3 +1122,100 @@ test('computeMonthlyPoolShares: balances Gemini & Claude capacity/scarcity acros
   );
   assert.deepEqual(browserOut, JSON.parse(JSON.stringify(resK6)));
 });
+
+test('weekly_pool_snapshots: mid-cycle resets under the same cycle_reset_at bank prior segments and accumulate totals without overwriting or double-counting', async (t) => {
+  const { recordWeeklyPoolSnapshots } = await import('../packages/server-core/src/weekly-snapshots.mjs');
+  const db = createSqliteAdapter(':memory:');
+  t.after(() => db.close());
+
+  const { ensureSchemaVersioned } = await import('../packages/server-core/src/schema.mjs');
+  await ensureSchemaVersioned(db);
+
+  const resetAt = Date.UTC(2026, 11, 30, 1, 25, 34); // 12/30 09:25 CST
+  const start1 = Date.UTC(2026, 11, 23, 1, 25, 34);  // 12/23 09:25 CST
+  const start2 = Date.UTC(2026, 11, 28, 18, 43, 53); // 12/29 02:43 CST (mid-cycle reset #1)
+  const start3 = Date.UTC(2026, 11, 29, 12, 0, 0);   // 12/29 20:00 CST (mid-cycle reset #2)
+
+  const mkBoard = ({ cycleStartMs, remainingPct, consumedPct, observedAt, alice, bob }) => ({
+    summary: {
+      quotaMode: 'subscription',
+      subscriptionPools: {
+        gemini: {
+          available: true,
+          resetAt,
+          cycleStartMs,
+          remainingPct,
+          consumedPct,
+          attributedConsumedPct: consumedPct,
+          unattributedPct: 0,
+          pendingCoveragePct: 0,
+          observedAt,
+        },
+      },
+    },
+    masterSubscriptionQuota: { planTier: 'Google AI Ultra', windowVerified: { 'gemini-weekly': true } },
+    members: [
+      { id: 'alice', name: 'Alice', quotaPct: 50, subscriptionUsage: { gemini: alice } },
+      { id: 'bob', name: 'Bob', quotaPct: 50, subscriptionUsage: { gemini: bob } },
+    ],
+  });
+
+  // Segment 1: Alice 40%, Bob 20% (total 60%, $600, 600M tokens, 3000 steps)
+  await recordWeeklyPoolSnapshots(db, mkBoard({
+    cycleStartMs: start1,
+    remainingPct: 40,
+    consumedPct: 60,
+    observedAt: start1 + 2 * DAY_MS,
+    alice: { memberUsd: 400, memberDisplayUsd: 400, memberTokens: 400_000_000, memberSteps: 2000, memberPoolPct: 40, quotaPct: 50 },
+    bob: { memberUsd: 200, memberDisplayUsd: 200, memberTokens: 200_000_000, memberSteps: 1000, memberPoolPct: 20, quotaPct: 50 },
+  }), { now: start1 + 2 * DAY_MS });
+
+  // Segment 2 (mid-cycle reset #1): live segment grows across two syncs — must bank seg1 ONCE and never double-count
+  await recordWeeklyPoolSnapshots(db, mkBoard({
+    cycleStartMs: start2,
+    remainingPct: 90,
+    consumedPct: 10,
+    observedAt: start2 + HOUR_MS,
+    alice: { memberUsd: 50, memberDisplayUsd: 50, memberTokens: 50_000_000, memberSteps: 250, memberPoolPct: 5, quotaPct: 50 },
+    bob: { memberUsd: 50, memberDisplayUsd: 50, memberTokens: 50_000_000, memberSteps: 250, memberPoolPct: 5, quotaPct: 50 },
+  }), { now: start2 + HOUR_MS });
+
+  await recordWeeklyPoolSnapshots(db, mkBoard({
+    cycleStartMs: start2,
+    remainingPct: 75,
+    consumedPct: 25,
+    observedAt: start2 + 3 * HOUR_MS,
+    alice: { memberUsd: 100, memberDisplayUsd: 100, memberTokens: 100_000_000, memberSteps: 500, memberPoolPct: 10, quotaPct: 50 },
+    bob: { memberUsd: 150, memberDisplayUsd: 150, memberTokens: 150_000_000, memberSteps: 750, memberPoolPct: 15, quotaPct: 50 },
+  }), { now: start2 + 3 * HOUR_MS });
+
+  let snap = await db.get("SELECT * FROM weekly_pool_snapshots WHERE pool = 'gemini'");
+  assert.equal(snap.cycle_start_ms, start1, 'Must keep original earliest cycle_start_ms');
+  assert.equal(snap.remaining_pct, 75);
+  assert.equal(snap.consumed_pct, 85); // 60 + 25
+  assert.equal(snap.total_usd, 850);   // 600 + 250
+  assert.equal(snap.total_tokens, 850_000_000);
+  assert.equal(snap.total_steps, 4250);
+
+  // Segment 3 (mid-cycle reset #2): banks seg2 and adds seg3 (20%, $200)
+  await recordWeeklyPoolSnapshots(db, mkBoard({
+    cycleStartMs: start3,
+    remainingPct: 80,
+    consumedPct: 20,
+    observedAt: start3 + 2 * HOUR_MS,
+    alice: { memberUsd: 200, memberDisplayUsd: 200, memberTokens: 200_000_000, memberSteps: 1000, memberPoolPct: 20, quotaPct: 50 },
+    bob: { memberUsd: 0, memberDisplayUsd: 0, memberTokens: 0, memberSteps: 0, memberPoolPct: 0, quotaPct: 50 },
+  }), { now: start3 + 2 * HOUR_MS });
+
+  snap = await db.get("SELECT * FROM weekly_pool_snapshots WHERE pool = 'gemini'");
+  assert.equal(snap.cycle_start_ms, start1);
+  assert.equal(snap.remaining_pct, 80);
+  assert.equal(snap.consumed_pct, 105); // 60 + 25 + 20
+  assert.equal(snap.total_usd, 1050);   // 600 + 250 + 200
+  assert.equal(snap.total_tokens, 1_050_000_000);
+  assert.equal(snap.total_steps, 5250);
+  const shares = JSON.parse(snap.member_shares_json);
+  assert.equal(shares.find((s) => s.id === 'alice').poolUsedPct, 70); // 40 + 10 + 20
+  assert.equal(shares.find((s) => s.id === 'bob').poolUsedPct, 35);   // 20 + 15 + 0
+  assert.equal(JSON.parse(snap.segments_json).banked.length, 2);
+});

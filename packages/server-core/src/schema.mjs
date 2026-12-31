@@ -27,7 +27,8 @@ export const MAX_FAMILY_MEMBERS = 6;
 // 2026-12-26.1 = earlier hourly observations for mid-hour quota resets (#60).
 // 2026-12-28.1 = independent device activity timestamps (#68).
 // 2026-12-28.2 = optional manual lock scope (#67).
-export const SCHEMA_VERSION = '2026-12-28.2';
+// 2026-12-31.1 = weekly_pool_snapshots.segments_json to accumulate mid-cycle resets under the same resetAt.
+export const SCHEMA_VERSION = '2026-12-31.1';
 export const SCHEMA_VERSION_SETTING_KEY = 'schema_version';
 export const QUOTA_REFRESH_KEY = 'master_quota_refresh';
 export const DEVICES_BACKFILLED_KEY = 'devices_backfilled_v1';
@@ -227,6 +228,7 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     total_tokens INTEGER NOT NULL DEFAULT 0,
     total_steps INTEGER NOT NULL DEFAULT 0,
     member_shares_json TEXT NOT NULL,
+    segments_json TEXT,
     observed_at INTEGER NOT NULL,
     sealed_at INTEGER,
     updated_at INTEGER NOT NULL,
@@ -393,6 +395,7 @@ const LEGACY_COLUMN_MIGRATIONS = Object.freeze([
     [
       ['pending_coverage_pct', 'ALTER TABLE weekly_pool_snapshots ADD COLUMN pending_coverage_pct REAL NOT NULL DEFAULT 0'],
       ['total_weight_usd', 'ALTER TABLE weekly_pool_snapshots ADD COLUMN total_weight_usd REAL NOT NULL DEFAULT 0'],
+      ['segments_json', 'ALTER TABLE weekly_pool_snapshots ADD COLUMN segments_json TEXT'],
     ],
   ],
 ]);
